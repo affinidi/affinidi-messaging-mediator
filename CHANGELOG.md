@@ -10,6 +10,40 @@ mediator-tui 0.11.0); they are no longer updated.
 
 Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
 
+## 0.58.0 (release/0.58)
+
+### Changed — vta-sdk 0.96
+
+- `vta-sdk` (the `vta` feature) moves 0.93 → 0.96, the VTI release on
+  trust-tasks 0.43 and affinidi-tdk 0.51, so every `affinidi-*` and
+  `trust-tasks-*` crate resolves once again. The five temporary entries in
+  `scripts/version-duplicates-allow.txt` that the 0.57 cascade added are removed.
+
+### Added — the test mediator resolves DID documents a test seeds
+
+- `affinidi-messaging-test-mediator`: `TestMediatorBuilder::did_document(did,
+  doc)` and `TestMediatorHandle::seed_did_document(did, doc)` seed a DID
+  document into the mediator's DID resolver, so a client whose DID no host
+  serves (a `did:webvh` on a test domain) can authenticate over DIDComm or
+  TSP and be unpacked from and routed to. A seeded document is consulted
+  before the method's stock resolvers; an unseeded DID resolves as before.
+  `TestMediatorBuilder::did_resolver_hook` installs a resolver of the test's
+  own, and `TestEnvironment::new_with_tsp_auth` wires pure-TSP
+  authentication against a mediator the test built. `DidDocument`,
+  `DIDCacheClient`, `MethodName`, `Resolver`, `AsyncResolver` and
+  `DIDCacheError` are re-exported.
+- `affinidi-messaging-mediator`: `MediatorBuilder::did_resolver_hook`
+  customises the DID resolver once, before it is shared (the new
+  `DidResolverHook` type, held in the new `Config::did_resolver_hooks`).
+  The configuration-file path is unchanged.
+
+### Security — curve25519-dalek 5.1.0 (RUSTSEC-2026-0620)
+
+- The lockfile moves `curve25519-dalek` 5.0.0 → 5.1.0, which fixes a scalar
+  multiplication bug in its AVX-512 backend (RUSTSEC-2026-0620). It is reached
+  through `ed25519-dalek`, `x25519-dalek`, `hpke` and `vta-sdk`. No
+  requirement changes.
+
 ## 0.57.0 (release/0.57)
 
 ### Breaking — trust-tasks-rs 0.43, trust-tasks-build 0.3.0, affinidi-messaging-sdk 0.52
