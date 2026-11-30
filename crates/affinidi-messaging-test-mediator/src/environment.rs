@@ -180,9 +180,6 @@ impl TestEnvironment {
     /// `POST /tsp/authenticate`.
     #[cfg(feature = "tsp")]
     pub async fn spawn_with_tsp_auth() -> Result<Self, TestEnvironmentError> {
-        use affinidi_secrets_resolver::ThreadedSecretsResolver;
-        use affinidi_tdk::did_authentication::CustomAuthHandlers;
-
         // Direct delivery on: this helper exists to round-trip a TSP Direct
         // message, which the `local_direct_delivery_allowed` gate would
         // otherwise refuse before the auth path under test is reached.
@@ -190,6 +187,20 @@ impl TestEnvironment {
             .local_direct_delivery(true, false)
             .spawn()
             .await?;
+        Self::new_with_tsp_auth(mediator).await
+    }
+
+    /// [`spawn_with_tsp_auth`](Self::spawn_with_tsp_auth) against an existing
+    /// [`TestMediatorHandle`]: every profile authenticates over pure TSP
+    /// (`POST /tsp/authenticate`) to a mediator the test configured itself,
+    /// with [`TestMediatorBuilder::did_document`](crate::TestMediatorBuilder::did_document),
+    /// say.
+    #[cfg(feature = "tsp")]
+    pub async fn new_with_tsp_auth(
+        mediator: TestMediatorHandle,
+    ) -> Result<Self, TestEnvironmentError> {
+        use affinidi_secrets_resolver::ThreadedSecretsResolver;
+        use affinidi_tdk::did_authentication::CustomAuthHandlers;
 
         // Build the shared resolver exactly as `TDKSharedState::new`
         // does when the config doesn't supply one. We need a handle to

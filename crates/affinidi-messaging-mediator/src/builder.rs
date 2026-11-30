@@ -14,7 +14,11 @@
 
 use crate::common::config::{Config, LimitsConfig, ProcessorsConfig, SecurityConfig, helpers};
 use crate::error_codes;
-use affinidi_did_resolver_cache_sdk::config::{DIDCacheConfig, DIDCacheConfigBuilder};
+use affinidi_did_resolver_cache_sdk::{
+    DIDCacheClient,
+    config::{DIDCacheConfig, DIDCacheConfigBuilder},
+    errors::DIDCacheError,
+};
 use affinidi_messaging_mediator_common::{
     MediatorSecrets, database::config::DatabaseConfig, errors::MediatorError, store::MediatorStore,
 };
@@ -31,6 +35,15 @@ use url::Url;
 pub use crate::tasks::websocket_streaming::StreamingLiveness;
 
 // ─── Public types ────────────────────────────────────────────────────────────
+
+/// A customisation of the mediator's DID resolver, run once when the resolver
+/// is built and before anything else holds it: the point at which
+/// [`DIDCacheClient::prepend_resolver`] and its siblings may still change the
+/// per-method resolver chains. Set with [`MediatorBuilder::did_resolver_hook`].
+///
+/// An `Err` stops the mediator from starting.
+pub type DidResolverHook =
+    Arc<dyn Fn(&mut DIDCacheClient) -> Result<(), DIDCacheError> + Send + Sync>;
 
 /// TLS termination mode for the listener.
 pub enum TlsMode {
@@ -539,6 +552,22 @@ impl MediatorBuilder {
     /// mediator can resolve its own DID without DNS.
     pub fn did_resolver(mut self, did_resolver: DIDCacheConfig) -> Self {
         self.config.did_resolver_config = did_resolver;
+        self
+    }
+
+    /// Customise the DID resolver the mediator builds from
+    /// [`did_resolver`](Self::did_resolver)'s config, before it is shared: add
+    /// a resolver for a method with [`DIDCacheClient::prepend_resolver`], say,
+    /// so DIDs no public host serves (a test `did:webvh`) resolve in-process.
+    /// Every DID the mediator resolves (authentication, unpacking, routing,
+    /// TSP) goes through this one resolver. Repeated calls accumulate; hooks
+    /// run in the order they were added. A hook that returns `Err` stops
+    /// [`start`](Self::start).
+    pub fn did_resolver_hook(
+        mut self,
+        hook: impl Fn(&mut DIDCacheClient) -> Result<(), DIDCacheError> + Send + Sync + 'static,
+    ) -> Self {
+        self.config.did_resolver_hooks.push(Arc::new(hook));
         self
     }
 

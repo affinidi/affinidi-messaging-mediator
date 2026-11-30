@@ -946,6 +946,20 @@ async fn build_did_resolver(config: &mut Config) -> Result<DIDCacheClient, Media
             )
         })?;
 
+    // Embedded callers' customisations (`MediatorBuilder::did_resolver_hook`),
+    // while this is the only handle on the resolver: its per-method chains
+    // cannot change once it has been cloned.
+    for hook in &config.did_resolver_hooks {
+        hook(&mut did_resolver).map_err(|e| {
+            error!("A DID resolver hook failed: {e}");
+            MediatorError::ConfigError(
+                error_codes::CONFIG_ERROR,
+                "NA".into(),
+                format!("DID resolver hook failed: {e}"),
+            )
+        })?;
+    }
+
     // If TSP is enabled, make sure our served DID document advertises a
     // `TSPTransport` service so peers can discover our TSP endpoint. Runs here, on the
     // owned `config`, so it covers both the config-file and builder paths before the

@@ -62,6 +62,7 @@ mod privileged_accounts;
 mod receive_leg_probe;
 mod receive_messages_acl;
 mod request_identity_and_roles;
+mod seeded_did_documents;
 mod size_sweep;
 mod soft_restart_websocket;
 mod streaming_forwarding_acl;

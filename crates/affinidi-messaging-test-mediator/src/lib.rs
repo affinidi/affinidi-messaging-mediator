@@ -121,6 +121,7 @@
 struct ReadmeDoctests;
 
 pub mod acl;
+mod did_documents;
 pub mod environment;
 pub mod topology;
 pub use environment::{TestEnvironment, TestEnvironmentError, TestUser};
@@ -152,6 +153,13 @@ use affinidi_messaging_mediator_common::{
     secrets::backends::MemoryStore as SecretsMemoryStore,
     store::{MediatorStore, MediatorStoreExt},
 };
+// Re-exported so a test can write a `did_resolver_hook` and seed documents
+// without naming the resolver crates itself.
+pub use affinidi_did_common::Document as DidDocument;
+pub use affinidi_did_resolver_cache_sdk::{
+    AsyncResolver, DIDCacheClient, MethodName, Resolver, errors::DIDCacheError,
+};
+pub use affinidi_messaging_mediator::builder::DidResolverHook;
 // Re-exported so tests can pick the Trust Task acceptance mode.
 pub use affinidi_messaging_mediator::common::config::{CorsOriginPolicy, TrustTaskVerification};
 // Re-exported so tests can build/inject a clock from one import.
@@ -454,6 +462,11 @@ pub struct TestMediatorBuilder {
     /// [`TestClock`] to advance time and exercise token-expiry / message-TTL
     /// instantly (see [`TestMediatorBuilder::clock`]).
     clock: Option<Arc<dyn Clock>>,
+    /// See [`TestMediatorBuilder::did_document`]. Shared with the handle, so
+    /// [`TestMediatorHandle::seed_did_document`] adds to the same map.
+    seeded_documents: did_documents::SeededDidDocuments,
+    /// See [`TestMediatorBuilder::did_resolver_hook`].
+    did_resolver_hooks: Vec<DidResolverHook>,
 }
 
 impl Default for TestMediatorBuilder {
@@ -511,6 +524,8 @@ impl Default for TestMediatorBuilder {
             share_secrets: false,
             #[cfg(feature = "fjall-backend")]
             fjall_dir: None,
+            seeded_documents: Default::default(),
+            did_resolver_hooks: Vec::new(),
         }
     }
 }
@@ -1127,6 +1142,42 @@ impl TestMediatorBuilder {
         self
     }
 
+    /// Seed `doc` as the DID document of `did` in the mediator's DID
+    /// resolver, so the mediator resolves `did` in-process rather than from
+    /// its public host: a `did:webvh` (or `did:web`, `did:webs`, …) on a test
+    /// domain can then authenticate, over DIDComm or TSP, and be unpacked
+    /// from and routed to like any reachable DID.
+    ///
+    /// A seeded document is consulted first, before the method's stock
+    /// resolvers; a DID that is not seeded resolves as it always did. Seeding
+    /// is for the mediator only: the client's own resolver (the SDK's) needs
+    /// the document too, seeded there by the test. Repeated calls accumulate;
+    /// seeding a DID again replaces its document. To seed after spawn (when
+    /// the document names the mediator's DID, say), use
+    /// [`TestMediatorHandle::seed_did_document`].
+    pub fn did_document(self, did: impl Into<String>, doc: DidDocument) -> Self {
+        self.seeded_documents.insert(did.into(), doc);
+        self
+    }
+
+    /// Customise the mediator's DID resolver when it is built: install a
+    /// resolver of the test's own for a method with
+    /// [`DIDCacheClient::prepend_resolver`], say. The hook runs once, before
+    /// the resolver is shared, which is the only time its per-method chains
+    /// may change. Repeated calls accumulate, run in order, and run before the
+    /// fixture installs the documents of [`did_document`](Self::did_document)
+    /// (so those still come first). A hook that returns `Err` fails
+    /// [`spawn`](Self::spawn).
+    ///
+    /// For plain documents, [`did_document`](Self::did_document) is simpler.
+    pub fn did_resolver_hook(
+        mut self,
+        hook: impl Fn(&mut DIDCacheClient) -> Result<(), DIDCacheError> + Send + Sync + 'static,
+    ) -> Self {
+        self.did_resolver_hooks.push(Arc::new(hook));
+        self
+    }
+
     /// Spawn the mediator and wait until it's listening. Returns the
     /// handle once the listener is bound and ready.
     pub async fn spawn(self) -> Result<TestMediatorHandle, TestMediatorError> {
@@ -1341,6 +1392,24 @@ impl TestMediatorBuilder {
         if let Some(clock) = self.clock.clone() {
             builder = builder.clock(clock);
         }
+        for hook in &self.did_resolver_hooks {
+            let hook = hook.clone();
+            builder = builder.did_resolver_hook(move |resolver| hook(resolver));
+        }
+        // Last, so no later hook needs to change the resolver chains once it
+        // has been cloned: install the seeded documents in front of every
+        // method's resolvers, and keep a handle on the resolver so a document
+        // seeded again after spawn replaces the one it cached.
+        let mediator_did_resolver = Arc::new(std::sync::OnceLock::new());
+        {
+            let seeded = self.seeded_documents.clone();
+            let slot = mediator_did_resolver.clone();
+            builder = builder.did_resolver_hook(move |resolver| {
+                seeded.install(resolver)?;
+                let _ = slot.set(resolver.clone());
+                Ok(())
+            });
+        }
         if let Some(liveness) = self.streaming_liveness {
             builder = builder.streaming_liveness(liveness);
         }
@@ -1382,6 +1451,8 @@ impl TestMediatorBuilder {
             mediator_secrets,
             jwt_pkcs8,
             store: store_for_local_accounts,
+            seeded_documents: self.seeded_documents,
+            mediator_did_resolver,
             #[cfg(feature = "fjall-backend")]
             fjall_dir: self.fjall_dir,
         })
@@ -1437,6 +1508,12 @@ pub struct TestMediatorHandle {
     /// mediator runs against, so writes here are visible to the
     /// running mediator immediately.
     store: Arc<dyn MediatorStore>,
+    /// The DID documents seeded for the mediator's resolver; see
+    /// [`Self::seed_did_document`].
+    seeded_documents: did_documents::SeededDidDocuments,
+    /// The mediator's DID resolver, set while it is built, so a document
+    /// seeded again can evict the one it cached.
+    mediator_did_resolver: Arc<std::sync::OnceLock<DIDCacheClient>>,
     /// Backing temp dir for the Fjall store (when applicable). Held
     /// alongside the handle so the partition files survive as long as
     /// the mediator is using them; removed after the server task ends
@@ -1621,6 +1698,24 @@ impl TestMediatorHandle {
     /// `spawn`).
     pub async fn register_local_did(&self, did: &str) -> Result<(), TestMediatorError> {
         register_local_did(&self.store, did).await
+    }
+
+    /// Seed `doc` as the DID document of `did` in the running mediator's DID
+    /// resolver: the post-spawn counterpart to
+    /// [`TestMediatorBuilder::did_document`], for a document that names this
+    /// mediator's DID (a `did:webvh` whose DIDComm or TSP service is this
+    /// mediator, say). Takes effect for the next resolution; seeding a DID
+    /// again replaces its document, the cached copy included.
+    ///
+    /// The document must be for one of the DID methods the cache SDK models
+    /// (`did:webvh`, `did:web`, `did:webs`, `did:scid`, `did:key`, …), or a
+    /// method a document seeded before spawn already used.
+    pub async fn seed_did_document(&self, did: impl Into<String>, doc: DidDocument) {
+        let did = did.into();
+        self.seeded_documents.insert(did.clone(), doc);
+        if let Some(resolver) = self.mediator_did_resolver.get() {
+            resolver.remove(&did).await;
+        }
     }
 
     /// Generate a fresh `did:peer:2.*` whose DIDComm service URI is
