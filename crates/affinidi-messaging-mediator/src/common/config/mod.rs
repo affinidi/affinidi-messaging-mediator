@@ -344,6 +344,13 @@ pub struct Config {
     /// by default.
     #[serde(skip)]
     pub withheld_task_types: Vec<String>,
+    /// Customisations applied to the DID resolver when it is built, before it
+    /// is shared: extra or replacement per-method resolvers, say. Not in the
+    /// config file: set in code with `MediatorBuilder::did_resolver_hook`, so
+    /// an embedded mediator (a test fixture) can resolve DIDs no public host
+    /// serves. Empty by default.
+    #[serde(skip)]
+    pub did_resolver_hooks: Vec<crate::builder::DidResolverHook>,
     /// The Redis connection settings (`[database]`).
     pub database: DatabaseConfig,
     /// The `[security]` settings.
@@ -484,6 +491,7 @@ impl Config {
             streaming_uuid: "".into(),
             streaming_liveness: Default::default(),
             withheld_task_types: Vec::new(),
+            did_resolver_hooks: Vec::new(),
             did_resolver_config,
             api_prefix: "/mediator/v1".into(),
             // The default config is only used inside the early-startup

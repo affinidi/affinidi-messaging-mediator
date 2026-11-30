@@ -239,6 +239,31 @@ For finer control over per-user ACLs, use
 `TestMediatorHandle::add_user_with_acl` (see
 "Simulating different ACL modes" below).
 
+## Clients with a DID no host serves
+
+The mediator resolves a client's DID to authenticate it (DIDComm or TSP) and
+to unpack from or route to it. A `did:webvh`, `did:web` or `did:webs` on a test
+domain has no host, so seed its document into the mediator's resolver: before
+spawn with `TestMediatorBuilder::did_document`, or after (when the document
+names the mediator's DID) with `TestMediatorHandle::seed_did_document`. A
+seeded document is consulted before the method's stock resolvers; other DIDs
+resolve as before. The client's own resolver (the SDK's) needs the document
+too.
+
+```rust,no_run
+use affinidi_messaging_test_mediator::{DidDocument, TestMediator};
+
+async fn webvh_client(did: String, document: DidDocument) {
+    let mediator = TestMediator::builder().spawn().await.expect("spawn");
+    mediator.seed_did_document(did.clone(), document).await;
+    mediator.register_local_did(&did).await.expect("register");
+}
+```
+
+For a resolver of the test's own, `TestMediatorBuilder::did_resolver_hook`
+gets the mediator's `DIDCacheClient` before it is shared (to
+`prepend_resolver`, say).
+
 ## Simulating different ACL modes
 
 Production deployments configure the mediator with a few interrelated

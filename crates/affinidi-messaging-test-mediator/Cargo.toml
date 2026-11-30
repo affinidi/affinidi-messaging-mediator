@@ -63,6 +63,9 @@ redis = { workspace = true, optional = true, features = ["tokio-comp"] }
 affinidi-tdk = { workspace = true, features = ["did-peer"] }
 affinidi-secrets-resolver.workspace = true
 affinidi-did-resolver-cache-sdk.workspace = true
+## The `Document` a test seeds into the mediator's DID resolver
+## (`TestMediatorBuilder::did_document`).
+affinidi-did-common.workspace = true
 
 # ── SDK client (for the e2e test environment) ───────────────────────────
 affinidi-messaging-sdk.workspace = true
@@ -105,7 +108,6 @@ chrono = { workspace = true, features = ["clock"] }
 affinidi-messaging-core.workspace = true
 ## Build hand-written authcrypt envelopes for the sender-binding tests.
 affinidi-crypto = { workspace = true, features = ["jose"] }
-affinidi-did-common.workspace = true
 ## Used by integration tests to hit the mediator's HTTP endpoints
 ## without going through the SDK.
 reqwest = { workspace = true, features = ["default", "rustls", "json"] }
