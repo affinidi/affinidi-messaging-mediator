@@ -10,6 +10,8 @@ mediator-tui 0.11.0); they are no longer updated.
 
 Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
 
+## 0.59.0 (release/0.59)
+
 ## 0.58.0 (release/0.58)
 
 ### Changed — vta-sdk 0.96
