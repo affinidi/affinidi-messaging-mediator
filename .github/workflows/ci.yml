@@ -179,9 +179,14 @@ jobs:
   security:
     # cargo-audit and the Snyk scan from pipeline-rust, here so they gate
     # `nightly`. The workflow also runs its own fmt / check / clippy /
-    # cargo-deny, duplicating the jobs above. Skipped on fork PRs: the Snyk
-    # scan needs secrets a fork does not get.
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    # cargo-deny, duplicating the jobs above. Skipped on fork PRs and on
+    # Dependabot PRs: the Snyk scan needs Actions secrets neither gets, so it
+    # would fail on an empty token. cargo-deny above still checks advisories
+    # on those PRs, and the scan runs on the push to main after merge.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
     uses: affinidi/pipeline-rust/.github/workflows/checks-no-test.yaml@main
     # Every job the called workflow declares is checked at startup, enabled or not.
     permissions:
