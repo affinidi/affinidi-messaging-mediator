@@ -435,15 +435,17 @@ pub const DISCOVER_FEATURES_PARSE: u16 = 89;
 /// `e.p.me.res.forwarding.enqueue`, `e.p.message.tsp.forward.enqueue`.
 pub const FORWARD_ENQUEUE_ERROR: u16 = 90;
 
-/// Admin messages must include a `created_time` header. Problem code
-/// `e.p.message.created_time.missing`.
+/// No longer returned (the retired DIDComm administration protocol). Problem
+/// code `e.p.message.created_time.missing`.
 pub const ADMIN_MISSING_CREATED_TIME: u16 = 91;
 
 /// Authentication messages must include an `expires_time` header. Problem
 /// code `e.p.message.expires_time.missing`.
 pub const EXPIRES_TIME_MISSING: u16 = 92;
 
-/// Access list batch must contain 1 to 100 entries. Problem code
+/// No longer returned (the retired DIDComm ACL protocol); a
+/// `messaging/access-list/update` that would overfill the list is refused with
+/// `messaging/access-list/update:listFull`. Problem code
 /// `e.p.protocol.mediator.access_list.limit`.
 pub const ACCESS_LIST_BATCH_SIZE_ERROR: u16 = 93;
 

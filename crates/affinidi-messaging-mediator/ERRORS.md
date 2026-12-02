@@ -126,9 +126,9 @@ returned; they are kept so a number is never reused.
 | 88 | 501 | `e.p.me.not_implemented` | No | A Discover Features disclose was sent to the mediator, which does not read disclosures sent to itself |
 | 89 | 400 | `w.m.protocol.discover_features.queries.parse` | No | Couldn't parse the Discover Features queries |
 | 90 | 503 | `e.p.me.res.forwarding.enqueue`<br>`e.p.message.tsp.forward.enqueue` | Yes | Couldn't enqueue a message for remote forwarding |
-| 91 | 400 | `e.p.message.created_time.missing` | No | Admin messages must include a `created_time` header |
+| 91 | — | `e.p.message.created_time.missing` | — | No longer returned (the retired DIDComm administration protocol) |
 | 92 | 400 | `e.p.message.expires_time.missing` | No | Authentication messages must include an `expires_time` header |
-| 93 | 400 | `e.p.protocol.mediator.access_list.limit` | No | Access list batch must contain 1 to 100 entries |
+| 93 | — | `e.p.protocol.mediator.access_list.limit` | — | No longer returned (the retired DIDComm ACL protocol); an update that would overfill the list is refused with `messaging/access-list/update:listFull` |
 | 94 | 508 | `e.p.protocol.forwarding.loop_detected` | No | Forward exceeded `max_hops`, or its next hop resolves back to this mediator |
 | 95 | 503 | `e.p.limits.queue.peer` | Yes | Too many messages already waiting from this sender for this recipient |
 | 96 | 403 | `e.p.authorization.sender.mismatch` | No | The message's `from` is not the DID that authenticated the message (its signer or authcrypt sender) where the two must agree |

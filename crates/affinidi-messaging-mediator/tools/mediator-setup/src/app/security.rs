@@ -2,7 +2,7 @@
 
 use crate::consts::*;
 
-use super::{InputMode, SecurityPhase, WizardApp, WizardStep};
+use super::{InputMode, SecurityPhase, WizardApp};
 
 impl WizardApp {
     /// Enter the JWT-mode sub-phase of the Security step. Called once SSL
@@ -47,16 +47,5 @@ impl WizardApp {
             crate::consts::CORS_MODE_LIST => 2,
             _ => 0,
         };
-    }
-}
-
-impl WizardApp {
-    /// Defensive helper kept symmetric with [`Self::in_key_storage_subflow`].
-    /// Currently unused at call sites — the renderer reads
-    /// `security_phase` directly — but exposed so future help-bar /
-    /// back-nav code can branch on the same predicate.
-    #[allow(dead_code)]
-    pub fn in_security_subflow(&self) -> bool {
-        self.current_step == WizardStep::Security && self.security_phase.is_some()
     }
 }

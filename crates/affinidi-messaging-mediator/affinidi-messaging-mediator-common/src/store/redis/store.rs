@@ -1635,9 +1635,8 @@ impl AccountStore for RedisStore {
         account_type: &AccountType,
     ) -> Result<(), MediatorError> {
         // Update the role field. For admin-tier roles, ensure the DID
-        // is in the ADMINS set; for Standard, remove it. This wraps
-        // the legacy `account_change_type` + admin-set membership in
-        // one atomic operation.
+        // is in the ADMINS set; for Standard, remove it, in one atomic
+        // operation.
         let mut conn = self.get_connection().await?;
         let key = self.keys().did(did_hash);
         let role_str: String = account_type.to_owned().into();
