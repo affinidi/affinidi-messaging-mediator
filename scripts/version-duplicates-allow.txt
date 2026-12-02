@@ -8,7 +8,3 @@
 # fails once an entry's review-by date has passed: clear the duplicate, or
 # re-date the entry with what changed. It prints entries that match nothing as
 # stale; delete those.
-affinidi-messaging-sdk 2026-12-15 vta-sdk 0.96 (VTI, the 'vta' feature) and vti-specs are still on affinidi-tdk 0.51 / trust-tasks 0.43; cleared when VTI releases vta-sdk on trust-tasks 0.44 (VTI chore/trust-tasks-0.44) and this workspace moves its vta-sdk requirement
-affinidi-tdk 2026-12-15 vta-sdk 0.96 (VTI, the 'vta' feature) and vti-specs are still on affinidi-tdk 0.51 / trust-tasks 0.43; cleared when VTI releases vta-sdk on trust-tasks 0.44 (VTI chore/trust-tasks-0.44) and this workspace moves its vta-sdk requirement
-trust-tasks-proof 2026-12-15 vta-sdk 0.96 (VTI, the 'vta' feature) and vti-specs are still on affinidi-tdk 0.51 / trust-tasks 0.43; cleared when VTI releases vta-sdk on trust-tasks 0.44 (VTI chore/trust-tasks-0.44) and this workspace moves its vta-sdk requirement
-trust-tasks-rs 2026-12-15 vta-sdk 0.96 (VTI, the 'vta' feature) and vti-specs are still on affinidi-tdk 0.51 / trust-tasks 0.43; cleared when VTI releases vta-sdk on trust-tasks 0.44 (VTI chore/trust-tasks-0.44) and this workspace moves its vta-sdk requirement
