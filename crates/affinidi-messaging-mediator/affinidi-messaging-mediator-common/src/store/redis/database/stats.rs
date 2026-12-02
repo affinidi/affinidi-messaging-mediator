@@ -92,50 +92,6 @@ impl Database {
         Ok(())
     }
 
-    /// Increment WebSocket open count
-    pub async fn global_stats_increment_websocket_open(&self) -> Result<(), MediatorError> {
-        let mut con = self.get_connection().await?;
-
-        redis::cmd("HINCRBY")
-            .arg("GLOBAL")
-            .arg("WEBSOCKET_OPEN")
-            .arg(1)
-            .exec_async(&mut con)
-            .await
-            .map_err(|err| {
-                MediatorError::database_from_redis(
-                    error_codes::DB_OPERATION_ERROR,
-                    "INTERNAL".into(),
-                    &err,
-                    format!("Couldn't update GLOBAL(WEBSOCKET_OPEN) stats. Reason: {err}"),
-                )
-            })?;
-
-        Ok(())
-    }
-
-    /// Increment WebSocket close count
-    pub async fn global_stats_increment_websocket_close(&self) -> Result<(), MediatorError> {
-        let mut con = self.get_connection().await?;
-
-        redis::cmd("HINCRBY")
-            .arg("GLOBAL")
-            .arg("WEBSOCKET_CLOSE")
-            .arg(1)
-            .exec_async(&mut con)
-            .await
-            .map_err(|err| {
-                MediatorError::database_from_redis(
-                    error_codes::DB_OPERATION_ERROR,
-                    "INTERNAL".into(),
-                    &err,
-                    format!("Couldn't update GLOBAL(WEBSOCKET_CLOSE) stats. Reason: {err}"),
-                )
-            })?;
-
-        Ok(())
-    }
-
     /// Forward Queue length (FORWARD_Q stream)
     pub async fn get_forward_tasks_len(&self) -> Result<usize, MediatorError> {
         let mut con = self.get_connection().await?;
