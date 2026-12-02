@@ -21,7 +21,6 @@
 use crate::common::config::vta_cache::MediatorSecretCache;
 use affinidi_messaging_mediator_common::MediatorSecrets;
 use tracing::{debug, info, warn};
-use vta_sdk::did_secrets::DidSecretsBundle;
 use vta_sdk::integration::{
     self, SecretCache, SecretSource, StartupResult, TransportPreference, VtaIntegrationError,
     VtaServiceConfig,
@@ -167,18 +166,4 @@ pub(crate) async fn bootstrap_vta(
             integration::startup(service_config, cache).await
         }
     }
-}
-
-/// Re-run [`bootstrap_vta`]'s live fetch path. Used by the periodic
-/// refresh task. Always uses `Auto` transport — by the time this runs
-/// the listener is up, so the circular case (DIDComm to ourselves)
-/// resolves cleanly. Returns the refreshed bundle (or the unchanged
-/// cached one) on success.
-#[allow(dead_code)]
-pub(crate) async fn refresh_vta(
-    service_config: &VtaServiceConfig,
-    cache: &MediatorSecretCache,
-) -> Result<DidSecretsBundle, VtaIntegrationError> {
-    let result = integration::startup(service_config, cache).await?;
-    Ok(result.bundle)
 }

@@ -6,19 +6,6 @@ use tui_input::Input;
 use super::{DidPhase, InputMode, WizardApp, WizardStep};
 
 impl WizardApp {
-    /// Number of entries in the webvh-host selection list — kept as
-    /// a helper for future navigation code (e.g. up/down clamping)
-    /// though the renderer derives the count from `current_options()`
-    /// today.
-    #[allow(dead_code)]
-    pub(super) fn webvh_host_option_count(&self) -> usize {
-        // Pre provision-integration there was a list of VTA-registered
-        // webvh servers here. That list is gone — the VTA's template
-        // decides publishing — so only the two static self-host options
-        // remain.
-        2
-    }
-
     pub fn in_did_subflow(&self) -> bool {
         self.current_step == WizardStep::Did && self.did_phase.is_some()
     }

@@ -388,55 +388,6 @@ return 1
         .await
     }
 
-    /// Changes the type of an account to the new type
-    /// - `did_hash` - SHA256 hash of the DID
-    /// - `_type` - AccountType to change to
-    ///
-    /// Superseded by [`AccountStore::account_set_role`]; kept here as
-    /// a Redis-specific helper in case operator tooling needs the
-    /// legacy entry point.
-    ///
-    /// [`AccountStore::account_set_role`]: crate::store::AccountStore::account_set_role
-    #[allow(dead_code)]
-    pub(crate) async fn account_change_type(
-        &self,
-        did_hash: &str,
-        _type: &AccountType,
-    ) -> Result<(), MediatorError> {
-        let _span = span!(
-            Level::DEBUG,
-            "account_change_type",
-            "did_hash" = did_hash,
-            "new_type" = _type.to_string()
-        );
-
-        async move {
-            debug!("Changing account type");
-
-            let mut con = self.get_connection().await?;
-
-            redis::cmd("HSET")
-                .arg(self.keys().did(did_hash))
-                .arg("ROLE_TYPE")
-                .arg::<String>(_type.to_owned().into())
-                .exec_async(&mut con)
-                .await
-                .map_err(|err| {
-                    MediatorError::database_from_redis(
-                        error_codes::DB_OPERATION_ERROR,
-                        "NA".to_string(),
-                        &err,
-                        format!("Failed to change account type. Reason: {err}"),
-                    )
-                })?;
-            debug!("Account type changed successfully");
-
-            Ok(())
-        }
-        .instrument(_span)
-        .await
-    }
-
     /// Changes the queue limits of an account
     /// Assumes that all checks have been done prior to this call
     /// - `did_hash` - SHA256 hash of the DID

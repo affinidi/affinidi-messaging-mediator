@@ -119,17 +119,6 @@ affinidi-did-common.workspace = true
 ## Optional, behind the default-on `vta` feature.
 vta-sdk = { workspace = true, features = ["provision-client"], optional = true }
 
-# ── DID Resolution ───────────────────────────────────────────────────────
-## Used to resolve the VTA's DID document and extract VTARest /
-## DIDCommMessaging service endpoints without the operator having to paste
-## URLs.
-affinidi-did-resolver-cache-sdk.workspace = true
-
-# ── HTTP ─────────────────────────────────────────────────────────────────
-## Used for REST fallback + future trust-ping of service endpoints.
-## Must match vta-sdk's reqwest major so &Client types line up in auth_light.
-reqwest = { workspace = true, features = ["json", "rustls"] }
-
 # ── Random ───────────────────────────────────────────────────────────────
 ## Used to generate the ephemeral setup keypair seed. Matches the
 ## workspace-wide `rand = "0.10"` pin used by mediator-common.
@@ -146,7 +135,6 @@ arboard = "3"
 ring.workspace = true
 ## rcgen: self-signed SSL certificate generation (local dev only)
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-sha256.workspace = true
 ## `Zeroizing<T>` wrapper used by SealedHandoffState so the ephemeral
 ## HPKE seed / recipient secret / 16-byte nonce don't linger in heap
 ## memory after the sub-flow completes. Already a transitive dep
@@ -156,7 +144,6 @@ zeroize.workspace = true
 
 # ── Error Handling ───────────────────────────────────────────────────────
 anyhow = "1"
-thiserror.workspace = true
 
 # ── Date / Time ──────────────────────────────────────────────────────────
 ## `chrono::Duration` is the freshness-window type on VP-signed
