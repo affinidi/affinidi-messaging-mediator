@@ -6,9 +6,46 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.60.0 (2026-12-03)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Breaking — remove the Redis-only WebSocket stats helpers
+
+`DatabaseHandler::global_stats_increment_websocket_open` and
+`global_stats_increment_websocket_close` in `affinidi-messaging-mediator-common`
+are gone. Nothing called them: the mediator counts WebSocket opens and closes
+through `stats_increment(StatCounter::WebsocketOpen | WebsocketClose, n)`,
+which every store backend implements. Call that instead.
+
+### Breaking — move to the affinidi TDK 0.53 generation and vta-sdk 0.102
+
+- Every crate now builds on affinidi-tdk 0.53: affinidi-messaging-sdk 0.54,
+  affinidi-messaging-didcomm 0.17, affinidi-messaging-didcomm-v1 0.4,
+  affinidi-tsp 0.6, affinidi-secrets-resolver 0.7, affinidi-crypto 0.5,
+  affinidi-did-common 0.6, affinidi-data-integrity 0.10,
+  affinidi-did-resolver-cache-sdk 0.10, affinidi-tdk-common 0.9 and
+  affinidi-messaging-mediator-types 0.2. Their types appear in this
+  workspace's public APIs, so a consumer has to move to the same generation.
+- The `vta` feature now uses vta-sdk 0.102, the first VTI release on the
+  same generation.
+- `test-mediator`'s dev-dependency on affinidi-messaging-didcomm-service moves
+  to 0.42.
+
+### Changed — `ERRORS.md` marks codes 91 and 93 as no longer returned
+
+Code 91 (`e.p.message.created_time.missing`) and code 93
+(`e.p.protocol.mediator.access_list.limit`) belonged to the retired DIDComm
+administration and ACL protocols, and nothing has sent them since. A
+`messaging/access-list/update` that would overfill the list is refused with
+`messaging/access-list/update:listFull`. The numbers stay reserved.
+
+### Removed — unused internal code and dependencies
+
+- The unused `refresh_vta` helper (the `vta_refresh` task does the periodic
+  refresh) and the Redis store's `account_change_type`, superseded by the
+  atomic `account_set_role`.
+- Two unused `mediator-setup` wizard helpers, and its unused
+  `affinidi-did-resolver-cache-sdk`, `reqwest`, `sha256` and `thiserror`
+  dependencies.
 
 ## 0.59.0 (release/0.59)
 
