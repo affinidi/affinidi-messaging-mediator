@@ -242,8 +242,8 @@ impl RedisStore {
 
     /// Load `source` (an `atm-functions.lua` library; `origin` names it in
     /// the log) on [`StoreLifecycle::initialize`], rather than reading the
-    /// file at `lua_scripts_path`. The mediator passes the library compiled
-    /// into it, so the library it loads is always the one it was built with.
+    /// file at `lua_scripts_path`. For an embedder that ships the library
+    /// inside its binary; the mediator itself reads the file.
     pub fn with_library(mut self, source: impl Into<Arc<str>>, origin: impl Into<String>) -> Self {
         self.library_source = Some((source.into(), origin.into()));
         self
