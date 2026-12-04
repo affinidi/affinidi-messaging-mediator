@@ -17,6 +17,15 @@ use affinidi_messaging_mediator::commands;
 use affinidi_messaging_mediator::server::start;
 use clap::{Parser, Subcommand};
 
+// A release binary never ships `test-clock`: it turns off the forwarding SSRF
+// guard for loopback. Workspace builds can pull it in via feature unification.
+#[cfg(not(debug_assertions))]
+const _: () = assert!(
+    !affinidi_messaging_mediator_common::TEST_CLOCK,
+    "the test-only `test-clock` feature is enabled in a release `mediator` build; \
+     build the binary on its own: cargo build --release -p affinidi-messaging-mediator"
+);
+
 // ─── Allocator ──────────────────────────────────────────────────────────────
 //
 // Set on the binary only. A library that installs a #[global_allocator] forces

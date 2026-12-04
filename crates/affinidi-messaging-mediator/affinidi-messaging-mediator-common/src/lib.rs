@@ -33,6 +33,11 @@ pub mod did_web;
 
 pub mod error_codes;
 
+/// Whether this build has the test-only `test-clock` feature, which relaxes the
+/// forwarding egress guard to admit loopback and plaintext next hops. The
+/// `mediator` binary refuses to build in release mode when it is set.
+pub const TEST_CLOCK: bool = cfg!(feature = "test-clock");
+
 /// The account a DID names, and its hash. Every place the mediator keys
 /// storage, sessions or access control by a DID goes through it, so a did:scid
 /// identity is one account whether or not the DID URL it presents carries a
