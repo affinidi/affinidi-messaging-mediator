@@ -31,6 +31,7 @@ mod direct_delivery_queue_limits;
 mod direct_delivery_uniform_refusal;
 mod explicit_allow_auth_gate;
 mod fjall_backend;
+mod forward_egress_refusal;
 mod forward_recipient_admission;
 mod forwarding_abandonment_report;
 mod forwarding_processor;
