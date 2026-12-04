@@ -35,7 +35,8 @@ pub mod error_codes;
 
 /// Whether this build has the test-only `test-clock` feature, which relaxes the
 /// forwarding egress guard to admit loopback and plaintext next hops. The
-/// `mediator` binary refuses to build in release mode when it is set.
+/// `mediator` binary refuses to build in release mode, and to start in any
+/// build, when it is set.
 pub const TEST_CLOCK: bool = cfg!(feature = "test-clock");
 
 /// The account a DID names, and its hash. Every place the mediator keys

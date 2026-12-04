@@ -127,6 +127,16 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
+    // Debug builds compile with `test-clock` (the workspace unifies it in), so
+    // refuse at startup in every profile; the release check above is earlier.
+    if affinidi_messaging_mediator_common::TEST_CLOCK {
+        eprintln!(
+            "refusing to start: this `mediator` binary was built with the test-only \
+             `test-clock` feature; build it on its own: cargo build -p affinidi-messaging-mediator"
+        );
+        std::process::exit(1);
+    }
+
     let cli = Cli::parse();
 
     // Subcommand first, server second: no subcommand means "run the
