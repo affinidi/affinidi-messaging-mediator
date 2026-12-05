@@ -1227,6 +1227,97 @@ mod tests {
         assert_eq!(resp.issuer.as_deref(), Some("did:example:mediator"));
         assert_eq!(resp.recipient.as_deref(), Some("did:example:alice"));
     }
+    /// A standard account with every capability on and the self-change bits as
+    /// `ruleset` leaves them.
+    fn standard_with(ruleset: &str) -> (Session, MediatorACLSet) {
+        let acls = MediatorACLSet::from_string_ruleset(ruleset).expect("ruleset");
+        let session = Session {
+            session_id: "test-session".to_string(),
+            account_type: AccountType::Standard,
+            acls: acls.clone(),
+            ..Default::default()
+        };
+        (session, acls)
+    }
+
+    #[test]
+    fn a_capability_without_its_self_change_bit_is_not_the_accounts_to_change() {
+        // What error 80 (`w.m.protocol.acls.change.denied`) refused in the retired
+        // DIDComm ACL protocol: a non-admin changing a capability whose
+        // self-change bit is clear. `account/update` refuses it with
+        // `selfChangeDenied`.
+        let (session, acls) = standard_with("ALLOW_ALL, DENY_ALL_SELF_CHANGE");
+        for flag in [
+            "sendMessages",
+            "receiveMessages",
+            "sendForwarded",
+            "receiveForwarded",
+            "createInvites",
+            "anonReceive",
+        ] {
+            let err = ensure_self_manageable(&serde_json::json!({ flag: false }), &acls, &session)
+                .expect_err("a capability without its self-change bit is refused");
+            let (code, status) = problem_of(&err);
+            assert!(
+                code.ends_with("messaging/account/update:selfChangeDenied"),
+                "{flag}: unexpected problem code {code}"
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN.as_u16(), "{flag}");
+        }
+        let other_mode = match acls.get_access_list_mode().0 {
+            AccessListModeType::ExplicitAllow => "explicitDeny",
+            AccessListModeType::ExplicitDeny => "explicitAllow",
+        };
+        assert!(
+            ensure_self_manageable(
+                &serde_json::json!({ "accessListMode": other_mode }),
+                &acls,
+                &session
+            )
+            .is_err(),
+            "the access-list mode without its self-change bit is refused"
+        );
+
+        // Restating the current value is not a change.
+        ensure_self_manageable(
+            &serde_json::json!({ "sendMessages": true }),
+            &acls,
+            &session,
+        )
+        .expect("the current value is not a change");
+    }
+
+    #[test]
+    fn a_capability_with_its_self_change_bit_is_the_accounts_to_change() {
+        let (session, acls) = standard_with("ALLOW_ALL, ALLOW_ALL_SELF_CHANGE");
+        ensure_self_manageable(
+            &serde_json::json!({ "sendMessages": false, "anonReceive": false }),
+            &acls,
+            &session,
+        )
+        .expect("self-change bits set: the account may change these");
+    }
+
+    #[test]
+    fn the_admin_only_flags_are_never_the_accounts_to_change() {
+        // Even with every self-change and self-manage bit set.
+        let (session, acls) = standard_with("ALLOW_ALL, ALLOW_ALL_SELF_CHANGE");
+        for request in [
+            serde_json::json!({ "blocked": true }),
+            serde_json::json!({ "local": !acls.get_local() }),
+            serde_json::json!({ "selfManageList": false }),
+            serde_json::json!({ "selfManageSendQueueLimit": false }),
+            serde_json::json!({ "selfManageReceiveQueueLimit": false }),
+        ] {
+            let err = ensure_self_manageable(&request, &acls, &session)
+                .expect_err("an admin-only flag is refused");
+            let (code, _) = problem_of(&err);
+            assert!(
+                code.ends_with("messaging/account/update:selfChangeDenied"),
+                "{request}: unexpected problem code {code}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, feature = "tsp"))]

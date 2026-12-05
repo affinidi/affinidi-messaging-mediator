@@ -114,7 +114,7 @@ returned; they are kept so a number is never reused.
 | 76 | 500 | `e.p.message.recipients.too_many` | No | There are too many recipients for this message |
 | 77 | — | `e.p.me.storage.message.error` | — | No longer returned; a handled message with nothing to answer (a ping with `response_requested: false`) is a `200` with `data: "Empty"` |
 | 78 | — | `e.p.me.res.storage.pubsub.subscribe` | — | No longer returned; a failed subscribe is 14 |
-| 79 | 400 | `w.m.message.header.ephemeral.invalid` | No | The `ephemeral` header isn't a JSON boolean. Treated as false; the message is still sent |
+| 79 | NA | `w.m.message.header.ephemeral.invalid` | No | A forward's `ephemeral` header isn't a JSON boolean. A warning, not a refusal: the header is treated as false, the forward is still accepted, and this problem report is queued for the sender |
 | 80 | — | `w.m.protocol.acls.change.denied` | — | No longer returned; the Trust Task is refused with `messaging/account/update:selfChangeDenied` |
 | 81 | — | `w.m.protocol.mediator.accounts.parse` | — | No longer returned (the retired DIDComm accounts protocol) |
 | 82 | — | `w.m.protocol.mediator.acls.parse` | — | No longer returned (the retired DIDComm ACL protocol) |
