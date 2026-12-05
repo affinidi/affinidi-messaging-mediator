@@ -670,6 +670,65 @@ async fn access_list_self_lifecycle() {
     assert_eq!(cleared.access_list_count, 0);
 }
 
+/// One `access-list/update` names at most 100 entries, `add` and `remove`
+/// together. Over that the whole request is refused with `malformedRequest`
+/// and the list is left as it was — never truncated to the first 100.
+#[tokio::test]
+async fn access_list_update_is_capped_at_100_entries() {
+    let env = TestEnvironment::spawn()
+        .await
+        .expect("spawn test environment");
+
+    let alice = env.add_user("alice").await.expect("add alice");
+    env.atm
+        .profile_add(&alice.profile, true)
+        .await
+        .expect("enable websocket for alice");
+    let entries = |from: usize, n: usize| -> Vec<String> {
+        (from..from + n)
+            .map(|i| sha256::digest(format!("did:example:cap-{i}")))
+            .collect()
+    };
+    let tasks = env.atm.trust_tasks();
+    let update = |add: Vec<String>, remove: Vec<String>| {
+        tasks.access_list_update(&alice.profile, None, false, add, remove)
+    };
+    let refused_as_malformed = |result: Result<_, _>| {
+        let error = format!("{:?}", result.expect_err("over the cap must be refused"));
+        assert!(error.contains("malformedRequest"), "{error}");
+    };
+
+    // Exactly 100 is accepted.
+    let at_cap = update(entries(0, 100), vec![])
+        .await
+        .expect("100 entries are within the cap");
+    assert_eq!(at_cap.added.len(), 100);
+    assert_eq!(at_cap.access_list_count, 100);
+
+    // 101 is refused whole, whichever list carries it; nothing is applied.
+    refused_as_malformed(update(entries(100, 101), vec![]).await);
+    refused_as_malformed(update(vec![], entries(0, 101)).await);
+    // `add` and `remove` count together: 60 + 41 is over.
+    refused_as_malformed(update(entries(100, 60), entries(0, 41)).await);
+
+    let listed = tasks
+        .access_list_list(&alice.profile, None, None, None, None)
+        .await
+        .expect("list access list");
+    assert_eq!(
+        listed.access_list_count, 100,
+        "a refused update changes nothing"
+    );
+
+    // 60 + 40 is at the cap and applies.
+    let mixed = update(entries(100, 60), entries(0, 40))
+        .await
+        .expect("60 to add and 40 to remove are within the cap");
+    assert_eq!(mixed.added.len(), 60);
+    assert_eq!(mixed.removed.len(), 40);
+    assert_eq!(mixed.access_list_count, 120);
+}
+
 #[tokio::test]
 async fn audit_and_config_readers_deny_a_non_admin() {
     // The generic audit/list and config/show consumers (which replaced the

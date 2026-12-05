@@ -348,9 +348,28 @@ async fn an_admin_adds_and_removes_accounts_and_edits_an_access_list() {
         .expect("membership check");
     assert!(member.entries.is_empty(), "the operator is not on it");
     let changed = console
-        .update_access_list(target, false, vec![], vec![alice.did_hash()])
+        .update_access_list(target.clone(), false, vec![], vec![alice.did_hash()])
         .await
         .expect("remove the entry");
+    assert_eq!(changed.access_list_count, 0);
+
+    // More than one update's worth (100 entries) is sent in batches and
+    // answered as one change.
+    let many: Vec<String> = (0..150)
+        .map(|i| sha256::digest(format!("did:example:batch-{i}")))
+        .collect();
+    let changed = console
+        .update_access_list(target.clone(), false, many.clone(), vec![])
+        .await
+        .expect("150 entries in two updates");
+    assert_eq!(changed.added.len(), 150);
+    assert_eq!(changed.access_list_count, 150);
+    let changed = console
+        .update_access_list(target, true, many[..30].to_vec(), many[..90].to_vec())
+        .await
+        .expect("clear, add 30, remove 90");
+    assert_eq!(changed.added.len(), 30);
+    assert_eq!(changed.removed.len(), 30);
     assert_eq!(changed.access_list_count, 0);
 
     // A standard account can't touch another account's list, and one that
