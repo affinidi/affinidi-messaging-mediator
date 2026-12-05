@@ -25,6 +25,11 @@ pub mod peer_text;
 pub mod packer;
 pub use packer::SystemMessagePacker;
 
+// Which next-hop endpoints this mediator forwards to — shared by the
+// processor (at send) and the mediator (when a forward is routed).
+pub mod egress;
+pub use egress::{forwarding_egress_policy, vet_forward_endpoint};
+
 // The processor reports each forward's fate (relayed, retrying, abandoned,
 // expired) to an injected observer — the mediator's traffic monitor.
 pub mod observer;

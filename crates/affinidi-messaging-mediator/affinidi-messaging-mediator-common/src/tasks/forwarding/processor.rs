@@ -32,6 +32,7 @@ use crate::error_codes;
 use crate::errors::MediatorError;
 use crate::store::{prelude::*, types::ForwardQueueEntry};
 use crate::tasks::forwarding::config::ForwardingConfig;
+use crate::tasks::forwarding::egress::forwarding_egress_policy;
 use crate::tasks::forwarding::observer::{ForwardOutcome, ForwardTransport, ForwardingObserver};
 use crate::tasks::forwarding::packer::SystemMessagePacker;
 use crate::time::{unix_timestamp_millis, unix_timestamp_secs};
@@ -262,26 +263,11 @@ impl HttpClientPool {
                 "forwarding HTTP client accepts invalid TLS certificates (test-clock build — NOT for production)"
             );
         }
-        // Public-internet posture: https/wss only, globally-routable addresses
-        // only, no special-use names. Deployments running an internal mediator
-        // mesh (private-range peers) need an operator-configured allow-list —
-        // tracked as a follow-up; the secure default is fail-closed.
-        #[allow(unused_mut)]
-        let mut policy = EgressPolicy::public_internet();
-        // Integration-test builds only (`test-clock`, the fixture-mode marker —
-        // never a default and never a production build): admit loopback +
-        // plaintext http/ws so the test harness can forward between mediators on
-        // 127.0.0.1. A release mediator keeps the fail-closed policy above.
+        let policy = forwarding_egress_policy();
         #[cfg(feature = "test-clock")]
-        {
-            policy = policy.with_dev_loopback(
-                affinidi_net_guard::DevLoopback::acknowledge_ssrf_protection_disabled_for_loopback(
-                ),
-            );
-            warn!(
-                "forwarding egress guard: loopback/plaintext next hops permitted (test-clock build — NOT for production)"
-            );
-        }
+        warn!(
+            "forwarding egress guard: loopback/plaintext next hops permitted (test-clock build — NOT for production)"
+        );
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .danger_accept_invalid_certs(accept_invalid_certs)

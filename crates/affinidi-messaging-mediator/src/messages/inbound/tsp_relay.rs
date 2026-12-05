@@ -12,6 +12,8 @@ use http::StatusCode;
 
 use super::tsp::{deliver_opaque, resolve_tsp_vid, tsp_problem};
 use crate::messages::delivery_gate::{Ingress, Sender};
+#[cfg(feature = "tsp")]
+use affinidi_messaging_mediator_common::tasks::forwarding::vet_forward_endpoint;
 
 /// What the mediator does with one step of a routed TSP message addressed to it.
 #[cfg(feature = "tsp")]
@@ -220,6 +222,8 @@ async fn forward_tsp_remote(
 enum TspRelay {
     /// Relay to this transport URL.
     Direct(String),
+    /// A transport URL the forwarding egress policy refuses: `(url, why)`.
+    NotPermitted(String, String),
     /// The VID names its mediator by **DID**. That mediator's own document
     /// carries the transport URL, one resolve away.
     ViaMediator(String),
@@ -254,10 +258,12 @@ fn classify_tsp_relay(
     self_authorities: &std::collections::HashSet<(String, u16)>,
 ) -> TspRelay {
     if let Some(url) = resolved.endpoints.first() {
-        return if crate::server::uri_points_at_self(url.as_str(), self_authorities) {
-            TspRelay::Loop(url.to_string())
-        } else {
-            TspRelay::Direct(url.to_string())
+        if crate::server::uri_points_at_self(url.as_str(), self_authorities) {
+            return TspRelay::Loop(url.to_string());
+        }
+        return match vet_forward_endpoint(url.as_str()) {
+            Ok(()) => TspRelay::Direct(url.to_string()),
+            Err(e) => TspRelay::NotPermitted(url.to_string(), e.to_string()),
         };
     }
 
@@ -319,6 +325,9 @@ async fn tsp_forward_endpoint(
             }
             return Ok(url);
         }
+        TspRelay::NotPermitted(url, why) => {
+            return Err(endpoint_not_permitted(session, next, &url, &why));
+        }
         TspRelay::Loop(what) => {
             return Err(tsp_problem(
                 session,
@@ -373,6 +382,7 @@ async fn tsp_forward_endpoint(
             }
             Ok(url)
         }
+        TspRelay::NotPermitted(url, why) => Err(endpoint_not_permitted(session, next, &url, &why)),
         TspRelay::Loop(what) => Err(tsp_problem(
             session,
             error_codes::FORWARD_LOOP_DETECTED,
@@ -395,6 +405,19 @@ async fn tsp_forward_endpoint(
             StatusCode::NOT_FOUND,
         )),
     }
+}
+
+/// A next hop whose transport URL the forwarding egress policy refuses. The
+/// sender gets the uniform refusal; the reason is logged.
+#[cfg(feature = "tsp")]
+fn endpoint_not_permitted(session: &Session, next: &str, url: &str, why: &str) -> MediatorError {
+    crate::messages::delivery_refused(
+        session,
+        None,
+        &format!(
+            "TSP next hop {next} relays to {url}, which this mediator does not forward to: {why}"
+        ),
+    )
 }
 
 /// Unit coverage for the TSP relay classifier — the DID-vs-URL decision that
@@ -460,6 +483,26 @@ mod tsp_relay_tests {
             classify_tsp_relay(&mediator, US, &no_authorities()),
             TspRelay::Direct(PEER_URL.to_string())
         );
+    }
+
+    /// An advertised internal transport URL is refused when the message is
+    /// routed, not queued for the processor to refuse at send.
+    #[test]
+    fn an_internal_url_is_not_permitted() {
+        for url in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/inbound",
+            "wss://169.254.169.254/",
+        ] {
+            let peer = vid("did:web:peer.example", &[url], &[]);
+            assert!(
+                matches!(
+                    classify_tsp_relay(&peer, US, &no_authorities()),
+                    TspRelay::NotPermitted(ref refused, _) if refused == url
+                ),
+                "{url} must not be accepted as a relay hop"
+            );
+        }
     }
 
     /// A VID that publishes its own URL is relayed straight there — the

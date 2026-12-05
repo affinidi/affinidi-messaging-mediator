@@ -22,7 +22,7 @@ use affinidi_did_common::Document;
 use affinidi_messaging_didcomm::message::{Attachment, Message};
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_mediator_common::store::types::ForwardQueueEntry;
-use affinidi_messaging_mediator_common::tasks::forwarding::RelayMode;
+use affinidi_messaging_mediator_common::tasks::forwarding::{RelayMode, vet_forward_endpoint};
 use affinidi_messaging_sdk::messages::compat::UnpackMetadata;
 use affinidi_messaging_sdk::{
     messages::problem_report::{ProblemReport, ProblemReportScope, ProblemReportSorter},
@@ -1238,6 +1238,9 @@ enum EndpointHop {
     Local,
     /// A remote mediator, reachable at this URL — enqueue to `FORWARD_Q`.
     Remote(String),
+    /// A URL the forwarding egress policy refuses (an internal address, a
+    /// special-use name, plaintext): `(url, why)`. Refused before queueing.
+    NotPermitted(String, String),
     /// The endpoint names a mediator by **DID** rather than by URL. That
     /// mediator's own document carries the transport URL, one resolve away.
     Indirect(String),
@@ -1277,7 +1280,10 @@ fn classify_endpoint(
             );
             return Some(EndpointHop::Local);
         }
-        return Some(EndpointHop::Remote(uri.to_string()));
+        return Some(match vet_forward_endpoint(uri) {
+            Ok(()) => EndpointHop::Remote(uri.to_string()),
+            Err(e) => EndpointHop::NotPermitted(uri.to_string(), e.to_string()),
+        });
     }
 
     // A DID naming another mediator. This is the shape the VTI stack publishes
@@ -1319,6 +1325,17 @@ fn refuse_blocked(state: &SharedData, next: &str, hop: RemoteHop) -> NextHop {
         };
     }
     NextHop::Remote(hop)
+}
+
+/// A next hop whose endpoint the forwarding egress policy refuses. Final: the
+/// processor would refuse the same URL, so nothing is queued.
+fn not_permitted(next: &str, url: &str, why: &str) -> NextHop {
+    NextHop::Unroutable {
+        reason: format!(
+            "next hop ({next}) relays to ({url}), which this mediator does not forward to: {why}"
+        ),
+        retryable: false,
+    }
 }
 
 /// Each of the endpoint, relay DID and next hop is compared in its
@@ -1384,6 +1401,7 @@ async fn service_endpoint_for_remote(
                     },
                 );
             }
+            Some(EndpointHop::NotPermitted(url, why)) => return not_permitted(next, &url, &why),
             // Remembered, but the scan continues: a later entry naming this
             // mediator directly still wins.
             Some(EndpointHop::Indirect(did)) if peer_mediator.is_none() => {
@@ -1431,6 +1449,7 @@ async fn service_endpoint_for_remote(
                     },
                 );
             }
+            Some(EndpointHop::NotPermitted(url, why)) => return not_permitted(next, &url, &why),
             // A second hop of indirection is deliberately not chased.
             Some(EndpointHop::Indirect(_)) | None => {}
         }
@@ -1950,6 +1969,27 @@ mod tests {
             classify_endpoint("\"https://peer.example.com\"", US, &no_authorities()),
             Some(EndpointHop::Remote("https://peer.example.com".to_string()))
         );
+    }
+
+    /// An advertised internal endpoint is refused when the forward is routed,
+    /// not queued for the processor to refuse at send.
+    #[test]
+    fn classify_endpoint_refuses_internal_and_metadata_urls() {
+        for uri in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.100.100.200/latest/meta-data/",
+            "https://10.0.0.5/inbound",
+            "wss://169.254.169.254/",
+            "https://metadata.internal/inbound",
+        ] {
+            assert!(
+                matches!(
+                    classify_endpoint(uri, US, &no_authorities()),
+                    Some(EndpointHop::NotPermitted(ref url, _)) if url == uri
+                ),
+                "{uri} must not be accepted as a relay hop"
+            );
+        }
     }
 
     #[test]
