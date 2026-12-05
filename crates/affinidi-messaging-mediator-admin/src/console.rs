@@ -162,6 +162,11 @@ pub const MUX_ADMIN_SINCE: (u64, u64, u64) = (0, 52, 0);
 /// most, each revoking up to 500 grants.
 pub const MUX_REVOKE_MAX_ROUNDS: usize = 20;
 
+/// Most entries one `messaging/access-list/update` may name, `add` and
+/// `remove` together; the mediator refuses a larger one whole.
+/// [`MediatorConsole::update_access_list`] sends more as several updates.
+pub const ACCESS_LIST_UPDATE_MAX_ENTRIES: usize = 100;
+
 /// The first mediator release that serves account activity times
 /// (`includeActivity` on `account/get` and `account/list`).
 pub const ACTIVITY_SINCE: (u64, u64, u64) = (0, 28, 33);
@@ -799,6 +804,11 @@ impl MediatorConsole {
     /// and removed, and the new count. The console's own list needs
     /// `selfManageList` (or an administrator); another account's, an
     /// administrator.
+    ///
+    /// More than [`ACCESS_LIST_UPDATE_MAX_ENTRIES`] entries are sent as
+    /// several updates, in order: `clear` with the first, every `add` before
+    /// any `remove`. Each update is atomic, the whole change is not: if one
+    /// fails, the updates before it stay applied and the error is returned.
     pub async fn update_access_list(
         &self,
         target: Target,
@@ -818,13 +828,33 @@ impl MediatorConsole {
                 "nothing to change: clear, add or remove entries".into(),
             ));
         }
-        self.call(
-            "messaging/access-list/update",
-            self.atm
-                .trust_tasks()
-                .access_list_update(&self.profile, target, clear, add, remove),
-        )
-        .await
+        let mut merged: Option<access_list::update::v0_1::Response> = None;
+        for (i, (add, remove)) in access_list_batches(add, remove).into_iter().enumerate() {
+            let answer = self
+                .call(
+                    "messaging/access-list/update",
+                    self.atm.trust_tasks().access_list_update(
+                        &self.profile,
+                        target.clone(),
+                        clear && i == 0,
+                        add,
+                        remove,
+                    ),
+                )
+                .await?;
+            merged = Some(match merged {
+                None => answer,
+                Some(mut so_far) => {
+                    so_far.added.extend(answer.added);
+                    so_far.removed.extend(answer.removed);
+                    so_far.access_list_count = answer.access_list_count;
+                    so_far.ext = answer.ext;
+                    so_far
+                }
+            });
+        }
+        // `access_list_batches` yields at least one batch.
+        merged.ok_or_else(|| ConsoleError::Invalid("nothing to change".into()))
     }
 
     /// Both queues of an account, live; `peers` adds the top counterparties.
@@ -1384,9 +1414,74 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
+/// Split an access-list change into updates of at most
+/// [`ACCESS_LIST_UPDATE_MAX_ENTRIES`] entries each, keeping the order the
+/// mediator applies them in: every `add` entry before any `remove` entry.
+/// Always at least one batch, so a bare `clear` is still sent.
+fn access_list_batches(add: Vec<String>, remove: Vec<String>) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut batches = Vec::new();
+    let mut add = add.into_iter().peekable();
+    let mut remove = remove.into_iter().peekable();
+    loop {
+        let batch_add: Vec<String> = add.by_ref().take(ACCESS_LIST_UPDATE_MAX_ENTRIES).collect();
+        let batch_remove: Vec<String> = remove
+            .by_ref()
+            .take(ACCESS_LIST_UPDATE_MAX_ENTRIES - batch_add.len())
+            .collect();
+        batches.push((batch_add, batch_remove));
+        if add.peek().is_none() && remove.peek().is_none() {
+            return batches;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(prefix: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}{i}")).collect()
+    }
+
+    fn sizes(batches: &[(Vec<String>, Vec<String>)]) -> Vec<(usize, usize)> {
+        batches.iter().map(|(a, r)| (a.len(), r.len())).collect()
+    }
+
+    #[test]
+    fn an_access_list_change_within_the_cap_is_one_update() {
+        assert_eq!(sizes(&access_list_batches(vec![], vec![])), [(0, 0)]);
+        assert_eq!(
+            sizes(&access_list_batches(names("a", 60), names("r", 40))),
+            [(60, 40)]
+        );
+        assert_eq!(
+            sizes(&access_list_batches(names("a", 100), vec![])),
+            [(100, 0)]
+        );
+    }
+
+    #[test]
+    fn a_larger_access_list_change_is_split_in_order() {
+        assert_eq!(
+            sizes(&access_list_batches(names("a", 60), names("r", 41))),
+            [(60, 40), (0, 1)]
+        );
+        assert_eq!(
+            sizes(&access_list_batches(names("a", 250), names("r", 120))),
+            [(100, 0), (100, 0), (50, 50), (0, 70)]
+        );
+        // Nothing lost, nothing reordered.
+        let batches = access_list_batches(names("a", 250), names("r", 120));
+        let adds: Vec<String> = batches.iter().flat_map(|(a, _)| a.clone()).collect();
+        let removes: Vec<String> = batches.iter().flat_map(|(_, r)| r.clone()).collect();
+        assert_eq!(adds, names("a", 250));
+        assert_eq!(removes, names("r", 120));
+        assert!(
+            batches
+                .iter()
+                .all(|(a, r)| a.len() + r.len() <= ACCESS_LIST_UPDATE_MAX_ENTRIES)
+        );
+    }
 
     fn account(role: &str, acl: Value) -> account::get::v0_2::Account {
         serde_json::from_value(serde_json::json!({

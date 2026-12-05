@@ -192,7 +192,7 @@ The number (for logs and REST error bodies) is in 120–139.
 
 | Error Code | HTTP Status Code | Trust Task Code | Retryable? | Cause |
 | ---------: | :--------------: | :-------------- | :--------: | :---- |
-| 120 | 400 | `malformedRequest` | No | The document, its payload or a value in it (an ACL, a cursor, a queue limit) is not valid for the task |
+| 120 | 400 | `malformedRequest` | No | The document, its payload or a value in it (an ACL, a cursor, a queue limit) is not valid for the task, or the request names more than the task takes at once (`messaging/acl/get`: 100 DIDs; `messaging/access-list/update`: 100 entries, `add` and `remove` together, refused whole) |
 | 121 | 501 | `unsupportedType` | No | The mediator does not serve this Trust Task type (or mux tasks while mux is off) |
 | 122 | 501 | `unsupportedVersion` | No | The type is served, but not at this version |
 | 123 | 403 | `expired` | No | `expiresAt` has passed, or the document is outside the acceptance window |

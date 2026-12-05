@@ -8,6 +8,34 @@ use super::*;
 /// Most DIDs one `messaging/acl/get` may name: the store's batch read limit.
 pub(super) const ACL_GET_MAX_DIDS: usize = 100;
 
+/// Most entries one `messaging/access-list/update` may name, `add` and
+/// `remove` together. The pinned schema does not bound either list (no
+/// `maxItems`), and every entry is a store write, so a larger update is
+/// refused whole — never truncated. Clients send more as several updates.
+pub(super) const ACCESS_LIST_UPDATE_MAX_ENTRIES: usize = 100;
+
+/// Refuse an `access-list/update` naming more than
+/// [`ACCESS_LIST_UPDATE_MAX_ENTRIES`] entries across `add` and `remove`.
+fn check_access_list_update_size(
+    session: &Session,
+    add: usize,
+    remove: usize,
+) -> Result<(), MediatorError> {
+    let total = add.saturating_add(remove);
+    if total > ACCESS_LIST_UPDATE_MAX_ENTRIES {
+        return Err(tt_problem(
+            session,
+            "malformedRequest",
+            format!(
+                "`add` and `remove` may name at most {ACCESS_LIST_UPDATE_MAX_ENTRIES} entries \
+                 together; this request names {total} ({add} to add, {remove} to remove)"
+            ),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    Ok(())
+}
+
 /// Handle `messaging/acl/get`: self-or-admin, read-only, batched. Returns one entry
 /// per known DID and lists any unknown DIDs separately.
 pub(super) async fn consume_acl_get(
@@ -248,6 +276,13 @@ pub(super) async fn consume_access_list_update(
 ) -> Result<Value, MediatorError> {
     use access_list::update::v0_1::{Response, Vid};
     validate_tt_basic(&typed, session, mediator_did, now)?;
+    // Bounded before any store read or write: the whole request is refused,
+    // nothing is applied.
+    check_access_list_update_size(
+        session,
+        typed.payload.add.as_ref().map_or(0, Vec::len),
+        typed.payload.remove.as_ref().map_or(0, Vec::len),
+    )?;
     let target_hash = typed.payload.did.to_string();
     authorize_access_list(state, session, sender_kid, &target_hash, true).await?;
 
@@ -406,4 +441,39 @@ pub(super) async fn consume_access_list_list(
     )?;
     serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
         .map_err(serialize_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(add: usize, remove: usize) -> (String, u16) {
+        match check_access_list_update_size(&Session::default(), add, remove)
+            .expect_err("an update over the cap must be refused")
+        {
+            MediatorError::MediatorError(_, _, _, report, status, _) => (report.code, status),
+            other => panic!("expected a problem report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_access_list_update_up_to_the_cap_is_accepted() {
+        for (add, remove) in [(0, 0), (1, 0), (0, 1), (100, 0), (0, 100), (60, 40)] {
+            assert!(
+                check_access_list_update_size(&Session::default(), add, remove).is_ok(),
+                "{add} to add and {remove} to remove is within the cap"
+            );
+        }
+    }
+
+    #[test]
+    fn an_access_list_update_over_the_cap_is_refused_whole() {
+        // `add` and `remove` count together: neither alone is over the cap
+        // in the last case.
+        for (add, remove) in [(101, 0), (0, 101), (60, 41), (usize::MAX, usize::MAX)] {
+            let (code, status) = refusal(add, remove);
+            assert!(code.ends_with("malformedRequest"), "{code}");
+            assert_eq!(status, 400);
+        }
+    }
 }

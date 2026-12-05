@@ -43,9 +43,9 @@ pub use address_book::{AddressBook, AddressEntry, account_hash};
 /// The connection signal [`MediatorConsole::connection_state`] reports.
 pub use affinidi_messaging_core::ConnState;
 pub use console::{
-    ACTIVITY_SINCE, CONFIG_PATCH_SINCE, Capabilities, ConsoleOptions, InspectedMessage,
-    MUX_ADMIN_SINCE, MUX_REVOKE_MAX_ROUNDS, MediatorConsole, Mode, OPERATIONS_SINCE, STATS_SINCE,
-    Target,
+    ACCESS_LIST_UPDATE_MAX_ENTRIES, ACTIVITY_SINCE, CONFIG_PATCH_SINCE, Capabilities,
+    ConsoleOptions, InspectedMessage, MUX_ADMIN_SINCE, MUX_REVOKE_MAX_ROUNDS, MediatorConsole,
+    Mode, OPERATIONS_SINCE, STATS_SINCE, Target,
 };
 pub use error::{BoxError, ConsoleError, Result, with_deadline};
 pub use grants::{BulkRevokeOutcome, GrantKey, GrantRevokeResult, GrantSelection, revoke_summary};
