@@ -1074,6 +1074,19 @@ relay_mode = "blind"
 ### gated). Ignored in blind mode.
 relay_trusted_mediators = ""
 
+### Env: PROCESSOR_FORWARDING_EGRESS_ALLOWED_CIDRS
+### Comma-separated private CIDR ranges a next hop may be at, for peer mediators
+### on an internal network, e.g. "10.20.0.0/16, fd00:1234::/32". Empty (the
+### default) forwards to globally routable addresses only. Each range must sit
+### inside 10/8, 172.16/12, 192.168/16, 100.64/10 or fc00::/7 and must not cover
+### a cloud-metadata address (100.100.100.200, fd00:ec2::254): "fd00::/8" and
+### "100.64.0.0/10" are refused, so list narrower ranges. Loopback and
+### link-local addresses are never admitted.
+### Peers are still reached over https/wss, by address or an ordinary DNS name:
+### special-use names (*.internal, *.local, single labels) stay refused. A value
+### that is not a CIDR stops startup.
+egress_allowed_cidrs = ""
+
 [processors.message_expiry_cleanup]
 ### Env: PROCESSOR_MESSAGE_EXPIRY_CLEANUP_ENABLED
 ### Enable the message expiry cleanup processor

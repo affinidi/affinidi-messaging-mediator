@@ -12,5 +12,8 @@
 - A client that waited for that problem report now gets the refusal as the
   reply to its send (R3.6). The send-time check still runs, because what a
   name resolves to can change after the forward is queued.
+- A deployment whose peer mediators sit on private addresses was already
+  refused at send; it now sets `processors.forwarding.egress_allowed_cidrs`
+  (see the Added entry) to reach them.
 - `mediator-common` exposes the shared policy as
   `tasks::forwarding::forwarding_egress_policy` and `vet_forward_endpoint`.

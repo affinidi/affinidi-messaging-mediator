@@ -195,6 +195,14 @@ pub struct ForwardingConfigRaw {
     /// Comma-separated allowlist of trusted peer-mediator DIDs (rewrap mode).
     #[serde(default)]
     pub relay_trusted_mediators: String,
+    /// Comma-separated private CIDR ranges a next hop may be at, for peer
+    /// mediators on an internal network (`"10.20.0.0/16, fd00:1234::/32"`).
+    /// Empty admits globally routable addresses only. Each range must sit
+    /// inside 10/8, 172.16/12, 192.168/16, 100.64/10 or fc00::/7 and cover no
+    /// cloud-metadata address. No range admits loopback or
+    /// cloud metadata.
+    #[serde(default)]
+    pub egress_allowed_cidrs: String,
 }
 
 /// Every key at its [`defaults::forwarding`](crate::defaults::forwarding)
@@ -223,6 +231,7 @@ impl Default for ForwardingConfigRaw {
             max_hops: default_max_hops(),
             relay_mode: default_relay_mode(),
             relay_trusted_mediators: String::new(),
+            egress_allowed_cidrs: String::new(),
         }
     }
 }

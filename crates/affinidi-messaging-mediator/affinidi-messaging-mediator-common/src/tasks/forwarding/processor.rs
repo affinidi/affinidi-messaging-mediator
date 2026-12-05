@@ -32,11 +32,10 @@ use crate::error_codes;
 use crate::errors::MediatorError;
 use crate::store::{prelude::*, types::ForwardQueueEntry};
 use crate::tasks::forwarding::config::ForwardingConfig;
-use crate::tasks::forwarding::egress::forwarding_egress_policy;
 use crate::tasks::forwarding::observer::{ForwardOutcome, ForwardTransport, ForwardingObserver};
 use crate::tasks::forwarding::packer::SystemMessagePacker;
 use crate::time::{unix_timestamp_millis, unix_timestamp_secs};
-use affinidi_net_guard::{EgressPolicy, GuardedResolver, guarded_dns_resolver};
+use affinidi_net_guard::{Cidr, EgressPolicy, GuardedResolver, guarded_dns_resolver};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -233,7 +232,8 @@ impl EndpointState {
 /// URL up front — that is the half of the guard that sees IP literals, which
 /// reqwest's custom resolver never gets to see (it is bypassed for literal
 /// hosts). Together they stop an attacker-advertised service endpoint
-/// (`169.254.169.254`, RFC1918, loopback, link-local, or plaintext http/ws)
+/// (`169.254.169.254`, RFC1918 outside `egress_allowed_cidrs`, loopback,
+/// link-local, or plaintext http/ws)
 /// from turning the mediator's forwarding client into an SSRF / open relay.
 struct HttpClientPool {
     client: reqwest::Client,
@@ -241,7 +241,7 @@ struct HttpClientPool {
 }
 
 impl HttpClientPool {
-    fn new(accept_invalid_certs: bool) -> Result<Self, String> {
+    fn new(accept_invalid_certs: bool, allowed_cidrs: &[Cidr]) -> Result<Self, String> {
         // `danger_accept_invalid_certs` is honoured ONLY in dev/test builds
         // (`test-clock`, where a local peer may present a self-signed cert). A
         // production mediator always validates TLS on the forwarding client —
@@ -263,11 +263,18 @@ impl HttpClientPool {
                 "forwarding HTTP client accepts invalid TLS certificates (test-clock build — NOT for production)"
             );
         }
-        let policy = forwarding_egress_policy();
         #[cfg(feature = "test-clock")]
         warn!(
             "forwarding egress guard: loopback/plaintext next hops permitted (test-clock build — NOT for production)"
         );
+        if !allowed_cidrs.is_empty() {
+            let ranges: Vec<String> = allowed_cidrs.iter().map(ToString::to_string).collect();
+            info!(
+                "forwarding egress guard: private next hops admitted in {} (egress_allowed_cidrs)",
+                ranges.join(", ")
+            );
+        }
+        let policy = super::forwarding_egress_policy(allowed_cidrs);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .danger_accept_invalid_certs(accept_invalid_certs)
@@ -730,15 +737,16 @@ impl ForwardingProcessor {
             "ForwardingProcessor created: consumer={}, group={}",
             consumer_name, config.consumer_group
         );
-        let http_pool = Arc::new(HttpClientPool::new(config.accept_invalid_certs).map_err(
-            |e| {
-                crate::errors::MediatorError::InternalError(
-                    error_codes::INTERNAL_ERROR,
-                    "forwarding".into(),
-                    format!("Failed to create HTTP client pool: {e}"),
-                )
-            },
-        )?);
+        let http_pool = Arc::new(
+            HttpClientPool::new(config.accept_invalid_certs, &config.egress_allowed_cidrs)
+                .map_err(|e| {
+                    crate::errors::MediatorError::InternalError(
+                        error_codes::INTERNAL_ERROR,
+                        "forwarding".into(),
+                        format!("Failed to create HTTP client pool: {e}"),
+                    )
+                })?,
+        );
         Ok(Self {
             config,
             database,

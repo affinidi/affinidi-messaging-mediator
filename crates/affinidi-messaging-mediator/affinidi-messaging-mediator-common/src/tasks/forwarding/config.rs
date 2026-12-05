@@ -10,6 +10,7 @@
 //! all-strings TOML.
 
 use affinidi_messaging_mediator_config::defaults::forwarding as defaults;
+use affinidi_net_guard::{Cidr, EgressPolicy};
 use ahash::AHashSet as HashSet;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
@@ -131,6 +132,14 @@ pub struct ForwardingConfig {
     /// `security.local_direct_delivery_allowed` and
     /// `security.enable_inter_mediator_relay`.
     pub relay_trusted_mediators: HashSet<String>,
+    /// Private address ranges a next hop may be at
+    /// (`processors.forwarding.egress_allowed_cidrs`), for a deployment whose
+    /// peer mediators sit on an internal network. Empty, the default, admits
+    /// globally routable addresses only. See
+    /// [`forwarding_egress_policy`](super::forwarding_egress_policy) for what a
+    /// range can and cannot re-admit.
+    #[serde(default, with = "super::egress::cidr_list")]
+    pub egress_allowed_cidrs: Vec<Cidr>,
     /// Forwarding block-list entries learnt after startup: the service
     /// endpoints of a blocked DID that did not resolve when the mediator
     /// started, added by a background retry once it does. Same form as
@@ -151,6 +160,14 @@ fn default_delivery_timeout_seconds() -> u64 {
 
 fn default_reclaim_idle_seconds() -> u64 {
     defaults::RECLAIM_IDLE_SECONDS
+}
+
+impl ForwardingConfig {
+    /// The egress policy next hops are vetted against, with
+    /// [`egress_allowed_cidrs`](Self::egress_allowed_cidrs) applied.
+    pub fn egress_policy(&self) -> EgressPolicy {
+        super::forwarding_egress_policy(&self.egress_allowed_cidrs)
+    }
 }
 
 /// Every value from the config crate's `defaults::forwarding` table.
@@ -177,6 +194,7 @@ impl Default for ForwardingConfig {
             max_hops: defaults::MAX_HOPS,
             relay_mode: RelayMode::default(),
             relay_trusted_mediators: HashSet::new(),
+            egress_allowed_cidrs: Vec::new(),
             blocked_forwarding_late: Arc::default(),
         }
     }
@@ -207,6 +225,7 @@ mod tests {
             "max_concurrent_endpoints",
             "delivery_timeout_seconds",
             "reclaim_idle_seconds",
+            "egress_allowed_cidrs",
         ] {
             partial.remove(key);
         }

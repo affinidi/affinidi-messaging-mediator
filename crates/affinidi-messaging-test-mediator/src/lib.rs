@@ -135,7 +135,7 @@ pub use affinidi_messaging_mediator_common::types::acls::{
 };
 // Re-exported so cross-mediator-forwarding tests can select the relay
 // posture (`relay_mode(...)`) without a direct dep on mediator-common.
-pub use affinidi_messaging_mediator_common::tasks::forwarding::RelayMode;
+pub use affinidi_messaging_mediator_common::tasks::forwarding::{Cidr, RelayMode};
 
 use std::{
     net::{SocketAddr, TcpListener},
@@ -351,6 +351,8 @@ pub struct TestMediatorBuilder {
     /// Trusted peer-mediator DID allowlist for [`RelayMode::Rewrap`]. Empty
     /// accepts any relaying peer; non-empty admits only listed DIDs.
     relay_trusted_mediators: Vec<String>,
+    /// Private ranges forwarded to (`processors.forwarding.egress_allowed_cidrs`).
+    egress_allowed_cidrs: Vec<Cidr>,
     /// `(max_retries, initial_backoff_ms, max_backoff_ms)` override for the
     /// forwarding processor. `None` keeps `ForwardingConfig::default`, whose
     /// production values take ~31s to abandon an undeliverable forward.
@@ -478,6 +480,7 @@ impl Default for TestMediatorBuilder {
             enable_external_forwarding: true,
             relay_mode: RelayMode::Blind,
             relay_trusted_mediators: Vec::new(),
+            egress_allowed_cidrs: Vec::new(),
             forwarding_retry_policy: None,
             forwarding_ws_threshold: None,
             enable_message_expiry: false,
@@ -607,6 +610,22 @@ impl TestMediatorBuilder {
     {
         self.relay_trusted_mediators
             .extend(dids.into_iter().map(Into::into));
+        self
+    }
+
+    /// Admit next hops in these private ranges
+    /// (`processors.forwarding.egress_allowed_cidrs`), as a deployment whose
+    /// peer mediators sit on an internal network does. Empty (the default)
+    /// forwards to globally routable addresses only, plus loopback in this
+    /// fixture's builds. A range outside the private blocks, or covering a
+    /// cloud-metadata address, is ignored (see
+    /// `affinidi_messaging_mediator_common::tasks::forwarding::check_mesh_range`). Repeated calls
+    /// accumulate.
+    pub fn egress_allowed_cidrs<I>(mut self, cidrs: I) -> Self
+    where
+        I: IntoIterator<Item = Cidr>,
+    {
+        self.egress_allowed_cidrs.extend(cidrs);
         self
     }
 
@@ -1343,6 +1362,7 @@ impl TestMediatorBuilder {
         processors.forwarding.relay_mode = self.relay_mode;
         processors.forwarding.relay_trusted_mediators =
             self.relay_trusted_mediators.into_iter().collect();
+        processors.forwarding.egress_allowed_cidrs = self.egress_allowed_cidrs;
         if let Some((max_retries, initial_backoff_ms, max_backoff_ms)) =
             self.forwarding_retry_policy
         {

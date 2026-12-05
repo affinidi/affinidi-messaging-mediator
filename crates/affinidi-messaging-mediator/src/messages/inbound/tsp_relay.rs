@@ -13,7 +13,7 @@ use http::StatusCode;
 use super::tsp::{deliver_opaque, resolve_tsp_vid, tsp_problem};
 use crate::messages::delivery_gate::{Ingress, Sender};
 #[cfg(feature = "tsp")]
-use affinidi_messaging_mediator_common::tasks::forwarding::vet_forward_endpoint;
+use affinidi_messaging_mediator_common::tasks::forwarding::{EgressPolicy, vet_forward_endpoint};
 
 /// What the mediator does with one step of a routed TSP message addressed to it.
 #[cfg(feature = "tsp")]
@@ -256,12 +256,13 @@ fn classify_tsp_relay(
     resolved: &affinidi_tsp::ResolvedVid,
     mediator_did: &str,
     self_authorities: &std::collections::HashSet<(String, u16)>,
+    egress: &EgressPolicy,
 ) -> TspRelay {
     if let Some(url) = resolved.endpoints.first() {
         if crate::server::uri_points_at_self(url.as_str(), self_authorities) {
             return TspRelay::Loop(url.to_string());
         }
-        return match vet_forward_endpoint(url.as_str()) {
+        return match vet_forward_endpoint(egress, url.as_str()) {
             Ok(()) => TspRelay::Direct(url.to_string()),
             Err(e) => TspRelay::NotPermitted(url.to_string(), e.to_string()),
         };
@@ -305,10 +306,12 @@ async fn tsp_forward_endpoint(
     next: &str,
     resolved: &affinidi_tsp::ResolvedVid,
 ) -> Result<String, MediatorError> {
+    let egress = state.config.processors.forwarding.egress_policy();
     let mediator = match classify_tsp_relay(
         resolved,
         &state.config.mediator_did,
         &state.self_authorities,
+        &egress,
     ) {
         TspRelay::Direct(url) => {
             let blocked = &state.config.processors.forwarding;
@@ -362,7 +365,12 @@ async fn tsp_forward_endpoint(
             )
         })?;
 
-    match classify_tsp_relay(&peer, &state.config.mediator_did, &state.self_authorities) {
+    match classify_tsp_relay(
+        &peer,
+        &state.config.mediator_did,
+        &state.self_authorities,
+        &egress,
+    ) {
         TspRelay::Direct(url) => {
             let blocked = &state.config.processors.forwarding;
             if crate::common::relay_target::relay_target_blocked(
@@ -449,6 +457,11 @@ mod tsp_relay_tests {
         HashSet::new()
     }
 
+    /// The default forwarding egress policy: no private range allowed.
+    fn egress() -> affinidi_messaging_mediator_common::tasks::forwarding::EgressPolicy {
+        affinidi_messaging_mediator_common::tasks::forwarding::forwarding_egress_policy(&[])
+    }
+
     /// A resolved VID advertising the given transport URLs and mediator DIDs.
     fn vid(id: &str, endpoints: &[&str], mediators: &[&str]) -> ResolvedVid {
         ResolvedVid {
@@ -469,7 +482,7 @@ mod tsp_relay_tests {
     fn a_mediator_did_is_followed_as_indirection() {
         let persona = vid("did:web:persona.example", &[], &[PEER_MEDIATOR]);
         assert_eq!(
-            classify_tsp_relay(&persona, US, &no_authorities()),
+            classify_tsp_relay(&persona, US, &no_authorities(), &egress()),
             TspRelay::ViaMediator(PEER_MEDIATOR.to_string())
         );
     }
@@ -480,7 +493,7 @@ mod tsp_relay_tests {
     fn the_mediators_own_document_yields_the_transport_url() {
         let mediator = vid(PEER_MEDIATOR, &[PEER_URL], &[]);
         assert_eq!(
-            classify_tsp_relay(&mediator, US, &no_authorities()),
+            classify_tsp_relay(&mediator, US, &no_authorities(), &egress()),
             TspRelay::Direct(PEER_URL.to_string())
         );
     }
@@ -497,7 +510,7 @@ mod tsp_relay_tests {
             let peer = vid("did:web:peer.example", &[url], &[]);
             assert!(
                 matches!(
-                    classify_tsp_relay(&peer, US, &no_authorities()),
+                    classify_tsp_relay(&peer, US, &no_authorities(), &egress()),
                     TspRelay::NotPermitted(ref refused, _) if refused == url
                 ),
                 "{url} must not be accepted as a relay hop"
@@ -511,7 +524,7 @@ mod tsp_relay_tests {
     fn a_direct_url_is_relayed_as_is() {
         let peer = vid("did:web:peer.example", &["https://peer.example/v1"], &[]);
         assert_eq!(
-            classify_tsp_relay(&peer, US, &no_authorities()),
+            classify_tsp_relay(&peer, US, &no_authorities(), &egress()),
             TspRelay::Direct("https://peer.example/v1".to_string())
         );
     }
@@ -526,7 +539,7 @@ mod tsp_relay_tests {
             &[PEER_MEDIATOR],
         );
         assert_eq!(
-            classify_tsp_relay(&peer, US, &no_authorities()),
+            classify_tsp_relay(&peer, US, &no_authorities(), &egress()),
             TspRelay::Direct("https://peer.example/v1".to_string())
         );
     }
@@ -537,7 +550,7 @@ mod tsp_relay_tests {
     fn a_url_on_one_of_our_authorities_is_a_loop() {
         let peer = vid("did:web:peer.example", &["http://127.0.0.1:7037/"], &[]);
         assert_eq!(
-            classify_tsp_relay(&peer, US, &authorities(&[("127.0.0.1", 7037)])),
+            classify_tsp_relay(&peer, US, &authorities(&[("127.0.0.1", 7037)]), &egress()),
             TspRelay::Loop("http://127.0.0.1:7037/".to_string())
         );
     }
@@ -549,7 +562,7 @@ mod tsp_relay_tests {
     fn naming_this_mediator_as_the_mediator_is_a_loop() {
         let peer = vid("did:web:peer.example", &[], &[US]);
         assert_eq!(
-            classify_tsp_relay(&peer, US, &no_authorities()),
+            classify_tsp_relay(&peer, US, &no_authorities(), &egress()),
             TspRelay::Loop(US.to_string())
         );
     }
@@ -561,7 +574,7 @@ mod tsp_relay_tests {
     fn no_advertisement_is_nothing() {
         let peer = vid("did:web:peer.example", &[], &[]);
         assert_eq!(
-            classify_tsp_relay(&peer, US, &no_authorities()),
+            classify_tsp_relay(&peer, US, &no_authorities(), &egress()),
             TspRelay::Nothing
         );
     }
@@ -574,7 +587,7 @@ mod tsp_relay_tests {
     fn the_two_document_indirection_resolves_to_the_mediators_url() {
         let persona = vid("did:web:persona.example", &[], &[PEER_MEDIATOR]);
         let TspRelay::ViaMediator(mediator_did) =
-            classify_tsp_relay(&persona, US, &no_authorities())
+            classify_tsp_relay(&persona, US, &no_authorities(), &egress())
         else {
             panic!("a DID-valued TSPTransport endpoint must classify as indirection");
         };
@@ -582,7 +595,7 @@ mod tsp_relay_tests {
 
         let mediator = vid(&mediator_did, &[PEER_URL], &[]);
         assert_eq!(
-            classify_tsp_relay(&mediator, US, &no_authorities()),
+            classify_tsp_relay(&mediator, US, &no_authorities(), &egress()),
             TspRelay::Direct(PEER_URL.to_string())
         );
     }
@@ -594,7 +607,7 @@ mod tsp_relay_tests {
     fn a_second_hop_of_indirection_is_not_chased() {
         let mediator = vid(PEER_MEDIATOR, &[], &["did:web:third.example"]);
         assert_eq!(
-            classify_tsp_relay(&mediator, US, &no_authorities()),
+            classify_tsp_relay(&mediator, US, &no_authorities(), &egress()),
             TspRelay::ViaMediator("did:web:third.example".to_string())
         );
         // `tsp_forward_endpoint` maps this second-hop `ViaMediator` onto the same

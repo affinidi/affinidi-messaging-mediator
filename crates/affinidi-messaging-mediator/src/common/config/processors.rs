@@ -1,6 +1,8 @@
 use affinidi_messaging_mediator_common::errors::MediatorError;
 pub use affinidi_messaging_mediator_common::tasks::forwarding::ForwardingConfig;
-use affinidi_messaging_mediator_common::tasks::forwarding::RelayMode;
+use affinidi_messaging_mediator_common::tasks::forwarding::{
+    RelayMode, parse_egress_allowed_cidrs,
+};
 // Raw TOML schema lives in the config crate; the typed configs + conversions
 // stay here. `ForwardingConfig` is a mediator-common type, so its conversion is
 // a free fn (`forwarding_config_from_raw`) rather than a `TryFrom` (orphan rule).
@@ -11,7 +13,7 @@ use affinidi_messaging_mediator_config::{
 use ahash::AHashSet as HashSet;
 use serde::{Deserialize, Serialize};
 
-use super::config_error;
+use super::{config_error, config_error_msg};
 
 /// Processor configuration for the mediator
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -221,6 +223,11 @@ pub(crate) fn forwarding_config_from_raw(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect(),
+        // Fail closed: a range that doesn't parse stops startup rather than
+        // being dropped, which would silently narrow (or misstate) the guard.
+        egress_allowed_cidrs: parse_egress_allowed_cidrs(&raw.egress_allowed_cidrs).map_err(
+            |e| config_error_msg(format!("{} is not valid: {e}", key("egress_allowed_cidrs"))),
+        )?,
     })
 }
 
@@ -290,6 +297,7 @@ mod tests {
             max_hops: "10".to_string(),
             relay_mode: "blind".to_string(),
             relay_trusted_mediators: String::new(),
+            egress_allowed_cidrs: String::new(),
         };
         let config = forwarding_config_from_raw(raw).unwrap();
         assert!(config.enabled);
@@ -334,6 +342,7 @@ mod tests {
             max_hops: "5".to_string(),
             relay_mode: "rewrap".to_string(),
             relay_trusted_mediators: "did:peer:alice , did:peer:bob".to_string(),
+            egress_allowed_cidrs: String::new(),
         };
         let config = forwarding_config_from_raw(raw).unwrap();
         assert!(!config.enabled);
@@ -394,6 +403,7 @@ mod tests {
             max_hops: "10".to_string(),
             relay_mode: "bogus".to_string(),
             relay_trusted_mediators: String::new(),
+            egress_allowed_cidrs: String::new(),
         };
         let err = forwarding_config_from_raw(raw).unwrap_err().to_string();
         assert!(err.contains("processors.forwarding.relay_mode"), "{err}");
@@ -424,6 +434,7 @@ mod tests {
             max_hops: "bad".to_string(),
             relay_mode: "bad".to_string(),
             relay_trusted_mediators: String::new(),
+            egress_allowed_cidrs: String::new(),
         };
         // Each unreadable value is refused on its own, naming its key.
         let good = || ForwardingConfigRaw {
@@ -447,12 +458,35 @@ mod tests {
             max_hops: "10".to_string(),
             relay_mode: "blind".to_string(),
             relay_trusted_mediators: String::new(),
+            egress_allowed_cidrs: String::new(),
         };
         assert!(forwarding_config_from_raw(good()).is_ok());
+        let mesh = forwarding_config_from_raw(ForwardingConfigRaw {
+            egress_allowed_cidrs: " 10.20.0.0/16 , fd00:1234::/32 ,".into(),
+            ..good()
+        })
+        .expect("a CIDR list is accepted");
+        assert_eq!(
+            mesh.egress_allowed_cidrs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["10.20.0.0/16", "fd00:1234::/32"]
+        );
+        assert!(
+            forwarding_config_from_raw(good())
+                .unwrap()
+                .egress_allowed_cidrs
+                .is_empty(),
+            "no range is allowed by default"
+        );
         assert!(forwarding_config_from_raw(raw).is_err());
         type Set = fn(&mut ForwardingConfigRaw);
-        let cases: [(&str, Set); 6] = [
+        let cases: [(&str, Set); 7] = [
             ("enabled", |r| r.enabled = "not_bool".into()),
+            ("egress_allowed_cidrs", |r| {
+                r.egress_allowed_cidrs = "10.0.0.0/8, fd00::/8".into()
+            }),
             ("future_time_limit", |r| r.future_time_limit = "1d".into()),
             ("max_concurrent_endpoints", |r| {
                 r.max_concurrent_endpoints = "0".into()
