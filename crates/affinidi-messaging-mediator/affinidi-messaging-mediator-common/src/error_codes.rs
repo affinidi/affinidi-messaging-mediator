@@ -382,8 +382,10 @@ pub const DB_PUBSUB_SUBSCRIBE: u16 = 78;
 
 // ── Headers and retired protocols ─────────────────────────────────────────
 
-/// The `ephemeral` header isn't a JSON boolean. Treated as false; the message
-/// is still sent. Problem code `w.m.message.header.ephemeral.invalid`.
+/// A forward's `ephemeral` header isn't a JSON boolean. A warning, not a
+/// refusal: the header is treated as false, the forward is still accepted, and
+/// the problem report is queued for the sender. Problem code
+/// `w.m.message.header.ephemeral.invalid`.
 pub const EPHEMERAL_HEADER_INVALID: u16 = 79;
 
 /// No longer returned; the Trust Task is refused with
