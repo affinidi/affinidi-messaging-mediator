@@ -21,9 +21,7 @@ use zeroize::Zeroize;
 use crate::secrets::bundle::BundledStore;
 use crate::secrets::envelope::Envelope;
 use crate::secrets::error::{Result, SecretStoreError};
-use crate::secrets::store::{
-    DynSecretStore, open_store, open_store_async, open_store_with_passphrase,
-};
+use crate::secrets::store::{DynSecretStore, open_store, open_store_with_passphrase};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -375,12 +373,6 @@ impl MediatorSecrets {
         Ok(Self::new(open_store(url)?))
     }
 
-    /// [`MediatorSecrets::from_url`] for async callers: opens the store on
-    /// the blocking pool (see [`open_store_async`]).
-    pub async fn from_url_async(url: &str) -> Result<Self> {
-        Ok(Self::new(open_store_async(url).await?))
-    }
-
     /// [`MediatorSecrets::from_url`] with an explicit `file://?encrypt=1`
     /// passphrase; see [`open_store_with_passphrase`].
     pub fn from_url_with_passphrase(
@@ -394,11 +386,6 @@ impl MediatorSecrets {
     /// wrapper for a per-key backend).
     pub fn store(&self) -> &DynSecretStore {
         &self.store
-    }
-
-    /// [`MediatorSecrets::store`] as a cloned `Arc`.
-    pub fn store_arc(&self) -> Arc<dyn crate::secrets::store::SecretStore> {
-        Arc::clone(&self.store)
     }
 
     /// Write–read–delete health check through the store; see
@@ -505,11 +492,6 @@ impl MediatorSecrets {
         self.store.put(key, &bytes).await
     }
 
-    /// Deletes `key`; deleting a missing key is not an error.
-    pub async fn delete_entry(&self, key: &str) -> Result<()> {
-        self.store.delete(key).await
-    }
-
     // ── Admin credential ─────────────────────────────────────────────
 
     /// Reads and validates the [`ADMIN_CREDENTIAL`] entry. `Ok(None)` when
@@ -546,11 +528,6 @@ impl MediatorSecrets {
             Envelope::open(&bytes, ADMIN_CREDENTIAL, KIND_ADMIN_CREDENTIAL)?;
         cred.validate(ADMIN_CREDENTIAL)?;
         Ok(Some(cred))
-    }
-
-    /// Deletes the [`ADMIN_CREDENTIAL`] entry.
-    pub async fn delete_admin_credential(&self) -> Result<()> {
-        self.store.delete(ADMIN_CREDENTIAL).await
     }
 
     // ── JWT secret ───────────────────────────────────────────────────

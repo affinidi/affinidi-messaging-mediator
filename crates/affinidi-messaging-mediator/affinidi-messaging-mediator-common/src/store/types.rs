@@ -520,16 +520,6 @@ pub enum DeletionAuthority {
     },
 }
 
-impl DeletionAuthority {
-    /// The DID hash acting: the owner's, or the admin's.
-    pub fn principal_did_hash(&self) -> &str {
-        match self {
-            DeletionAuthority::Owner { did_hash } => did_hash,
-            DeletionAuthority::Admin { admin_did_hash } => admin_did_hash,
-        }
-    }
-}
-
 /// What the mediator knows about a queued message having been handed over.
 ///
 /// # Why this exists
