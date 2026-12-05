@@ -196,8 +196,10 @@ pub struct ForwardingConfigRaw {
     #[serde(default)]
     pub relay_trusted_mediators: String,
     /// Comma-separated private CIDR ranges a next hop may be at, for peer
-    /// mediators on an internal network (`"10.20.0.0/16, fd00::/8"`). Empty
-    /// admits globally routable addresses only. No range admits loopback or
+    /// mediators on an internal network (`"10.20.0.0/16, fd00:1234::/32"`).
+    /// Empty admits globally routable addresses only. Each range must sit
+    /// inside 10/8, 172.16/12, 192.168/16, 100.64/10 or fc00::/7 and cover no
+    /// cloud-metadata address. No range admits loopback or
     /// cloud metadata.
     #[serde(default)]
     pub egress_allowed_cidrs: String,

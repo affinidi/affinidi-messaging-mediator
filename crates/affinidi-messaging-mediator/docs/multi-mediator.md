@@ -206,7 +206,7 @@ federation both roles apply to both mediators.
 | `processors.forwarding.external_forwarding` | `true` | — | `false` collapses every forward to local delivery |
 | `processors.forwarding.relay_mode` | `blind` \| `rewrap` | must match A | `PROCESSOR_FORWARDING_RELAY_MODE` |
 | `processors.forwarding.relay_trusted_mediators` | — | peer DIDs, or empty | rewrap and TSP routed hops only; `PROCESSOR_FORWARDING_RELAY_TRUSTED_MEDIATORS`, comma-separated |
-| `processors.forwarding.egress_allowed_cidrs` | private ranges B may be at, or empty | — | needed when B sits on an internal network: A refuses a non-public next hop otherwise, as `delivery.refused`. Never admits loopback or cloud metadata; still `https`/`wss`, and not a special-use name such as `*.internal`. `PROCESSOR_FORWARDING_EGRESS_ALLOWED_CIDRS`, comma-separated |
+| `processors.forwarding.egress_allowed_cidrs` | private ranges B may be at, or empty | — | needed when B sits on an internal network: A refuses a non-public next hop otherwise, as `delivery.refused`. Each range must sit inside 10/8, 172.16/12, 192.168/16, 100.64/10 or fc00::/7 and cover no cloud-metadata address (`100.100.100.200`, `fd00:ec2::254`), so `fd00::/8` and `100.64.0.0/10` are refused: list narrower ranges. Never admits loopback or link-local; still `https`/`wss`, and not a special-use name such as `*.internal`. `PROCESSOR_FORWARDING_EGRESS_ALLOWED_CIDRS`, comma-separated |
 | `processors.forwarding.max_hops` | applies | applies | default 10; `PROCESSOR_FORWARDING_MAX_HOPS` |
 | `processors.forwarding.blocked_forwarding_dids` | JSON array string | — | own DID + every service URI in its document are added automatically |
 | `security.enable_inter_mediator_relay` | — | `true` | admits the anonymous `/inbound` hop |

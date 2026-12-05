@@ -462,7 +462,7 @@ mod tests {
         };
         assert!(forwarding_config_from_raw(good()).is_ok());
         let mesh = forwarding_config_from_raw(ForwardingConfigRaw {
-            egress_allowed_cidrs: " 10.20.0.0/16 , fd00::/8 ,".into(),
+            egress_allowed_cidrs: " 10.20.0.0/16 , fd00:1234::/32 ,".into(),
             ..good()
         })
         .expect("a CIDR list is accepted");
@@ -471,7 +471,7 @@ mod tests {
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            ["10.20.0.0/16", "fd00::/8"]
+            ["10.20.0.0/16", "fd00:1234::/32"]
         );
         assert!(
             forwarding_config_from_raw(good())
@@ -485,7 +485,7 @@ mod tests {
         let cases: [(&str, Set); 7] = [
             ("enabled", |r| r.enabled = "not_bool".into()),
             ("egress_allowed_cidrs", |r| {
-                r.egress_allowed_cidrs = "10.0.0.0/8, 10.0.0.0".into()
+                r.egress_allowed_cidrs = "10.0.0.0/8, fd00::/8".into()
             }),
             ("future_time_limit", |r| r.future_time_limit = "1d".into()),
             ("max_concurrent_endpoints", |r| {

@@ -29,7 +29,9 @@ pub use packer::SystemMessagePacker;
 // processor (at send) and the mediator (when a forward is routed).
 pub mod egress;
 pub use affinidi_net_guard::{Cidr, EgressPolicy};
-pub use egress::{forwarding_egress_policy, parse_egress_allowed_cidrs, vet_forward_endpoint};
+pub use egress::{
+    check_mesh_range, forwarding_egress_policy, parse_egress_allowed_cidrs, vet_forward_endpoint,
+};
 
 // The processor reports each forward's fate (relayed, retrying, abandoned,
 // expired) to an injected observer — the mediator's traffic monitor.

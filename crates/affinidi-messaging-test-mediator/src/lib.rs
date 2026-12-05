@@ -617,7 +617,9 @@ impl TestMediatorBuilder {
     /// (`processors.forwarding.egress_allowed_cidrs`), as a deployment whose
     /// peer mediators sit on an internal network does. Empty (the default)
     /// forwards to globally routable addresses only, plus loopback in this
-    /// fixture's builds. No range admits cloud metadata. Repeated calls
+    /// fixture's builds. A range outside the private blocks, or covering a
+    /// cloud-metadata address, is ignored (see
+    /// `affinidi_messaging_mediator_common::tasks::forwarding::check_mesh_range`). Repeated calls
     /// accumulate.
     pub fn egress_allowed_cidrs<I>(mut self, cidrs: I) -> Self
     where
