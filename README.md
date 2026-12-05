@@ -129,7 +129,7 @@ call.
 ### Release profile
 
 Release builds of this workspace (the container image, `cargo build
---release` here) use:
+--release -p affinidi-messaging-mediator` here) use:
 
 ```toml
 [profile.release]
@@ -138,6 +138,12 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 ```
+
+Name the package. A bare `cargo build --release` at the workspace root also
+builds `affinidi-messaging-test-mediator`, and Cargo's feature unification then
+compiles its test-only `test-clock` feature into the `mediator` binary, which
+relaxes the forwarding egress guard. Such a release build fails to compile on
+purpose, and a debug `mediator` binary built that way refuses to start.
 
 Cargo applies a workspace's profile only when building that workspace, so
 `cargo install affinidi-messaging-mediator` (or a service that embeds the
