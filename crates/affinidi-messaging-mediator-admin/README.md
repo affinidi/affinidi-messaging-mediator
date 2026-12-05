@@ -160,6 +160,11 @@ An administrator adds and removes accounts (`add_account`,
 (`acls`), and reads and changes any account's access list (`access_list`,
 which also checks membership, and `update_access_list`). Any account may
 read its own access list, and change it when its ACL has `selfManageList`.
+The mediator takes at most 100 entries (`add` and `remove` together) in one
+access-list update; `update_access_list` sends a larger change as several
+updates in order (`clear` with the first, every addition before any removal).
+Each update is atomic, the whole change is not: if one fails, the ones before
+it stay applied.
 A rootAdmin changes limits at runtime (`patch_config`) or re-reads them from
 the configuration file (`reload_config`).
 
