@@ -828,17 +828,26 @@ async fn a_backlogged_endpoint_does_not_stop_others_being_read() {
 
 /// Stub remote mediator that accepts every request, the first after
 /// `first_delay`, and tallies the accepted bodies.
-async fn spawn_tallying_mediator(first_delay: Duration) -> CountingMediator {
+async fn spawn_tallying_mediator(
+    first_delay: Duration,
+    on_first: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> CountingMediator {
     #[derive(Clone)]
     struct StubState {
         seen: Arc<AtomicU32>,
         first_delay: Duration,
+        on_first: Option<Arc<std::sync::atomic::AtomicBool>>,
         first_arrived: Arc<tokio::sync::Notify>,
         accepted: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
     }
 
     async fn inbound(State(state): State<StubState>, body: String) -> StatusCode {
         if state.seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Set before anything else, while the first send is in flight, so
+            // the test does not depend on when its own task next runs.
+            if let Some(flag) = &state.on_first {
+                flag.store(true, Ordering::SeqCst);
+            }
             state.first_arrived.notify_one();
             tokio::time::sleep(state.first_delay).await;
         }
@@ -858,6 +867,7 @@ async fn spawn_tallying_mediator(first_delay: Duration) -> CountingMediator {
         .with_state(StubState {
             seen: Arc::new(AtomicU32::new(0)),
             first_delay,
+            on_first,
             first_arrived: first_arrived.clone(),
             accepted: accepted.clone(),
         });
@@ -949,8 +959,8 @@ async fn two_processors_settle_each_forward_once_redis() {
 }
 
 async fn two_processors_settle_each_forward_once_on(store: Arc<dyn MediatorStore>) {
-    let first = spawn_tallying_mediator(Duration::ZERO).await;
-    let second = spawn_tallying_mediator(Duration::ZERO).await;
+    let first = spawn_tallying_mediator(Duration::ZERO, None).await;
+    let second = spawn_tallying_mediator(Duration::ZERO, None).await;
     let failing = spawn_stub_mediator(u32::MAX).await;
     let observer = Arc::new(RecordingObserver::default());
 
@@ -1044,7 +1054,18 @@ async fn two_processors_settle_each_forward_once_on(store: Arc<dyn MediatorStore
 /// their claims go idle. Each message is accepted once.
 #[tokio::test]
 async fn a_processor_that_cannot_confirm_its_claims_stops_sending() {
-    let stub = spawn_tallying_mediator(Duration::from_millis(1_000)).await;
+    // Claim refreshes start failing the moment the first send reaches the
+    // stub, which then holds it 2.5 s. Timings, from that moment (t = 0):
+    // - the last good refresh started at t <= 0 (a few ms of request latency
+    //   aside), so claims count as unconfirmed from t = 2 s and the send that
+    //   finishes at t = 2.5 s is not followed by another: 0.5 s of margin;
+    // - the entry in flight was last refreshed at t >= -1 s (refreshes run
+    //   every 1 s), so it is reclaimable from t = 3 s at the earliest and the
+    //   send finishes first: 0.5 s of margin.
+    // The previous 1 s hold against a 1 s unconfirmed window had no margin, so
+    // a refresh landing between the send and the fault let a second send out.
+    let fault = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stub = spawn_tallying_mediator(Duration::from_millis(2_500), Some(fault.clone())).await;
     let store: Arc<dyn MediatorStore> = Arc::new(MemoryStore::new());
     let messages: Vec<String> = (0..6).map(|i| format!("unconfirmed-{i}")).collect();
     for message in &messages {
@@ -1053,13 +1074,12 @@ async fn a_processor_that_cannot_confirm_its_claims_stops_sending() {
             .await
             .expect("enqueue");
     }
-    // Refreshes every 500 ms; unconfirmed after 1 s; reclaimable after 2 s.
+    // Refreshes every 1 s; unconfirmed after 2 s; reclaimable after 4 s.
     let config = ForwardingConfig {
-        reclaim_idle_seconds: 2,
+        reclaim_idle_seconds: 4,
         ..test_config()
     };
 
-    let fault = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stalled_side = Arc::new(RecordingObserver::default());
     let first = ForwardingProcessor::new(config.clone(), store.clone())
         .expect("create processor")
@@ -1071,7 +1091,7 @@ async fn a_processor_that_cannot_confirm_its_claims_stops_sending() {
     tokio::time::timeout(Duration::from_secs(10), stub.first_arrived.notified())
         .await
         .expect("the first processor never attempted a delivery");
-    fault.store(true, Ordering::SeqCst);
+    assert!(fault.load(Ordering::SeqCst), "the stub sets the fault");
 
     let other_side = Arc::new(RecordingObserver::default());
     let second = ForwardingProcessor::new(config, store.clone())
