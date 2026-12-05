@@ -206,6 +206,7 @@ federation both roles apply to both mediators.
 | `processors.forwarding.external_forwarding` | `true` | — | `false` collapses every forward to local delivery |
 | `processors.forwarding.relay_mode` | `blind` \| `rewrap` | must match A | `PROCESSOR_FORWARDING_RELAY_MODE` |
 | `processors.forwarding.relay_trusted_mediators` | — | peer DIDs, or empty | rewrap and TSP routed hops only; `PROCESSOR_FORWARDING_RELAY_TRUSTED_MEDIATORS`, comma-separated |
+| `processors.forwarding.egress_allowed_cidrs` | private ranges B may be at, or empty | — | needed when B sits on an internal network: A refuses a non-public next hop otherwise, as `delivery.refused`. Never admits loopback or cloud metadata; still `https`/`wss`, and not a special-use name such as `*.internal`. `PROCESSOR_FORWARDING_EGRESS_ALLOWED_CIDRS`, comma-separated |
 | `processors.forwarding.max_hops` | applies | applies | default 10; `PROCESSOR_FORWARDING_MAX_HOPS` |
 | `processors.forwarding.blocked_forwarding_dids` | JSON array string | — | own DID + every service URI in its document are added automatically |
 | `security.enable_inter_mediator_relay` | — | `true` | admits the anonymous `/inbound` hop |
@@ -358,10 +359,13 @@ Once A classifies a next hop as remote, the forward is enqueued on `FORWARD_Q`
   reading and reclaiming until it can; a send already under way then
   completes, so that one message can arrive twice (at-least-once).
 - **Refusal.** A peer's 4xx (other than 408/425/429) is final
-  (`e.p.me.res.forwarding.refused`), as is a next hop whose URL does not parse
-  or that the egress policy does not admit
-  (`e.p.me.res.forwarding.endpoint-not-permitted`): no retry, and the sender
-  gets a problem report.
+  (`e.p.me.res.forwarding.refused`), as is a next hop the egress policy does
+  not admit at send time, such as a name that now resolves to a non-public
+  address (`e.p.me.res.forwarding.endpoint-not-permitted`): no retry, and the
+  sender gets a problem report. An advertised endpoint the policy refuses
+  (cloud metadata, a private range not in `egress_allowed_cidrs`, plaintext)
+  never reaches the queue: the forward is refused on arrival with
+  `delivery.refused`.
 - **Abandonment.** On exhaustion the entry is ACKed and dropped, logged as
   `FORWARD_ABANDONED`, and — when `report_errors` is set — a problem report is
   packed by the mediator and stored in the *sender's* inbox

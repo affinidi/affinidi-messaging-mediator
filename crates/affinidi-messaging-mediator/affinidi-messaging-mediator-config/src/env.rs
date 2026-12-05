@@ -448,6 +448,10 @@ pub fn apply_env_overrides(config: &mut ConfigRaw) {
         config.processors.forwarding.relay_trusted_mediators,
         "PROCESSOR_FORWARDING_RELAY_TRUSTED_MEDIATORS"
     );
+    env_override!(
+        config.processors.forwarding.egress_allowed_cidrs,
+        "PROCESSOR_FORWARDING_EGRESS_ALLOWED_CIDRS"
+    );
 
     env_override!(
         config.processors.message_expiry_cleanup.enabled,

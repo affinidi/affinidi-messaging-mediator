@@ -10,7 +10,7 @@ cluster_mode = "false"
 
 [processors.forwarding]
 enabled = true
-# These seven mirror the mediator's [processors.forwarding] settings (see its
+# These eight mirror the mediator's [processors.forwarding] settings (see its
 # conf/mediator.toml); keep them the same on both.
 # Seconds into the future a forward's delay may reach
 future_time_limit = 86400
@@ -26,6 +26,9 @@ max_hops = 10
 relay_mode = "blind"
 # Peer mediator DIDs whose relays are accepted (empty = any)
 relay_trusted_mediators = []
+# Private CIDR ranges a next hop may be at (egress_allowed_cidrs in the
+# mediator), e.g. ["10.20.0.0/16"]. Empty = globally routable addresses only.
+egress_allowed_cidrs = []
 # Sliding window in seconds for tracking message rate per endpoint
 rate_window_seconds = 300
 # If rate >= this threshold (msgs per 10 seconds), prefer WebSocket

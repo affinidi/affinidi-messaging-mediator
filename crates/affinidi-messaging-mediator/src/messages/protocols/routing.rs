@@ -22,7 +22,9 @@ use affinidi_did_common::Document;
 use affinidi_messaging_didcomm::message::{Attachment, Message};
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_mediator_common::store::types::ForwardQueueEntry;
-use affinidi_messaging_mediator_common::tasks::forwarding::{RelayMode, vet_forward_endpoint};
+use affinidi_messaging_mediator_common::tasks::forwarding::{
+    EgressPolicy, RelayMode, vet_forward_endpoint,
+};
 use affinidi_messaging_sdk::messages::compat::UnpackMetadata;
 use affinidi_messaging_sdk::{
     messages::problem_report::{ProblemReport, ProblemReportScope, ProblemReportSorter},
@@ -1254,6 +1256,7 @@ fn classify_endpoint(
     uri: &str,
     mediator_did: &str,
     self_authorities: &std::collections::HashSet<(String, u16)>,
+    egress: &EgressPolicy,
 ) -> Option<EndpointHop> {
     // Strip surrounding quotes if present (from JSON serialization)
     let uri = uri.trim_matches('"');
@@ -1280,7 +1283,7 @@ fn classify_endpoint(
             );
             return Some(EndpointHop::Local);
         }
-        return Some(match vet_forward_endpoint(uri) {
+        return Some(match vet_forward_endpoint(egress, uri) {
             Ok(()) => EndpointHop::Remote(uri.to_string()),
             Err(e) => EndpointHop::NotPermitted(uri.to_string(), e.to_string()),
         });
@@ -1387,9 +1390,15 @@ async fn service_endpoint_for_remote(
         return NextHop::Local;
     }
 
+    let egress = state.config.processors.forwarding.egress_policy();
     let mut peer_mediator: Option<String> = None;
     for uri in &endpoints {
-        match classify_endpoint(uri, &state.config.mediator_did, &state.self_authorities) {
+        match classify_endpoint(
+            uri,
+            &state.config.mediator_did,
+            &state.self_authorities,
+            &egress,
+        ) {
             Some(EndpointHop::Local) => return NextHop::Local,
             Some(EndpointHop::Remote(url)) => {
                 return refuse_blocked(
@@ -1436,7 +1445,12 @@ async fn service_endpoint_for_remote(
     };
 
     for uri in didcomm_endpoints(&peer_doc) {
-        match classify_endpoint(&uri, &state.config.mediator_did, &state.self_authorities) {
+        match classify_endpoint(
+            &uri,
+            &state.config.mediator_did,
+            &state.self_authorities,
+            &egress,
+        ) {
             // The peer mediator is this mediator under another name.
             Some(EndpointHop::Local) => return NextHop::Local,
             Some(EndpointHop::Remote(url)) => {
@@ -1817,6 +1831,11 @@ mod tests {
         HashSet::new()
     }
 
+    /// The default forwarding egress policy: no private range allowed.
+    fn egress() -> affinidi_messaging_mediator_common::tasks::forwarding::EgressPolicy {
+        affinidi_messaging_mediator_common::tasks::forwarding::forwarding_egress_policy(&[])
+    }
+
     /// A document with one `DIDCommMessaging` service pointing at `endpoint`,
     /// plus the neighbouring service types a real VTI document carries — so the
     /// type filter is exercised, not assumed.
@@ -1851,7 +1870,7 @@ mod tests {
     #[test]
     fn classify_endpoint_treats_a_did_endpoint_as_indirection() {
         assert_eq!(
-            classify_endpoint(PEER_MEDIATOR, US, &no_authorities()),
+            classify_endpoint(PEER_MEDIATOR, US, &no_authorities(), &egress()),
             Some(EndpointHop::Indirect(PEER_MEDIATOR.to_string()))
         );
     }
@@ -1865,7 +1884,7 @@ mod tests {
         let endpoints = didcomm_endpoints(&doc);
         assert_eq!(endpoints, vec![PEER_MEDIATOR.to_string()]);
         assert_eq!(
-            classify_endpoint(&endpoints[0], US, &no_authorities()),
+            classify_endpoint(&endpoints[0], US, &no_authorities(), &egress()),
             Some(EndpointHop::Indirect(PEER_MEDIATOR.to_string()))
         );
     }
@@ -1873,7 +1892,7 @@ mod tests {
     #[test]
     fn classify_endpoint_keeps_our_own_did_local() {
         assert_eq!(
-            classify_endpoint(US, US, &no_authorities()),
+            classify_endpoint(US, US, &no_authorities(), &egress()),
             Some(EndpointHop::Local)
         );
     }
@@ -1942,7 +1961,12 @@ mod tests {
     #[test]
     fn classify_endpoint_relays_a_foreign_url() {
         assert_eq!(
-            classify_endpoint("https://peer.example.com/inbound", US, &no_authorities()),
+            classify_endpoint(
+                "https://peer.example.com/inbound",
+                US,
+                &no_authorities(),
+                &egress()
+            ),
             Some(EndpointHop::Remote(
                 "https://peer.example.com/inbound".to_string()
             ))
@@ -1956,7 +1980,12 @@ mod tests {
         let authorities =
             compute_self_authorities_from("0.0.0.0:7037", &["https://us.example.com".to_string()]);
         assert_eq!(
-            classify_endpoint("https://us.example.com/inbound", US, &authorities),
+            classify_endpoint(
+                "https://us.example.com/inbound",
+                US,
+                &authorities,
+                &egress()
+            ),
             Some(EndpointHop::Local)
         );
     }
@@ -1966,7 +1995,12 @@ mod tests {
     #[test]
     fn classify_endpoint_strips_json_quoting() {
         assert_eq!(
-            classify_endpoint("\"https://peer.example.com\"", US, &no_authorities()),
+            classify_endpoint(
+                "\"https://peer.example.com\"",
+                US,
+                &no_authorities(),
+                &egress()
+            ),
             Some(EndpointHop::Remote("https://peer.example.com".to_string()))
         );
     }
@@ -1984,7 +2018,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    classify_endpoint(uri, US, &no_authorities()),
+                    classify_endpoint(uri, US, &no_authorities(), &egress()),
                     Some(EndpointHop::NotPermitted(ref url, _)) if url == uri
                 ),
                 "{uri} must not be accepted as a relay hop"
@@ -1992,11 +2026,40 @@ mod tests {
         }
     }
 
+    /// `egress_allowed_cidrs` re-admits a private mesh peer for relay, but
+    /// never cloud metadata.
+    #[test]
+    fn classify_endpoint_admits_an_allowed_private_range() {
+        let cidrs =
+            affinidi_messaging_mediator_common::tasks::forwarding::parse_egress_allowed_cidrs(
+                "10.20.0.0/16",
+            )
+            .unwrap();
+        let mesh =
+            affinidi_messaging_mediator_common::tasks::forwarding::forwarding_egress_policy(&cidrs);
+        assert_eq!(
+            classify_endpoint("https://10.20.3.4/inbound", US, &no_authorities(), &mesh),
+            Some(EndpointHop::Remote("https://10.20.3.4/inbound".to_string()))
+        );
+        for uri in ["https://10.21.0.1/inbound", "https://169.254.169.254/"] {
+            assert!(
+                matches!(
+                    classify_endpoint(uri, US, &no_authorities(), &mesh),
+                    Some(EndpointHop::NotPermitted(..))
+                ),
+                "{uri} is outside the allowed range"
+            );
+        }
+    }
+
     #[test]
     fn classify_endpoint_has_no_rule_for_other_shapes() {
-        assert_eq!(classify_endpoint("not-a-url", US, &no_authorities()), None);
         assert_eq!(
-            classify_endpoint("ftp://files.example.com", US, &no_authorities()),
+            classify_endpoint("not-a-url", US, &no_authorities(), &egress()),
+            None
+        );
+        assert_eq!(
+            classify_endpoint("ftp://files.example.com", US, &no_authorities(), &egress()),
             None
         );
     }
