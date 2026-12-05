@@ -55,7 +55,7 @@ pub struct SecurityConfigRaw {
     /// `warn` or `enforce` — whether a Trust Task that fails its acceptance
     /// checks (proof, `issuedAt`, issuer binding) is refused or only logged.
     /// `#[serde(default)]` so configs that predate the setting deserialize
-    /// without it (empty → `warn`).
+    /// without it (empty → `enforce`; `warn` must be set explicitly).
     #[serde(default)]
     pub trust_task_verification: String,
     /// RFC 3339 time until which `POST /tsp/authenticate` also accepts the

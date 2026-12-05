@@ -51,7 +51,8 @@ in another application ([Embedding](#embedding)).
   `messaging/account/update` Trust Task, or affinidi-tdk-rs's
   `mediator_administration` tool).
 - **Signing, recommended.** The mediator verifies every Trust Task, including
-  its proof, according to `security.trust_task_verification`. The SDK the
+  its proof, according to `security.trust_task_verification` (default
+  `"enforce"`: an unsigned or invalid task is refused). The SDK the
   console uses signs every request with the profile's Ed25519 key, so no extra
   setup is needed.
 

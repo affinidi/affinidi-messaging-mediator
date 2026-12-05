@@ -20,8 +20,8 @@
 //! Duplicate-execution (replay) protection is a separate, store-backed step.
 //!
 //! Whether a failed check refuses the task or only logs it is
-//! [`TrustTaskVerification`]: `warn` during the transition while clients start
-//! signing, `enforce` once they do.
+//! [`TrustTaskVerification`]: `enforce` (the default) refuses it; `warn`, an
+//! explicit opt-out for deployments whose clients do not sign yet, only logs it.
 
 // The handlers here are written against the 0.1 types of the `messaging/*`
 // and `audit/list` tasks, which `trust-tasks-rs` marks superseded by 0.2
@@ -181,7 +181,7 @@ pub(crate) async fn accept(
                 sender = sender_did,
                 code = rejection.code(),
                 "{} — accepted anyway (security.trust_task_verification = \"warn\"); \
-                 this will be refused once it is \"enforce\"",
+                 the default, \"enforce\", refuses it",
                 rejection.detail()
             );
             Ok(())

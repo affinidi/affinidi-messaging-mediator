@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use affinidi_messaging_mediator_common::types::accounts::AccountType;
 use affinidi_messaging_sdk::protocols::mux::{MuxCapability, sign_grant};
-use affinidi_messaging_test_mediator::{TestEnvironment, TestMediator, TestUser};
+use affinidi_messaging_test_mediator::{
+    TestEnvironment, TestMediator, TestUser, TrustTaskVerification,
+};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -29,13 +31,20 @@ const EVENT_V0_3: &str = "https://trusttasks.org/spec/messaging/monitor/event/0.
 
 /// A mux-enabled mediator.
 async fn mux_env() -> TestEnvironment {
+    mux_env_with(None).await
+}
+
+/// A mux-enabled mediator, with `trust_task_verification` set to `mode` when
+/// given (left at the default otherwise).
+async fn mux_env_with(mode: Option<TrustTaskVerification>) -> TestEnvironment {
     common::init_tracing();
-    let mediator = TestMediator::builder()
+    let mut builder = TestMediator::builder()
         .mux_enabled(true)
-        .local_direct_delivery(true, false)
-        .spawn()
-        .await
-        .expect("mediator");
+        .local_direct_delivery(true, false);
+    if let Some(mode) = mode {
+        builder = builder.trust_task_verification(mode);
+    }
+    let mediator = builder.spawn().await.expect("mediator");
     TestEnvironment::new(mediator).await.expect("environment")
 }
 
@@ -54,16 +63,31 @@ async fn watcher(env: &TestEnvironment, alias: &str, role: AccountType) -> TestU
     user
 }
 
-/// Send one Trust Task document by hand as `user` and return the reply body.
+/// Send one signed Trust Task document by hand as `user` and return the reply
+/// body.
 async fn send_raw_task(
     env: &TestEnvironment,
     user: &TestUser,
     type_uri: &str,
     payload: Value,
 ) -> Value {
+    send_task(env, user, type_uri, payload, true).await
+}
+
+/// Send one Trust Task document by hand as `user`, with a proof when `signed`,
+/// and return the reply body.
+async fn send_task(
+    env: &TestEnvironment,
+    user: &TestUser,
+    type_uri: &str,
+    payload: Value,
+    signed: bool,
+) -> Value {
     use affinidi_messaging_didcomm::message::Message;
     use affinidi_messaging_sdk::protocols::trust_tasks::ENVELOPE_TYPE;
     use affinidi_messaging_sdk::transports::SendMessageResponse;
+    use affinidi_secrets_resolver::secrets::KeyType;
+    use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
 
     let mediator_did = env.mediator.did().to_string();
     let now = chrono::Utc::now();
@@ -75,6 +99,20 @@ async fn send_raw_task(
         "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "payload": payload,
     });
+    // Signed, as the SDK signs: the mediator enforces Trust Task proofs by
+    // default.
+    let task = if signed {
+        let key = user
+            .secrets
+            .iter()
+            .find(|s| s.get_key_type() == KeyType::Ed25519)
+            .expect("an Ed25519 signing key");
+        sign_trust_task(&task, key, SignOptions::new())
+            .await
+            .expect("sign the task")
+    } else {
+        task
+    };
     let secs = now.timestamp() as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
@@ -215,6 +253,44 @@ fn change<'a>(events: &'a [Value], kind: &str, member: &str) -> Option<&'a Value
 /// An administrator that opts in sees the grant attach and the revoke detach,
 /// each with the reason `messaging/mux/event` reported, the connection's wire
 /// and session, and how the member rode it.
+/// `trust_task_verification` defaults to `enforce`: an unsigned subscribe is
+/// refused with `proofRequired`. Under an explicit `warn` the same request is
+/// logged and still runs.
+#[tokio::test]
+async fn an_unsigned_task_is_refused_by_default_and_runs_under_explicit_warn() {
+    let env = mux_env().await;
+    let alice = watcher(&env, "alice", AccountType::Admin).await;
+    let body = send_task(
+        &env,
+        &alice,
+        SUBSCRIBE_V0_2,
+        json!({ "leaseSeconds": 120 }),
+        false,
+    )
+    .await;
+    let refused = body["refused"].as_str().unwrap_or_default();
+    assert!(
+        refused.contains("proofRequired"),
+        "an unsigned task is refused by default: {body}"
+    );
+
+    let env = mux_env_with(Some(TrustTaskVerification::Warn)).await;
+    let alice = watcher(&env, "alice", AccountType::Admin).await;
+    let body = send_task(
+        &env,
+        &alice,
+        SUBSCRIBE_V0_2,
+        json!({ "leaseSeconds": 120 }),
+        false,
+    )
+    .await;
+    assert_eq!(
+        body["type"],
+        format!("{SUBSCRIBE_V0_2}#response"),
+        "an unsigned task runs under warn: {body}"
+    );
+}
+
 #[tokio::test]
 async fn an_opted_in_subscriber_sees_attach_and_detach_with_their_reasons() {
     let env = mux_env().await;
