@@ -347,19 +347,20 @@ pub struct SecurityConfig {
 /// a missing or invalid `proof`, a stale or missing `issuedAt`, or an in-band
 /// `issuer` that is not the authenticated sender.
 ///
-/// `Warn` is the transition setting: the failure is logged and counted
-/// (`trust_task_acceptance_failures_total`) and the task still runs, so clients
-/// that do not sign yet keep working. `Enforce` refuses it with a problem
-/// report. `Warn` is the default for now because every client built before
-/// `affinidi-messaging-sdk` 0.26.13 sends unsigned tasks; it will become
-/// `Enforce` in a later release.
+/// `Enforce` (the default) refuses it with a problem report.
+/// `affinidi-messaging-sdk` 0.26.13 and later signs every Trust Task.
+///
+/// `Warn` is an explicit opt-out for deployments whose clients do not sign
+/// yet: the failure is logged and counted
+/// (`trust_task_acceptance_failures_total`) and the task still runs. It is
+/// only ever selected by setting it; the mediator warns at boot while it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrustTaskVerification {
     /// Log and count the failure, then run the task.
-    #[default]
     Warn,
     /// Refuse the task with a problem report.
+    #[default]
     Enforce,
 }
 
@@ -414,8 +415,10 @@ impl std::str::FromStr for TrustTaskVerification {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "warn" => Ok(Self::Warn),
-            "enforce" => Ok(Self::Enforce),
+            // Absent (empty) is the default, `enforce`: the weaker mode is
+            // only ever chosen explicitly.
+            "warn" => Ok(Self::Warn),
+            "" | "enforce" => Ok(Self::Enforce),
             other => Err(format!(
                 "security.trust_task_verification must be \"warn\" or \"enforce\", not {other:?}"
             )),
@@ -548,7 +551,7 @@ impl SecurityConfig {
             block_anonymous_outer_envelope: defaults::BLOCK_ANONYMOUS_OUTER_ENVELOPE,
             force_session_did_match: defaults::FORCE_SESSION_DID_MATCH,
             block_remote_admin_msgs: defaults::BLOCK_REMOTE_ADMIN_MSGS,
-            trust_task_verification: TrustTaskVerification::Warn,
+            trust_task_verification: TrustTaskVerification::Enforce,
             enable_inter_mediator_relay: defaults::ENABLE_INTER_MEDIATOR_RELAY,
             tsp_auth_accept_unbound_until: None,
         }
@@ -1380,6 +1383,40 @@ mod tests {
             assert!(err.contains(key), "{key}: {err}");
         }
         assert!(raw_security("explicit_deny").values().is_ok());
+    }
+
+    /// `trust_task_verification` defaults to `enforce`: absent or empty is
+    /// `enforce`, `warn` is only ever chosen explicitly, and anything else is
+    /// refused rather than read as either mode.
+    #[test]
+    fn trust_task_verification_defaults_to_enforce() {
+        use super::TrustTaskVerification;
+        assert_eq!(
+            TrustTaskVerification::default(),
+            TrustTaskVerification::Enforce
+        );
+        for (given, mode) in [
+            ("", TrustTaskVerification::Enforce),
+            ("  ", TrustTaskVerification::Enforce),
+            ("enforce", TrustTaskVerification::Enforce),
+            ("ENFORCE", TrustTaskVerification::Enforce),
+            ("warn", TrustTaskVerification::Warn),
+            (" Warn ", TrustTaskVerification::Warn),
+        ] {
+            let mut raw = raw_security("explicit_deny");
+            raw.trust_task_verification = given.into();
+            let values = raw.values().expect(given);
+            assert_eq!(values.trust_task_verification, mode, "{given:?}");
+        }
+        for bad in ["off", "false", "warning", "enforced"] {
+            let mut raw = raw_security("explicit_deny");
+            raw.trust_task_verification = bad.into();
+            let err = raw.values().err().expect(bad).to_string();
+            assert!(
+                err.contains("security.trust_task_verification"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// The older TSP login form is accepted only under an explicit, dated

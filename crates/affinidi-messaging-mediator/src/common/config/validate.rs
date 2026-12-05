@@ -67,9 +67,10 @@ pub fn validate_config(config: &Config) -> Result<(), MediatorError> {
     if config.security.trust_task_verification == super::TrustTaskVerification::Warn {
         warn!(
             "security.trust_task_verification = \"warn\": Trust Tasks that fail their \
-             acceptance checks (missing/invalid proof, stale issuedAt, issuer ≠ sender) \
-             are logged and still executed. Set \"enforce\" once your clients sign \
-             (affinidi-messaging-sdk 0.26.13+); watch trust_task_acceptance_failures_total \
+             acceptance checks (missing/invalid proof, stale or missing issuedAt, \
+             issuer ≠ sender, replayed id) are logged and still executed. The default \
+             is \"enforce\"; return to it once your clients sign \
+             (affinidi-messaging-sdk 0.26.13+). Watch trust_task_acceptance_failures_total \
              to see who does not yet."
         );
     }

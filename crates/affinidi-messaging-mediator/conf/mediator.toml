@@ -385,13 +385,15 @@ block_remote_admin_msgs = "true"
 ### Env: TRUST_TASK_VERIFICATION
 ### What to do with a Trust Task (account / ACL / queue management) that fails
 ### its acceptance checks: a missing or invalid proof, a stale or missing
-### issuedAt, or an issuer that is not the authenticated sender.
+### issuedAt, an issuer that is not the authenticated sender, or a replayed id.
+###   "enforce" — refuse it with a problem report (the default)
 ###   "warn"    — log it, count it (trust_task_acceptance_failures_total), run it
-###   "enforce" — refuse it with a problem report
-### Defaults to "warn" while clients adopt signing (affinidi-messaging-sdk
-### 0.26.13+ signs every Trust Task). Set "enforce" once your clients sign;
-### a later release will make "enforce" the default.
-trust_task_verification = "warn"
+### affinidi-messaging-sdk 0.26.13+ signs every Trust Task. "warn" is an
+### explicit opt-out for deployments that still have clients which do not
+### sign; the mediator logs a warning at startup while it is set. Before
+### returning to "enforce", check trust_task_acceptance_failures_total
+### (mode="warn") has stopped growing.
+trust_task_verification = "enforce"
 
 ### Env: TSP_AUTH_ACCEPT_UNBOUND_UNTIL
 ### POST /tsp/authenticate takes a signed statement that names this mediator,

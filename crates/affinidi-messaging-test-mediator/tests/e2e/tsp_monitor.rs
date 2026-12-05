@@ -26,7 +26,6 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{ClientRequestBuilder, Message},
 };
-use uuid::Uuid;
 
 #[tokio::test]
 async fn a_subscription_opened_over_tsp_delivers_its_batches_over_tsp() {
@@ -61,13 +60,13 @@ async fn a_subscription_opened_over_tsp_delivers_its_batches_over_tsp() {
     // ordinary TSP Direct message to the mediator. Its filter defaults to his
     // own account, which is all a non-administrator may watch.
     let mediator_did = mediator_vid.clone();
-    let subscribe = json!({
-        "id": format!("urn:uuid:{}", Uuid::new_v4()),
-        "type": "https://trusttasks.org/spec/messaging/monitor/subscribe/0.1",
-        "issuer": bob.did,
-        "recipient": mediator_did,
-        "payload": { "leaseSeconds": 300 },
-    });
+    let subscribe = common::signed_task(
+        &bob,
+        "https://trusttasks.org/spec/messaging/monitor/subscribe/0.1",
+        &mediator_did,
+        json!({ "leaseSeconds": 300 }),
+    )
+    .await;
     env.atm
         .tsp()
         .send(

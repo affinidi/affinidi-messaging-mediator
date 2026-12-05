@@ -263,9 +263,9 @@ force_session_did_match = "true"
 block_remote_admin_msgs = "true"
 
 ### Env: TRUST_TASK_VERIFICATION
-### "warn" or "enforce": what to do with a Trust Task that fails its
-### acceptance checks. See the template.
-trust_task_verification = "warn"
+### "enforce" (the default) or "warn": what to do with a Trust Task that
+### fails its acceptance checks. See the template.
+trust_task_verification = "enforce"
 
 ### Env: ENABLE_INTER_MEDIATOR_RELAY
 ### Explicitly act as an inter-mediator relay (accept anonymous /inbound

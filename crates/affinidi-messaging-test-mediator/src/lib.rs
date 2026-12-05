@@ -979,7 +979,7 @@ impl TestMediatorBuilder {
     }
 
     /// Override `trust_task_verification`. Defaults to the production value
-    /// (`Warn`); tests of proof enforcement set `Enforce`.
+    /// (`Enforce`); a test of the `Warn` opt-out sets `Warn`.
     pub fn trust_task_verification(mut self, mode: TrustTaskVerification) -> Self {
         self.trust_task_verification = Some(mode);
         self

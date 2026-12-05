@@ -1317,15 +1317,9 @@ async fn a_monitor_subscription_over_tsp_is_served() {
     let alice = env.add_user("alice").await.expect("alice");
     let mediator_did = env.mediator.did().to_string();
 
-    let task = |type_uri: &str, payload: serde_json::Value| {
-        serde_json::to_vec(&json!({
-            "id": format!("urn:uuid:{}", Uuid::new_v4()),
-            "type": type_uri,
-            "issuer": alice.did,
-            "recipient": mediator_did,
-            "payload": payload,
-        }))
-        .unwrap()
+    let task = async |type_uri: &str, payload: serde_json::Value| {
+        serde_json::to_vec(&common::signed_task(&alice, type_uri, &mediator_did, payload).await)
+            .unwrap()
     };
 
     env.atm
@@ -1336,7 +1330,8 @@ async fn a_monitor_subscription_over_tsp_is_served() {
             &task(
                 "https://trusttasks.org/spec/messaging/monitor/subscribe/0.1",
                 json!({}),
-            ),
+            )
+            .await,
         )
         .await
         .expect("monitor/subscribe over TSP is served");
@@ -1350,7 +1345,8 @@ async fn a_monitor_subscription_over_tsp_is_served() {
             &task(
                 "https://trusttasks.org/spec/messaging/account/get/0.1",
                 json!({ "did": alice.did_hash() }),
-            ),
+            )
+            .await,
         )
         .await
         .expect("account/get over TSP is still served");

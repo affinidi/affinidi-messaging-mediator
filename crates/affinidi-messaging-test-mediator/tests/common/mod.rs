@@ -73,6 +73,36 @@ pub async fn await_monitor_event(
     None
 }
 
+/// A Trust Task document of `type_uri` from `user` to `recipient`, stamped
+/// with `issuedAt` and signed with the user's Ed25519 key, as the SDK sends
+/// one: the mediator enforces Trust Task proofs by default.
+pub async fn signed_task(
+    user: &affinidi_messaging_test_mediator::TestUser,
+    type_uri: &str,
+    recipient: &str,
+    payload: serde_json::Value,
+) -> serde_json::Value {
+    use affinidi_secrets_resolver::secrets::KeyType;
+    use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
+
+    let doc = serde_json::json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": type_uri,
+        "issuer": user.did,
+        "recipient": recipient,
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "payload": payload,
+    });
+    let key = user
+        .secrets
+        .iter()
+        .find(|s| s.get_key_type() == KeyType::Ed25519)
+        .expect("an Ed25519 signing key");
+    sign_trust_task(&doc, key, SignOptions::new())
+        .await
+        .expect("sign the task")
+}
+
 /// Seconds since the Unix epoch, by the system clock.
 pub fn now() -> u64 {
     std::time::SystemTime::now()

@@ -382,8 +382,11 @@ Administration is done only through Trust Tasks; the list is in
   operations cannot be relayed in from elsewhere. Every Trust Task is now
   held to this (see "Who a request acts for").
 - `trust_task_verification` checks each Trust Task's `proof`, `issuedAt`
-  (bounding replay) and issuer. The default `"warn"` logs failures and still
-  runs the task; `"enforce"` refuses them.
+  (bounding replay) and issuer. The default, `"enforce"`, refuses a task
+  that fails them. `"warn"` is an explicit opt-out for deployments whose
+  clients do not sign yet: failures are logged and counted
+  (`trust_task_acceptance_failures_total`) and the task still runs, and the
+  mediator warns at startup while it is set.
 
 ### Changing ACLs
 
