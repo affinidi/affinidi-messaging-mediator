@@ -755,9 +755,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-net-guard"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34143a4007602a8e08e9a6a1dc0c71d61bdec8c9980e62144c971f9a27d02da2"
+checksum = "ae5eecf7fb782e43a2383d1f144ad7f445e48400289fcdf693dbf45bb36e119b"
 dependencies = [
  "reqwest",
  "thiserror 2.0.21",
