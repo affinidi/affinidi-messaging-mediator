@@ -449,7 +449,7 @@ fn next_hop_problem(
     message: String,
     status: StatusCode,
 ) -> MediatorError {
-    let log = crate::messages::hash_did_in(&message, next);
+    let log = affinidi_messaging_mediator_common::did_identity::hash_did_in(&message, next);
     MediatorError::problem_with_log(
         code,
         &session.session_id,

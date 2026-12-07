@@ -1779,7 +1779,10 @@ impl ForwardingProcessor {
                 error!(
                     "FORWARD_PROBLEM_REPORT_UNSENT: couldn't pack the abandonment report for \
                      sender {} (abandoned forward to {}, endpoint {}): {}",
-                    msg.from_did_hash, msg.to_did_hash, endpoint_url, e
+                    msg.from_did_hash,
+                    msg.to_did_hash,
+                    endpoint_url,
+                    crate::did_identity::hash_did_in(&e, &msg.from_did)
                 );
                 return;
             }

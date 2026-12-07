@@ -93,22 +93,6 @@ pub(crate) fn authenticated_sender(
     }
 }
 
-/// `text` with every occurrence of `did` replaced by its DID hash, for a log
-/// line that embeds an error (a resolver's, a packer's) which may echo the DID.
-/// Left as is unless `did` looks like a DID: `did` can be whatever a client
-/// sent, and replacing "" or a short string would garble or inflate the line.
-#[cfg(any(feature = "didcomm", feature = "tsp"))]
-pub(crate) fn hash_did_in(text: &str, did: &str) -> String {
-    if did.len() > "did:".len() && did.starts_with("did:") {
-        text.replace(
-            did,
-            &affinidi_messaging_mediator_common::did_identity::did_hash(did),
-        )
-    } else {
-        text.to_string()
-    }
-}
-
 /// Why [`authenticated_sender`] refused a message. `Display` is the text the
 /// sender is told; [`Self::log_text`] is the same with DIDs hashed.
 #[cfg(feature = "didcomm")]
@@ -479,7 +463,10 @@ impl MessageHandler for Message {
                     None,
                 )),
                 StatusCode::BAD_REQUEST.as_u16(),
-                hash_did_in(&format!("DID ({to_did}) couldn't be resolved: {e}"), to_did),
+                affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                    &format!("DID ({to_did}) couldn't be resolved: {e}"),
+                    to_did,
+                ),
             )
         })?;
 
@@ -540,7 +527,10 @@ impl MessageHandler for Message {
                             None,
                         )),
                         StatusCode::BAD_REQUEST.as_u16(),
-                        hash_did_in(&format!("Couldn't pack DIDComm message: {e}"), to_did),
+                        affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                            &format!("Couldn't pack DIDComm message: {e}"),
+                            to_did,
+                        ),
                     ));
                 }
             };
@@ -569,33 +559,6 @@ impl MessageHandler for Message {
 fn key_agreement_over_limit(doc: &affinidi_did_common::Document, limit: usize) -> Option<usize> {
     let count = doc.key_agreement.len();
     (count > limit).then_some(count)
-}
-
-#[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
-mod hash_did_in_tests {
-    use super::hash_did_in;
-    use affinidi_messaging_mediator_common::did_identity::did_hash;
-
-    #[test]
-    fn a_did_in_the_text_is_replaced_by_its_hash() {
-        let did = "did:example:alice";
-        let out = hash_did_in(
-            &format!("can't resolve {did}: not found ({did}#key-1)"),
-            did,
-        );
-        assert!(!out.contains(did), "{out}");
-        assert_eq!(out.matches(&did_hash(did)).count(), 2, "{out}");
-    }
-
-    /// `next` is client-chosen: an empty or short value must not garble or
-    /// inflate the line.
-    #[test]
-    fn a_value_that_is_not_a_did_leaves_the_text_alone() {
-        let text = "resolver error: did not found";
-        for needle in ["", "e", "did", "did:", "alice"] {
-            assert_eq!(hash_did_in(text, needle), text, "needle {needle:?}");
-        }
-    }
 }
 
 #[cfg(all(test, feature = "didcomm"))]

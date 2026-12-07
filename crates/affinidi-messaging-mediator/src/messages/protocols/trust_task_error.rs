@@ -129,9 +129,9 @@ impl Refusing {
         match trust_task_sign::sign_response(value, state).await {
             Ok(signed) => {
                 if is_server_side(e) {
-                    tracing::warn!(code, request = %self.request.type_uri, error = %e, "Trust Task failed; answered with a trust-task-error");
+                    tracing::warn!(code, request = %self.request.type_uri, error = %e.log_text(), "Trust Task failed; answered with a trust-task-error");
                 } else {
-                    tracing::info!(code, request = %self.request.type_uri, refusal = %e, "Trust Task refused with a trust-task-error");
+                    tracing::info!(code, request = %self.request.type_uri, refusal = %e.log_text(), "Trust Task refused with a trust-task-error");
                 }
                 Some(signed)
             }

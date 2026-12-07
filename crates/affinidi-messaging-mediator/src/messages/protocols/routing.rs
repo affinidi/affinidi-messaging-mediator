@@ -730,7 +730,7 @@ async fn classify_next_hop(state: &SharedData, next: &str) -> NextHop {
             let next_hash = affinidi_messaging_mediator_common::did_identity::did_hash(next);
             warn!(
                 "Next hop ({next_hash}) couldn't be resolved ({}); delivering only to a local account",
-                crate::messages::hash_did_in(&e.to_string(), next)
+                affinidi_messaging_mediator_common::did_identity::hash_did_in(&e.to_string(), next)
             );
             NextHop::Local
         }

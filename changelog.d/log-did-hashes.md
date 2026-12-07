@@ -9,8 +9,10 @@
   Trust Tasks (both `enforce` and `warn`), non-conformant
   envelope warnings, sender/session and authentication mismatches, DID
   resolve and pack failures, refused or unroutable next hops (DIDComm and
-  TSP), TSP remote forwarding, mux notices that couldn't be packed or
-  sealed, and unsent forwarding problem reports.
+  TSP), TSP remote forwarding, mux notices and events that couldn't be
+  packed or sealed, relay and TSP WebSocket refusals, Trust Task error
+  answers, WebSocket reconnect-churn warnings, and unsent forwarding
+  problem reports (including their pack failures).
 - What a client is told is unchanged: problem reports still name the DIDs
   the client sent.
 - `MediatorError::log_text()` gives the line a log should show: for a

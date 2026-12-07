@@ -336,7 +336,10 @@ async fn pack_didcomm(state: &SharedData, notice: &Notice, signed: Value) -> Opt
     {
         Ok((packed, _)) => Some(packed),
         Err(e) => {
-            let e = crate::messages::hash_did_in(&e.to_string(), &notice.recipient_did);
+            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                &e.to_string(),
+                &notice.recipient_did,
+            );
             warn!(recipient = %notice.recipient_hash, "mux notice not packed: {e}");
             None
         }
