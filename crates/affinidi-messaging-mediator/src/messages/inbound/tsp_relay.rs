@@ -475,6 +475,32 @@ mod tsp_relay_tests {
     use affinidi_tsp::ResolvedVid;
     use std::collections::HashSet;
 
+    /// The sender is told the next hop it named; the log shows its hash.
+    #[test]
+    fn next_hop_problem_logs_the_hash_and_tells_the_sender_the_vid() {
+        use affinidi_messaging_mediator_common::{did_identity::did_hash, errors::MediatorError};
+        let next = "did:example:bob";
+        let session = crate::common::session::Session {
+            session_id: "s".into(),
+            ..Default::default()
+        };
+        let err = super::next_hop_problem(
+            &session,
+            next,
+            crate::error_codes::TSP_NO_ENDPOINT,
+            "message.tsp.no_endpoint",
+            format!("next hop {next} publishes no TSP transport endpoint"),
+            http::StatusCode::NOT_FOUND,
+        );
+        let MediatorError::MediatorError(_, _, _, report, _, _) = &err else {
+            panic!("a next-hop refusal is a problem report: {err:?}");
+        };
+        assert!(report.comment.contains(next), "{}", report.comment);
+        let log = err.log_text();
+        assert!(!log.contains(next), "{log}");
+        assert!(log.contains(&did_hash(next)), "{log}");
+    }
+
     /// This mediator.
     const US: &str = "did:web:us.example";
     /// The mediator named in the production failure, verbatim.

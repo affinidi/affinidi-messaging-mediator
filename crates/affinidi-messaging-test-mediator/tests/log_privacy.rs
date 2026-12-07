@@ -84,7 +84,10 @@ async fn post(env: &TestEnvironment, user: &TestUser, msg: &Message) -> u16 {
         .authenticate(user.did.clone(), env.mediator.did().to_string(), 3, None)
         .await
         .expect("authenticate");
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("client")
         .post(format!("{}inbound", env.mediator.endpoint()))
         .bearer_auth(&tokens.access_token)
         .header("content-type", "application/json")

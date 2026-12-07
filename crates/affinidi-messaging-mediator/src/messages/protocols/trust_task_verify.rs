@@ -401,6 +401,40 @@ pub(crate) fn proof_verifier(resolver: DIDCacheClient) -> Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused Trust Task tells the client both DIDs, but logs only their
+    /// hashes.
+    #[test]
+    fn identity_mismatch_refusal_logs_hashes_not_dids() {
+        use affinidi_messaging_mediator_common::did_identity::did_hash;
+        let rejection = Rejection::IdentityMismatch {
+            issuer: "did:example:issuer".into(),
+            sender: "did:example:alice".into(),
+        };
+        let session = crate::common::session::Session {
+            session_id: "s".into(),
+            ..Default::default()
+        };
+        let err = tt_problem_logged(
+            &session,
+            rejection.code(),
+            rejection.detail(),
+            rejection.log_detail(),
+            rejection.status(),
+        );
+        let MediatorError::MediatorError(_, _, _, report, _, _) = &err else {
+            panic!("a Trust Task refusal is a problem report: {err:?}");
+        };
+        assert!(
+            report.comment.contains("did:example:alice"),
+            "{}",
+            report.comment
+        );
+        let log = err.log_text();
+        assert!(!log.contains("did:example"), "{log}");
+        assert!(log.contains(&did_hash("did:example:alice")), "{log}");
+        assert!(log.contains(&did_hash("did:example:issuer")), "{log}");
+    }
     use affinidi_did_common::DocumentExt;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use affinidi_secrets_resolver::secrets::Secret;
