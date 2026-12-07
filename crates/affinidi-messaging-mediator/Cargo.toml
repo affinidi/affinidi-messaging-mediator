@@ -20,7 +20,7 @@ path = "src/main.rs"
 ## Default: DIDComm v2 and TSP protocol support + Redis storage backend +
 ## jemalloc, plus VTA-backed key management.
 ## AWS integration is opt-in: use --features aws when deploying to AWS.
-default = ["didcomm", "tsp", "redis-backend", "jemalloc", "vta"]
+default = ["didcomm", "post-quantum", "tsp", "redis-backend", "jemalloc", "vta"]
 
 ## VTA-backed key management — the mediator fetches its operating secrets from
 ## a Verifiable Trust Agent at boot, refreshes them periodically, and offers
@@ -90,6 +90,20 @@ didcomm = [
   "dep:trust-tasks-rs",
   "dep:trust-tasks-proof",
   "dep:affinidi-data-integrity",
+]
+
+## Opt-in hybrid post-quantum DIDComm (an Affinidi extension of DIDComm v2.1).
+## On by default. Opens `ECDH-ES+MLKEM768+A256KW` / `ECDH-1PU+MLKEM768+A256KW`
+## envelopes with the mediator's ML-KEM-768 secret, and packs them for a peer
+## when the DID documents opt in (an ML-KEM-768 key in `keyAgreement` plus the
+## `didcomm/v2;env=pq-hybrid` accept profile). Every other message is standard
+## DIDComm v2.1. Relaying a hybrid envelope needs none of this.
+post-quantum = [
+  "didcomm",
+  "affinidi-messaging-didcomm/post-quantum",
+  "affinidi-crypto/ml-kem",
+  "affinidi-did-common/post-quantum",
+  "affinidi-secrets-resolver/ml-kem",
 ]
 
 ## DIDComm v1 (Aries RFC 0019) — additive alongside DIDComm v2.1, and requires

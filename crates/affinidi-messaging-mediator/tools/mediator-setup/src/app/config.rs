@@ -437,6 +437,10 @@ impl WizardConfig {
 
         if self.didcomm_enabled {
             features.push("didcomm");
+            // On by default with DIDComm: opt-in hybrid post-quantum
+            // envelopes, used only with peers whose DID documents opt in.
+            // Never added without `didcomm`, which it would switch on.
+            features.push("post-quantum");
         }
         if self.tsp_enabled {
             features.push("tsp");
@@ -488,8 +492,14 @@ impl WizardConfig {
 /// The mediator crate's `default` features, which
 /// [`WizardConfig::needs_explicit_features`] compares against. Must match
 /// `affinidi-messaging-mediator/Cargo.toml`; a test reads that file to hold it.
-pub const MEDIATOR_DEFAULT_FEATURES: [&str; 5] =
-    ["didcomm", "tsp", "redis-backend", "jemalloc", "vta"];
+pub const MEDIATOR_DEFAULT_FEATURES: [&str; 6] = [
+    "didcomm",
+    "post-quantum",
+    "tsp",
+    "redis-backend",
+    "jemalloc",
+    "vta",
+];
 
 impl Default for WizardConfig {
     fn default() -> Self {

@@ -162,7 +162,14 @@ fn cargo_features_default_matches_crate_defaults() {
     let cfg = WizardConfig::default();
     assert_eq!(
         cfg.cargo_features(),
-        vec!["didcomm", "tsp", "redis-backend", "jemalloc", "vta"]
+        vec![
+            "didcomm",
+            "post-quantum",
+            "tsp",
+            "redis-backend",
+            "jemalloc",
+            "vta"
+        ]
     );
     assert!(!cfg.needs_explicit_features());
 }
@@ -226,7 +233,14 @@ fn cargo_features_fjall_backend_emits_fjall_feature() {
     };
     assert_eq!(
         cfg.cargo_features(),
-        vec!["didcomm", "tsp", "fjall-backend", "jemalloc", "vta"]
+        vec![
+            "didcomm",
+            "post-quantum",
+            "tsp",
+            "fjall-backend",
+            "jemalloc",
+            "vta"
+        ]
     );
     assert!(cfg.needs_explicit_features());
 }
@@ -247,6 +261,7 @@ fn cargo_features_redis_with_secret_backend_keeps_redis() {
         cfg.cargo_features(),
         vec![
             "didcomm",
+            "post-quantum",
             "tsp",
             "redis-backend",
             "jemalloc",
@@ -268,6 +283,7 @@ fn cargo_features_fjall_with_secret_backend_uses_fjall() {
         cfg.cargo_features(),
         vec![
             "didcomm",
+            "post-quantum",
             "tsp",
             "fjall-backend",
             "jemalloc",
@@ -298,7 +314,13 @@ fn cargo_features_didcomm_only_leaves_tsp_out() {
     };
     assert_eq!(
         cfg.cargo_features(),
-        vec!["didcomm", "redis-backend", "jemalloc", "vta"]
+        vec![
+            "didcomm",
+            "post-quantum",
+            "redis-backend",
+            "jemalloc",
+            "vta"
+        ]
     );
     assert!(cfg.needs_explicit_features());
 }
@@ -3034,4 +3056,18 @@ fn without_vta_a_vta_intent_is_refused_with_the_reason() {
         assert!(!app.in_sealed_handoff_subflow());
         assert_eq!(app.current_step, WizardStep::Vta);
     }
+}
+
+/// `post-quantum` switches `didcomm` on, so a TSP-only build must not list
+/// it.
+#[test]
+fn cargo_features_tsp_only_leaves_post_quantum_out() {
+    let cfg = WizardConfig {
+        didcomm_enabled: false,
+        tsp_enabled: true,
+        ..WizardConfig::default()
+    };
+    let features = cfg.cargo_features();
+    assert!(!features.contains(&"post-quantum"), "{features:?}");
+    assert!(!features.contains(&"didcomm"), "{features:?}");
 }
