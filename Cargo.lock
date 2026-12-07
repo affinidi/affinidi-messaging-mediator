@@ -670,9 +670,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.54.3"
+version = "0.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcdb09614b36746a0484e9b06fec0170d06b3ef768db01886b3c18e27420ba5"
+checksum = "9539618496457342ffde4d0d0b01a788e7df569c4804b17273e45fd0353dd33c"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -1580,9 +1580,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-checksums"
-version = "0.65.1"
+version = "0.65.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2f2d12a431aab3703d55277278bad45f02208569b11506220b95fdc1ef0507"
+checksum = "849385d8585731398fd5098a6fce07b0b22a6c82659ba6ba125ed85d93d508e1"
 dependencies = [
  "aws-smithy-http",
  "aws-smithy-types",
@@ -1633,9 +1633,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-http-client"
-version = "1.5.3"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "203e36a754ced29dab0d710dab8c4fecf181d78f229e90fa6e75c6406ecb55a3"
+checksum = "0e8d58c3b0b6428d32677f044970515b266fe2785a818ac0f1923d63a603fe9a"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -1657,9 +1657,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-json"
-version = "0.65.1"
+version = "0.65.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b45f9fc77ffe92c92c341165a01a565bd30c39ecf5aa8c0719b41719009604f9"
+checksum = "caaaa5586fea705e8a3991d099a1af2c460bae77421f56c8c3416361de8de983"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -1679,9 +1679,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-query"
-version = "0.64.0"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "165f6265342a313ad6f7a1ac17a0cdba30c522039d3f41d8d6871ce8a2b34ecd"
+checksum = "7c072afe2ac571725f9b43506c5ffbb80af420568f19d886af626b5532c860bb"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -1692,9 +1692,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime"
-version = "1.16.4"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ed38b842f93dd8220cc8816750c72ce914b22c6eb3df02beb9632333ccb366d"
+checksum = "cf738cff98d05f8f26714c6a42d09e44ff60b9c050cedcf2150c5039263474ea"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http",
@@ -1715,9 +1715,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime-api"
-version = "1.22.1"
+version = "1.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20b0ce5fd8f8ec576f6737cf9a3a02172fddad2b90b8874577a4647fab11425c"
+checksum = "3929e35cba9b94cb64a97201dfa553c9e9f6660d2124d51e0e4f16d7e828bf3a"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api-macros",
@@ -1743,9 +1743,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-schema"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7ef30d39e131651359b60a1c560de9a9502a4c3754172ab2d6e8734fe21bcba"
+checksum = "896a7548c96117e20aa11e505f9c3942496d24bc6e9e07aec6c4ce43c3f360d1"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -1754,9 +1754,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-types"
-version = "1.9.5"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2085f9721fb3755821f8db7611a67ed15f4d6fdba6785b4db8ed7cd18eebee0f"
+checksum = "f4f15a68c087d4e2337db70fe46101cf578ed2e61944cbd76d51d90ef5ede759"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -1765,6 +1765,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "indexmap 2.14.2",
  "itoa",
  "pin-project-lite",
  "ryu",
@@ -1776,9 +1777,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-xml"
-version = "0.64.1"
+version = "0.64.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "590fdc1a70546b2f7f2061c42eaf173fb6f26d935330d069edc04dbd8f01d924"
+checksum = "a7509b4ab7eb1f0e900a03e4acc04f65b2a421be0fc186c1986abfcd7b0f91b4"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -8289,9 +8290,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-proof"
-version = "0.44.5"
+version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0686a19c2e22e57c8df7eb0531db0fe52b0b04f061646d55de6344cecd8f9254"
+checksum = "9bed8bbdeb64211631253d444a5318fdccc36718117ce6280808a3f93fc23c9d"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -8309,9 +8310,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.44.9"
+version = "0.45.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d65cb200135f80685b1ded02f8a90113e273bc46051119526666f4c7b223c46"
+checksum = "840a770566104de1e7d265917413c3d017775eabd63a296cb6b1b7862c24bf32"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8688,9 +8689,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vta-sdk"
-version = "0.106.0"
+version = "0.107.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13e450cb3d174595c972fa34aa428636e1250cc3f4e4967ecafff895699a7ef4"
+checksum = "e36429472720c88d1865464701fd3d562f96b15067eb87ec55d613337da3766f"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -8750,9 +8751,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.26.0"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18874d7afdb7a0efd3f0d231547ae0f891297ec3ed38798787d9f6fe439f970a"
+checksum = "3c29b9afc086830028a90e51dd38cd066856faa6844e9e0578619609c039f258"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -8765,9 +8766,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-core"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c891a551569b51152292b4d79451dfde90cf2e10a1aa829526727ea0f65c31d"
+checksum = "c7e6605cb736f5399ad336ea0a221dde2ef164157d80e179d64a86baaeffeddf"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -8775,9 +8776,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-hcp"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "865c4529fabc771e9d13e23f88a99b5129e77e4f3b36eda85af50ebc16ba2309"
+checksum = "c2e4b50789301f6447a7050778068f1768271dccf3390138156df91a31c3652a"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -8785,9 +8786,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-rooms"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3e42c65ccffa95bdf6de1221fdf5372731c92516dfe281dbb58f25ba7949d23"
+checksum = "e0cf9b397ac90324c77223286c14dfecbdad2022c475f722f84f64cce41a1911"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -8795,9 +8796,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vta"
-version = "0.18.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6a23615cd91773dfeffd45baae56e0446d1338da0068f2c571c206a266370dd"
+checksum = "ca6bc294d061e810fbd930e8d74a8ea8b4049a0935e82c37c94115139f0192f3"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -8805,9 +8806,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c98bd6f3f4de5fa76c1127b9f20e143495d31d6dfd63d523be42d3bdf5fd3dfa"
+checksum = "48fc9fb0663e527ece5fdb670e22bce323d40662659cc53cfb3e7ca2ec21015b"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -8815,9 +8816,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtn"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6454b41b184434d7d690e47349b07df21f328e304f6da5aff2d6915d64fabad7"
+checksum = "0fa1bbec458a918afba48751cdf3f19870dd8d85783967f5a48f1bb5ce37c8d9"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",

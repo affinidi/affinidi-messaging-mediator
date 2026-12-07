@@ -58,14 +58,13 @@ affinidi-tdk = { version = "0.53.0", default-features = false }
 affinidi-tdk-common = "0.9"
 affinidi-tsp = "0.6"
 didwebvh-rs = "0.8.3"
-trust-tasks-proof = { version = "0.44.5", default-features = false }
-trust-tasks-rs = { version = "0.44.3", default-features = false }
+trust-tasks-proof = { version = "0.46", default-features = false }
+trust-tasks-rs = { version = "0.45", default-features = false }
 # affinidi-messaging-sdk 0.54 and this workspace are on the affinidi-tdk 0.53
-# generation and trust-tasks-rs 0.44: the mediator's task types come from the
-# SDK, so trust-tasks must move in step with it. vta-sdk 0.102 is the first
-# VTI release on the same generation (affinidi-tdk 0.53, trust-tasks-rs 0.44);
-# 0.106 is the latest on it.
-vta-sdk = "0.106"
+# generation. The mediator's task types come from the SDK, so trust-tasks must
+# move in step with it: SDK 0.54.4 accepts trust-tasks-rs 0.44 or 0.45, and
+# vta-sdk 0.107 is the first VTI release that does too.
+vta-sdk = "0.107"
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────
 aws-config = "1.13"

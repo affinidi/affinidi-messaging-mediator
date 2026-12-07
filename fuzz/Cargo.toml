@@ -120,7 +120,7 @@ affinidi-messaging-sdk = "0.54"
 affinidi-messaging-didcomm = "0.17"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 ring = { version = "0.17", features = ["std"] }
-trust-tasks-rs = { version = "0.44", default-features = false }
+trust-tasks-rs = { version = "0.45", default-features = false }
 chrono = { version = "0.4", features = ["clock"] }
 proptest = "1"
 tokio-util = "0.7"
