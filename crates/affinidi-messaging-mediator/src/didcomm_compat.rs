@@ -344,12 +344,15 @@ impl MetaEnvelope {
             (None, None) => ("<anonymous>", "no sender evidence"),
         };
 
+        // Sender, recipient, id and type are attacker-influenced (`from` is
+        // self-asserted here): Debug fields escape control characters, so a
+        // crafted value cannot forge log lines.
         warn!(
-            sender = %sender,
+            sender = ?sender,
             sender_source = %sender_source,
-            recipient = %self.to_did.as_deref().unwrap_or("<unknown>"),
-            message_id = %msg.id,
-            message_type = %msg.typ,
+            recipient = ?self.to_did.as_deref().unwrap_or("<unknown>"),
+            message_id = ?msg.id,
+            message_type = ?msg.typ,
             layers = %describe_layers(layers),
             sha256_hash = %self.sha256_hash,
             "Non-conformant DIDComm envelope layering accepted (observability only, not \
