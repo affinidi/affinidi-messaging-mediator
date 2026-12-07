@@ -17,7 +17,8 @@
   the client sent.
 - `MediatorError::log_text()` gives the line a log should show: for a
   problem report its log message, not the interpolated report whose args
-  can carry raw DIDs.
+  can carry raw DIDs; for a `DIDError` the DID's hash, in its field and in
+  the reason.
 - The operator's own DIDs from configuration (mediator, VTA, admin, blocked
   forwarding DIDs) and peer mediator DIDs are still logged in full. DEBUG
   lines are unchanged.
