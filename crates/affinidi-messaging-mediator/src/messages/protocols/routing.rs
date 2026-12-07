@@ -1504,6 +1504,48 @@ mod tests {
         .finalize()
     }
 
+    /// A forwarded hybrid post-quantum envelope keeps its per-recipient
+    /// `pq_kid` and `ek` through the relay: the recipient cannot open it
+    /// without them. Base64 attachments are byte-exact; inline JSON ones are
+    /// re-serialized from a `Value`, which keeps every member.
+    #[test]
+    fn forwarded_hybrid_envelope_keeps_its_pq_members() {
+        let inner = serde_json::json!({
+            "protected": "eyJhbGciOiJFQ0RILUVTK01MS0VNNzY4K0EyNTZLVyJ9",
+            "recipients": [{
+                "header": { "kid": "did:example:bob#key-1", "pq_kid": "did:example:bob#key-pq", "ek": "AAAA" },
+                "encrypted_key": "BBBB"
+            }],
+            "iv": "CCCC", "ciphertext": "DDDD", "tag": "EEEE"
+        });
+        let inner_str = inner.to_string();
+
+        let b64 = forward_to("did:example:bob", inner_str.as_bytes());
+        let out = super::decode_first_attachment(
+            &b64,
+            &Session::default(),
+            b64.attachments.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out, inner_str);
+
+        let json_att = Message::build(
+            "id-2".to_string(),
+            "https://didcomm.org/routing/2.0/forward".to_string(),
+            serde_json::json!({ "next": "did:example:bob" }),
+        )
+        .attachment(Attachment::json(inner.clone()).finalize())
+        .finalize();
+        let out = super::decode_first_attachment(
+            &json_att,
+            &Session::default(),
+            json_att.attachments.as_deref().unwrap(),
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out, inner);
+    }
+
     #[test]
     fn rewrap_inner_attachment_peels_forward_to_self() {
         let msg = forward_to("did:peer:this_mediator", b"INNER-ENVELOPE");
