@@ -431,6 +431,33 @@ impl MediatorError {
     }
 }
 
+impl MediatorError {
+    /// The error as a log line shows it. A problem report shows its log
+    /// message, not `Display`: the report's args go to the client and can
+    /// carry raw DIDs. A `DIDError` names its DID, so the log shows the DID's
+    /// hash, in the field and wherever the reason echoes it. Every other
+    /// variant carries free text that the mediator writes without a customer
+    /// DID, and shows its `Display`.
+    pub fn log_text(&self) -> String {
+        match self {
+            Self::MediatorError(.., log) => log.clone(),
+            Self::DIDError(_, _, did, reason) => {
+                use crate::did_identity::{did_hash, hash_did_in};
+                let shown = if did.starts_with("did:") {
+                    did_hash(did)
+                } else {
+                    did.clone()
+                };
+                format!(
+                    "DID error: did({shown}) Reason: {}",
+                    hash_did_in(reason, did)
+                )
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
 impl From<MediatorError> for ProcessorError {
     fn from(error: MediatorError) -> Self {
         ProcessorError::CommonError(error.to_string())
@@ -1382,6 +1409,46 @@ mod tests {
             }
             _ => panic!("Expected MediatorError::MediatorError variant"),
         }
+    }
+
+    /// A problem report logs its log message, not its args: those go to the
+    /// client and can carry raw DIDs.
+    #[test]
+    fn test_log_text_is_the_log_message_not_the_args() {
+        let err = MediatorError::problem_with_log(
+            1,
+            "s",
+            None,
+            ProblemReportSorter::Error,
+            ProblemReportScope::Protocol,
+            "authorization.did.session_mismatch",
+            "Sender DID ({1}) doesn't match session DID",
+            vec!["did:example:alice".to_string()],
+            StatusCode::BAD_REQUEST,
+            "Sender DID (abc123) doesn't match session DID",
+        );
+        let log = err.log_text();
+        assert!(!log.contains("did:example:alice"), "{log}");
+        assert!(log.contains("abc123"), "{log}");
+    }
+
+    /// A `DIDError` logs the hash of the DID it names, never the DID.
+    #[test]
+    fn test_log_text_hashes_the_did_of_a_did_error() {
+        let did = "did:example:alice";
+        let err =
+            MediatorError::DIDError(1, "s".into(), did.into(), format!("couldn't resolve {did}"));
+        let log = err.log_text();
+        assert!(!log.contains(did), "{log}");
+        assert_eq!(
+            log.matches(&crate::did_identity::did_hash(did)).count(),
+            2,
+            "{log}"
+        );
+
+        // A placeholder that is not a DID is shown as is.
+        let err = MediatorError::DIDError(1, "s".into(), "NA".into(), "resolver down".into());
+        assert_eq!(err.log_text(), "DID error: did(NA) Reason: resolver down");
     }
 
     #[test]

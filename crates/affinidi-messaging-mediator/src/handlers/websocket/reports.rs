@@ -14,7 +14,7 @@ pub(super) async fn report_refusal(
     socket: &mut BoundedSocket,
     error: MediatorError,
 ) {
-    warn!("WebSocket inbound error: {}", error);
+    warn!("WebSocket inbound error: {}", error.log_text());
     #[cfg(feature = "didcomm")]
     match error {
         MediatorError::MediatorError(_, _, msg_id, problem_report, _, log_message) => {
@@ -25,16 +25,16 @@ pub(super) async fn report_refusal(
                         warn!("Failed to send problem report to WebSocket client: {e}");
                     }
                 }
-                Err(e) => warn!("Error packaging problem report: {:?}", e),
+                Err(e) => warn!("Error packaging problem report: {}", e.log_text()),
             }
         }
         // A generic error carries no problem report to send.
-        other => warn!("Error processing message: {:?}", other),
+        other => warn!("Error processing message: {}", other.log_text()),
     }
     #[cfg(not(feature = "didcomm"))]
     {
         let _ = (state, session, socket);
-        warn!("Error processing message: {:?}", error);
+        warn!("Error processing message: {}", error.log_text());
     }
 }
 

@@ -283,7 +283,10 @@ pub(crate) fn require_session_sender(
             "Sender DID ({1}) doesn't match session DID",
             vec![sender.to_string()],
             StatusCode::BAD_REQUEST,
-            format!("Sender DID ({sender}) doesn't match session DID"),
+            format!(
+                "Sender DID ({}) doesn't match session DID",
+                affinidi_messaging_mediator_common::did_identity::did_hash(sender)
+            ),
         )),
     }
 }

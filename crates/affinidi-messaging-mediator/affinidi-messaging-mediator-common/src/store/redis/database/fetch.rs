@@ -71,7 +71,8 @@ impl Database {
                 let sub_item: Vec<String> = match from_redis_value(item.clone()) {
                     Ok(v) => v,
                     Err(e) => {
-                        warn!("Error parsing redis value: ({:?}). Reason: {:?}", item, e);
+                        // Not the value itself: a stored message lists its recipients' kids.
+                        warn!("Error parsing redis value. Reason: {:?}", e);
                         messages
                             .get_errors
                             .push((format!("{item:?}"), e.to_string()));

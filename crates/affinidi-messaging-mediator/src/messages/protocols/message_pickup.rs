@@ -123,7 +123,7 @@ pub(crate) async fn status_request(
 
         info!(
             "MessagePickup Status-Request received from: ({}) recipient_did_hash({:?})",
-            msg.from.clone().unwrap_or_else(|| "ANONYMOUS".to_string()),
+            super::sender_for_log(msg),
             recipient_did_hash
         );
 
@@ -280,7 +280,7 @@ pub(crate) async fn toggle_live_delivery(
 
         info!(
             "MessagePickup live_delivery received from: ({}) live_delivery?({})",
-            msg.from.clone().unwrap_or_else(|| "ANONYMOUS".to_string()),
+            super::sender_for_log(msg),
             live_delivery
         );
 
@@ -417,8 +417,8 @@ pub(crate) async fn delivery_request(
         );
 
         info!(
-            "MessagePickup Delivery-Request received from: ({}) recipient_did({}) limit({})",
-            msg.from.clone().unwrap_or_else(|| "ANONYMOUS".to_string()),
+            "MessagePickup Delivery-Request received from: ({}) recipient_did_hash({}) limit({})",
+            super::sender_for_log(msg),
             recipient_did_hash,
             limit
         );

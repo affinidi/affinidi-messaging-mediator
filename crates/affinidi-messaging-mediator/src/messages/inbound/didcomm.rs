@@ -418,7 +418,11 @@ fn is_forward(msg: &affinidi_messaging_didcomm::message::Message) -> bool {
 
 /// Refusal for a message whose `from` is not the DID that authenticated it.
 #[cfg(feature = "didcomm")]
-fn sender_mismatch(session: &Session, msg_id: &str, reason: &str) -> MediatorError {
+fn sender_mismatch(
+    session: &Session,
+    msg_id: &str,
+    reason: &crate::messages::SenderRejection,
+) -> MediatorError {
     MediatorError::problem_with_log(
         error_codes::SENDER_MISMATCH,
         &session.session_id,
@@ -429,7 +433,10 @@ fn sender_mismatch(session: &Session, msg_id: &str, reason: &str) -> MediatorErr
         "Message sender is not the authenticated sender: {1}",
         vec![reason.to_string()],
         StatusCode::FORBIDDEN,
-        format!("Message sender is not the authenticated sender: {reason}"),
+        format!(
+            "Message sender is not the authenticated sender: {}",
+            reason.log_text()
+        ),
     )
 }
 

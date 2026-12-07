@@ -942,7 +942,7 @@ impl Connection {
             let ack = match &outcome {
                 Ok(_) => RelayAck::accepted(frame_id(msg.as_bytes())),
                 Err(e) => {
-                    warn!("Relay frame refused: {}", e);
+                    warn!("Relay frame refused: {}", e.log_text());
                     let (code, reason) = relay_refusal(e);
                     RelayAck::rejected(frame_id(msg.as_bytes()), code, reason)
                 }
@@ -1057,7 +1057,7 @@ impl Connection {
             msg,
             &e,
         );
-        warn!("WebSocket TSP inbound error: {}", e);
+        warn!("WebSocket TSP inbound error: {}", e.log_text());
         // The sender's write already succeeded, so a refusal that is only
         // logged leaves it believing the message went (R1.1). A raw-TSP socket
         // has no in-band error frame: the one thing it can say is why it is

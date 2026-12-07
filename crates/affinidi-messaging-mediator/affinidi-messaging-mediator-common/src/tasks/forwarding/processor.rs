@@ -1747,8 +1747,7 @@ impl ForwardingProcessor {
             warn!(
                 "FORWARD_PROBLEM_REPORT_UNSENT: the abandoned forward to {} (endpoint {}) has no \
                  sender with an account on this mediator to report to",
-                Self::destination_label(msg),
-                endpoint_url
+                msg.to_did_hash, endpoint_url
             );
             return;
         }
@@ -1757,9 +1756,7 @@ impl ForwardingProcessor {
             error!(
                 "FORWARD_PROBLEM_REPORT_UNSENT: no system message packer configured, so the \
                  abandoned forward to {} (sender {}, endpoint {}) cannot be reported to its sender",
-                Self::destination_label(msg),
-                msg.from_did_hash,
-                endpoint_url
+                msg.to_did_hash, msg.from_did_hash, endpoint_url
             );
             return;
         };
@@ -1783,9 +1780,9 @@ impl ForwardingProcessor {
                     "FORWARD_PROBLEM_REPORT_UNSENT: couldn't pack the abandonment report for \
                      sender {} (abandoned forward to {}, endpoint {}): {}",
                     msg.from_did_hash,
-                    Self::destination_label(msg),
+                    msg.to_did_hash,
                     endpoint_url,
-                    e
+                    crate::did_identity::hash_did_in(&e, &msg.from_did)
                 );
                 return;
             }

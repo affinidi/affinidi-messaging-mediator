@@ -1550,7 +1550,7 @@ impl StreamingTask {
                 // path is hot by definition and the metric is the live signal.
                 if churn_streak == CHURN_REFUSE_STREAK {
                     warn!(
-                        did = did,
+                        did_hash = %value.did_hash,
                         incumbent_session = old.session_id,
                         refused_session = new_session_id,
                         since_last_ms,
@@ -1593,7 +1593,7 @@ impl StreamingTask {
                 );
             } else {
                 warn!(
-                    did = did,
+                    did_hash = %value.did_hash,
                     old_session = old.session_id,
                     new_session = new_session_id,
                     since_last_ms,

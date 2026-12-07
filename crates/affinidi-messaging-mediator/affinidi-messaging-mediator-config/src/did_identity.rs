@@ -24,6 +24,18 @@ pub fn did_hash(did: impl AsRef<str>) -> String {
     sha256::digest(account_did(did.as_ref()).as_bytes())
 }
 
+/// `text` with every occurrence of `did` replaced by its [`did_hash`], for a
+/// log line that embeds an error (a resolver's, a packer's) which may echo the
+/// DID. Left as is unless `did` looks like a DID: `did` can be whatever a
+/// client sent, and replacing "" or a short string would garble or inflate it.
+pub fn hash_did_in(text: &str, did: &str) -> String {
+    if did.len() > "did:".len() && did.starts_with("did:") {
+        text.replace(did, &did_hash(did))
+    } else {
+        text.to_string()
+    }
+}
+
 /// Whether two DIDs name the same account: equal once any did:scid `src`
 /// locator is removed. Use this, not `==`, wherever a DID a party presents is
 /// checked against one the mediator holds (a session, its own DID, a sender).
@@ -35,6 +47,27 @@ pub fn same_account(a: impl AsRef<str>, b: impl AsRef<str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_did_in_replaces_a_did_with_its_hash() {
+        let did = "did:example:alice";
+        let out = hash_did_in(
+            &format!("can't resolve {did}: not found ({did}#key-1)"),
+            did,
+        );
+        assert!(!out.contains(did), "{out}");
+        assert_eq!(out.matches(&did_hash(did)).count(), 2, "{out}");
+    }
+
+    /// `next` is client-chosen: an empty or short value must not garble or
+    /// inflate the line.
+    #[test]
+    fn hash_did_in_leaves_the_text_alone_for_a_non_did() {
+        let text = "resolver error: did not found";
+        for needle in ["", "e", "did", "did:", "alice"] {
+            assert_eq!(hash_did_in(text, needle), text, "needle {needle:?}");
+        }
+    }
 
     #[test]
     fn existing_dids_hash_as_before() {

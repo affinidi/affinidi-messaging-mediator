@@ -55,7 +55,7 @@ pub(crate) fn process(
 
     info!(
         "ping received from: ({}) Respond?({})",
-        msg.from.clone().unwrap_or_else(|| "ANONYMOUS".to_string()),
+        super::sender_for_log(msg),
         respond
     );
 
@@ -137,6 +137,47 @@ mod tests {
         assert_eq!(reply.thid.as_deref(), Some("ping-1"));
         assert_eq!(reply.from.as_deref(), Some(MEDIATOR));
         assert_eq!(reply.to, Some(vec!["did:example:alice".to_string()]));
+    }
+
+    /// The INFO line for a ping names the sender by its DID hash, never the
+    /// raw DID.
+    #[test]
+    fn a_ping_logs_the_sender_hash_not_the_did() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            process(&ping(MEDIATOR), &session(), MEDIATOR, 1_000).unwrap();
+        });
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let hash = affinidi_messaging_mediator_common::did_identity::did_hash("did:example:alice");
+        assert!(
+            logs.contains(&hash),
+            "the ping line names the sender's hash: {logs}"
+        );
+        assert!(
+            !logs.contains("did:example:alice"),
+            "raw sender DID logged: {logs}"
+        );
     }
 
     /// A ping addressed to anyone else is refused, never answered "from"

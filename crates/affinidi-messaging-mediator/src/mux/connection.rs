@@ -254,6 +254,10 @@ pub async fn pack_event(state: &SharedData, principal_did: &str, payload: Value)
     {
         Ok((packed, _)) => Some(packed),
         Err(e) => {
+            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                &e.to_string(),
+                principal_did,
+            );
             warn!("mux event not packed: {e}");
             None
         }
@@ -300,6 +304,10 @@ pub async fn seal_document(
         match crate::messages::inbound::resolve_tsp_vid(state, recipient_did, what).await {
             Ok(r) => r,
             Err(e) => {
+                let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                    &e.to_string(),
+                    recipient_did,
+                );
                 warn!("{what} not sealed, recipient VID unresolved: {e}");
                 return None;
             }
@@ -321,6 +329,10 @@ pub async fn seal_document(
     ) {
         Ok(packed) => Some(packed.bytes),
         Err(e) => {
+            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                &e.to_string(),
+                recipient_did,
+            );
             warn!("{what} not sealed: {e}");
             None
         }

@@ -46,7 +46,7 @@ use trust_tasks_rs::{DEFAULT_MAX_AGE, FreshnessPolicy, SpecPolicy, TrustTask, do
 use crate::SharedData;
 use crate::common::config::TrustTaskVerification;
 use crate::common::session::Session;
-use crate::messages::protocols::trust_tasks::tt_problem;
+use crate::messages::protocols::trust_tasks::tt_problem_logged;
 
 /// Why a Trust Task failed acceptance. Each variant maps to one stable
 /// problem-report code, so a client can tell a clock problem from a signing
@@ -105,6 +105,19 @@ impl Rejection {
             Rejection::Duplicate => "duplicate",
             Rejection::IdConflict => "id_conflict",
             Rejection::RecordUnavailable(_) => "record_unavailable",
+        }
+    }
+
+    /// [`Self::detail`] for logs: DIDs shown as their hashes.
+    fn log_detail(&self) -> String {
+        use affinidi_messaging_mediator_common::did_identity::did_hash;
+        match self {
+            Rejection::IdentityMismatch { issuer, sender } => format!(
+                "Trust Task issuer {} is not the authenticated sender {}",
+                did_hash(issuer),
+                did_hash(sender)
+            ),
+            other => other.detail(),
         }
     }
 
@@ -169,20 +182,21 @@ pub(crate) async fn accept(
     .increment(1);
 
     match mode {
-        TrustTaskVerification::Enforce => Err(tt_problem(
+        TrustTaskVerification::Enforce => Err(tt_problem_logged(
             session,
             rejection.code(),
             rejection.detail(),
+            rejection.log_detail(),
             rejection.status(),
         )),
         TrustTaskVerification::Warn => {
             tracing::warn!(
                 type_uri = %doc.type_uri,
-                sender = sender_did,
+                sender_hash = %affinidi_messaging_mediator_common::did_identity::did_hash(sender_did),
                 code = rejection.code(),
                 "{} — accepted anyway (security.trust_task_verification = \"warn\"); \
                  the default, \"enforce\", refuses it",
-                rejection.detail()
+                rejection.log_detail()
             );
             Ok(())
         }
@@ -217,10 +231,11 @@ pub(crate) async fn accept_strict(
             "mode" => "enforce",
         )
         .increment(1);
-        tt_problem(
+        tt_problem_logged(
             session,
             rejection.code(),
             rejection.detail(),
+            rejection.log_detail(),
             rejection.status(),
         )
     })
@@ -386,6 +401,40 @@ pub(crate) fn proof_verifier(resolver: DIDCacheClient) -> Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused Trust Task tells the client both DIDs, but logs only their
+    /// hashes.
+    #[test]
+    fn identity_mismatch_refusal_logs_hashes_not_dids() {
+        use affinidi_messaging_mediator_common::did_identity::did_hash;
+        let rejection = Rejection::IdentityMismatch {
+            issuer: "did:example:issuer".into(),
+            sender: "did:example:alice".into(),
+        };
+        let session = crate::common::session::Session {
+            session_id: "s".into(),
+            ..Default::default()
+        };
+        let err = tt_problem_logged(
+            &session,
+            rejection.code(),
+            rejection.detail(),
+            rejection.log_detail(),
+            rejection.status(),
+        );
+        let MediatorError::MediatorError(_, _, _, report, _, _) = &err else {
+            panic!("a Trust Task refusal is a problem report: {err:?}");
+        };
+        assert!(
+            report.comment.contains("did:example:alice"),
+            "{}",
+            report.comment
+        );
+        let log = err.log_text();
+        assert!(!log.contains("did:example"), "{log}");
+        assert!(log.contains(&did_hash("did:example:alice")), "{log}");
+        assert!(log.contains(&did_hash("did:example:issuer")), "{log}");
+    }
     use affinidi_did_common::DocumentExt;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use affinidi_secrets_resolver::secrets::Secret;

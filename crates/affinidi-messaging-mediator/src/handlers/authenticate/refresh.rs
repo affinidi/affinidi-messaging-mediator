@@ -502,7 +502,11 @@ fn session_mismatch(sender: &str, other: &str) -> AppError {
         "DID mismatch during authentication process",
         vec![],
         StatusCode::BAD_REQUEST,
-        format!("DID mismatch on token refresh: sender({sender}) session({other})"),
+        format!(
+            "DID mismatch on token refresh: sender_hash({}) session_hash({})",
+            affinidi_messaging_mediator_common::did_identity::did_hash(sender),
+            affinidi_messaging_mediator_common::did_identity::did_hash(other)
+        ),
     )
     .into()
 }

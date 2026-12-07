@@ -331,6 +331,8 @@ impl MetaEnvelope {
     /// first) and *who* it is between, so an operator can act on it without
     /// having to correlate against anything else.
     fn report_wrapping(&self, layers: &[CryptoLayer], msg: &Message) {
+        use affinidi_messaging_mediator_common::did_identity::did_hash;
+
         if MessageWrappingType::classify(layers).is_some() {
             return;
         }
@@ -338,19 +340,21 @@ impl MetaEnvelope {
         // Prefer the cryptographically-evidenced sender (the authcrypt `skid`)
         // over the message's self-asserted `from`, and say which one is shown —
         // on a non-conformant envelope the difference is exactly what matters.
-        let (sender, sender_source) = match (self.from_did.as_deref(), msg.from.as_deref()) {
-            (Some(skid_did), _) => (skid_did, "authcrypt skid"),
-            (None, Some(from)) => (from, "unauthenticated `from` claim"),
-            (None, None) => ("<anonymous>", "no sender evidence"),
+        let (sender_hash, sender_source) = match (self.from_did.as_deref(), msg.from.as_deref()) {
+            (Some(skid_did), _) => (did_hash(skid_did), "authcrypt skid"),
+            (None, Some(from)) => (did_hash(from), "unauthenticated `from` claim"),
+            (None, None) => ("<anonymous>".to_string(), "no sender evidence"),
         };
-
-        // Sender, recipient, id and type are attacker-influenced (`from` is
-        // self-asserted here): Debug fields escape control characters, so a
-        // crafted value cannot forge log lines.
+        let recipient_hash = self
+            .to_did
+            .as_deref()
+            .map_or_else(|| "<unknown>".to_string(), did_hash);
+        // The message id and type are attacker-influenced: Debug fields escape
+        // control characters, so a crafted value cannot forge log lines.
         warn!(
-            sender = ?sender,
+            sender_hash = %sender_hash,
             sender_source = %sender_source,
-            recipient = ?self.to_did.as_deref().unwrap_or("<unknown>"),
+            recipient_hash = %recipient_hash,
             message_id = ?msg.id,
             message_type = ?msg.typ,
             layers = %describe_layers(layers),
