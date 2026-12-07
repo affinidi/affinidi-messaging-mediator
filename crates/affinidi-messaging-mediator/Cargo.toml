@@ -224,7 +224,7 @@ vta-sdk = { workspace = true, features = ["integration"], optional = true }
 axum = { workspace = true, features = ["ws"] }
 axum-extra = { version = "0.12", features = ["typed-header"] }
 ## TLS termination for direct HTTPS (alternative: use a reverse proxy)
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 http = "1"
 ## Response-body wrapper that defers delivery bookkeeping until the body is
 ## written (`after_write`). Already in the tree through axum/hyper.
@@ -293,7 +293,7 @@ futures-util = { workspace = true, features = ["default"] }
 # ── Observability ────────────────────────────────────────────────────────
 ## Prometheus metrics via /metrics endpoint
 metrics.workspace = true
-metrics-exporter-prometheus = "0.18"
+metrics-exporter-prometheus = "0.19"
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["default", "env-filter", "fmt", "json"] }
 
@@ -332,7 +332,7 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 ## Not available on MSVC; the cfg gate below falls back to the system
 ## allocator there.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 
 [dev-dependencies]
 ## The `/tsp/authenticate` unit test builds a `did:key` multikey; without
@@ -355,7 +355,7 @@ tokio = { workspace = true, features = ["test-util"] }
 k256 = { version = "0.14", features = ["ecdsa"] }
 ## `DebuggingRecorder`, so the request-metrics tests can read what a request
 ## recorded. Already in the tree through metrics-exporter-prometheus.
-metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 
 [lints]
 workspace = true
