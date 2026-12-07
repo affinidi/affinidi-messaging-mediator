@@ -10,8 +10,15 @@
 // 0.35 marks them superseded (dtgwg-trust-tasks-tf#921).
 #![allow(deprecated)]
 
+use affinidi_messaging_didcomm::message::Message;
 use affinidi_messaging_mediator::common::config::limits::LimitsConfig;
-use affinidi_messaging_test_mediator::TestEnvironment;
+use affinidi_messaging_sdk::protocols::trust_tasks::ENVELOPE_TYPE;
+use affinidi_messaging_sdk::transports::SendMessageResponse;
+use affinidi_messaging_test_mediator::{TestEnvironment, TestUser};
+use affinidi_secrets_resolver::secrets::KeyType;
+use serde_json::json;
+use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
+use uuid::Uuid;
 
 #[tokio::test]
 async fn ping_trust_task_round_trips_through_the_mediator() {
@@ -673,6 +680,55 @@ async fn access_list_self_lifecycle() {
 /// One `access-list/update` names at most 100 entries, `add` and `remove`
 /// together. Over that the whole request is refused with `malformedRequest`
 /// and the list is left as it was — never truncated to the first 100.
+/// Send one `messaging/access-list/update` for `user`'s own list exactly as
+/// given, without the SDK's batching, and return the error it is refused with.
+async fn raw_access_list_update(
+    env: &TestEnvironment,
+    user: &TestUser,
+    add: Vec<String>,
+    remove: Vec<String>,
+) -> String {
+    let mediator_did = env.mediator.did().to_string();
+    let signing_key = user
+        .secrets
+        .iter()
+        .find(|s| s.get_key_type() == KeyType::Ed25519)
+        .expect("an Ed25519 signing key");
+    let doc = json!({
+        "id": format!("urn:uuid:{}", Uuid::new_v4()),
+        "type": "https://trusttasks.org/spec/messaging/access-list/update/0.1",
+        "issuer": user.did,
+        "recipient": mediator_did,
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "payload": { "did": sha256::digest(&user.did), "add": add, "remove": remove },
+    });
+    let doc = sign_trust_task(&doc, signing_key, SignOptions::new())
+        .await
+        .expect("sign");
+    let secs = chrono::Utc::now().timestamp() as u64;
+    let msg = Message::build(Uuid::new_v4().to_string(), ENVELOPE_TYPE.to_string(), doc)
+        .to(mediator_did.clone())
+        .from(user.did.clone())
+        .created_time(secs)
+        .expires_time(secs + 600)
+        .finalize();
+    let id = msg.id.clone();
+    let (packed, _) = env
+        .atm
+        .pack_encrypted(&msg, &mediator_did, Some(&user.did), None)
+        .await
+        .expect("authcrypt");
+    match env
+        .atm
+        .send_message(&user.profile, &packed, &id, true, true)
+        .await
+    {
+        Ok(SendMessageResponse::Message(reply)) => format!("{:#}", reply.body),
+        Ok(other) => format!("{other:?}"),
+        Err(e) => e.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn access_list_update_is_capped_at_100_entries() {
     let env = TestEnvironment::spawn()
@@ -693,10 +749,13 @@ async fn access_list_update_is_capped_at_100_entries() {
     let update = |add: Vec<String>, remove: Vec<String>| {
         tasks.access_list_update(&alice.profile, None, false, add, remove)
     };
-    let refused_as_malformed = |result: Result<_, _>| {
-        let error = format!("{:?}", result.expect_err("over the cap must be refused"));
+    // The SDK splits a change over 100 entries into several updates (SDK
+    // 0.54.2), so an over-cap request is built and sent by hand.
+    let refused_as_malformed = |error: String| {
         assert!(error.contains("malformedRequest"), "{error}");
     };
+    let over_cap =
+        |add: Vec<String>, remove: Vec<String>| raw_access_list_update(&env, &alice, add, remove);
 
     // Exactly 100 is accepted.
     let at_cap = update(entries(0, 100), vec![])
@@ -706,10 +765,10 @@ async fn access_list_update_is_capped_at_100_entries() {
     assert_eq!(at_cap.access_list_count, 100);
 
     // 101 is refused whole, whichever list carries it; nothing is applied.
-    refused_as_malformed(update(entries(100, 101), vec![]).await);
-    refused_as_malformed(update(vec![], entries(0, 101)).await);
+    refused_as_malformed(over_cap(entries(100, 101), vec![]).await);
+    refused_as_malformed(over_cap(vec![], entries(0, 101)).await);
     // `add` and `remove` count together: 60 + 41 is over.
-    refused_as_malformed(update(entries(100, 60), entries(0, 41)).await);
+    refused_as_malformed(over_cap(entries(100, 60), entries(0, 41)).await);
 
     let listed = tasks
         .access_list_list(&alice.profile, None, None, None, None)

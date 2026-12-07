@@ -578,7 +578,7 @@ async fn deliver_forward(
                 crate::monitor::Protocol::DidComm,
             );
             info!(
-                "FORWARD_ENQUEUED: to_did_hash={} from_did_hash={} endpoint={}",
+                "FORWARD_ENQUEUED: to_did_hash={} from_did_hash={} endpoint={:?}",
                 next_did_hash, sender_of_record, endpoint_url
             );
         } else {
@@ -712,10 +712,12 @@ async fn classify_next_hop(state: &SharedData, next: &str) -> NextHop {
             let hop = service_endpoint_for_remote(state, next, &resolve_response.doc).await;
             match &hop {
                 NextHop::Remote(remote) => debug!(
-                    "Next hop ({}) is remote, endpoint: {} (via {})",
-                    next, remote.endpoint, remote.relay_to
+                    next = ?next,
+                    endpoint = ?remote.endpoint,
+                    relay_to = ?remote.relay_to,
+                    "Next hop is remote"
                 ),
-                NextHop::Local => debug!("Next hop ({}) is local to this mediator", next),
+                NextHop::Local => debug!(next = ?next, "Next hop is local to this mediator"),
                 NextHop::Unroutable { .. } => {}
             }
             hop
@@ -724,8 +726,12 @@ async fn classify_next_hop(state: &SharedData, next: &str) -> NextHop {
         // resolver outage does not stop local delivery, and a next hop with no
         // account gets the same `delivery_refused` either way.
         Err(e) => {
+            // `next` comes from an unauthenticated forward body: log it as a
+            // Debug field so control characters are escaped, not interpolated.
             warn!(
-                "Next hop ({next}) couldn't be resolved ({e}); delivering only to a local account"
+                next = ?next,
+                error = ?e.to_string(),
+                "Next hop couldn't be resolved; delivering only to a local account"
             );
             NextHop::Local
         }
@@ -1278,7 +1284,7 @@ fn classify_endpoint(
     {
         if uri_points_at_self(uri, self_authorities) {
             debug!(
-                "Service endpoint {} resolves to a self-authority — treating as local",
+                "Service endpoint {:?} resolves to a self-authority — treating as local",
                 uri
             );
             return Some(EndpointHop::Local);
@@ -1502,6 +1508,48 @@ mod tests {
         )
         .attachment(att)
         .finalize()
+    }
+
+    /// A forwarded hybrid post-quantum envelope keeps its per-recipient
+    /// `pq_kid` and `ek` through the relay: the recipient cannot open it
+    /// without them. Base64 attachments are byte-exact; inline JSON ones are
+    /// re-serialized from a `Value`, which keeps every member.
+    #[test]
+    fn forwarded_hybrid_envelope_keeps_its_pq_members() {
+        let inner = serde_json::json!({
+            "protected": "eyJhbGciOiJFQ0RILUVTK01MS0VNNzY4K0EyNTZLVyJ9",
+            "recipients": [{
+                "header": { "kid": "did:example:bob#key-1", "pq_kid": "did:example:bob#key-pq", "ek": "AAAA" },
+                "encrypted_key": "BBBB"
+            }],
+            "iv": "CCCC", "ciphertext": "DDDD", "tag": "EEEE"
+        });
+        let inner_str = inner.to_string();
+
+        let b64 = forward_to("did:example:bob", inner_str.as_bytes());
+        let out = super::decode_first_attachment(
+            &b64,
+            &Session::default(),
+            b64.attachments.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out, inner_str);
+
+        let json_att = Message::build(
+            "id-2".to_string(),
+            "https://didcomm.org/routing/2.0/forward".to_string(),
+            serde_json::json!({ "next": "did:example:bob" }),
+        )
+        .attachment(Attachment::json(inner.clone()).finalize())
+        .finalize();
+        let out = super::decode_first_attachment(
+            &json_att,
+            &Session::default(),
+            json_att.attachments.as_deref().unwrap(),
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out, inner);
     }
 
     #[test]

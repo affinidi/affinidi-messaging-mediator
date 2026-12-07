@@ -26,7 +26,7 @@ use affinidi_did_common::{
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_didcomm::{
     jwe::{
-        decrypt::{SenderKey, decrypt_bound},
+        decrypt::{DecryptedJwe, SenderKey, decrypt_bound},
         envelope::ProtectedHeader,
     },
     jws::verify::{SignerKey, VerifiedJws, VerifyKey, verify_bound},
@@ -267,8 +267,16 @@ impl MetaEnvelope {
             .zip(sender_public.as_ref())
             .map(|(kid, public)| SenderKey::new(kid, public));
 
-        let decrypted = decrypt_bound(&self.raw, &recipient_kid_str, &recipient_private, sender)
-            .map_err(|e| format!("Couldn't decrypt message: {e}"))?;
+        let decrypted = decrypt_layer(
+            &self.raw,
+            &recipient_kid_str,
+            &recipient_private,
+            sender,
+            secrets_resolver,
+        )
+        .await
+        .map_err(|e| format!("Couldn't decrypt message: {e}"))?;
+        let mut all_layers_pq = decrypted.is_post_quantum();
 
         // Seed metadata from the OUTER JWE layer. `authenticated`/`sign_from`
         // may be promoted below if the decrypted plaintext is itself a signed
@@ -295,11 +303,15 @@ impl MetaEnvelope {
             &recipient_kid_str,
             &recipient_private,
             did_resolver,
+            secrets_resolver,
             &mut metadata,
             0,
             &mut layers,
+            &mut all_layers_pq,
         )
         .await?;
+        // Hybrid post-quantum only when every encryption layer was.
+        metadata.post_quantum = all_layers_pq;
 
         self.report_wrapping(&layers, &msg);
 
@@ -332,12 +344,15 @@ impl MetaEnvelope {
             (None, None) => ("<anonymous>", "no sender evidence"),
         };
 
+        // Sender, recipient, id and type are attacker-influenced (`from` is
+        // self-asserted here): Debug fields escape control characters, so a
+        // crafted value cannot forge log lines.
         warn!(
-            sender = %sender,
+            sender = ?sender,
             sender_source = %sender_source,
-            recipient = %self.to_did.as_deref().unwrap_or("<unknown>"),
-            message_id = %msg.id,
-            message_type = %msg.typ,
+            recipient = ?self.to_did.as_deref().unwrap_or("<unknown>"),
+            message_id = ?msg.id,
+            message_type = ?msg.typ,
             layers = %describe_layers(layers),
             sha256_hash = %self.sha256_hash,
             "Non-conformant DIDComm envelope layering accepted (observability only, not \
@@ -385,14 +400,17 @@ const MAX_NEST_DEPTH: u8 = 8;
 ///
 /// `recipient_private`/`recipient_kid` are the SAME local recipient key used
 /// for the outer layer, reused to peel a nested JWE addressed to us.
-async fn recurse_decrypted_plaintext(
+#[allow(clippy::too_many_arguments)]
+async fn recurse_decrypted_plaintext<S: SecretsResolver>(
     plaintext: &[u8],
     recipient_kid: &str,
     recipient_private: &PrivateKeyAgreement,
     did_resolver: &DIDCacheClient,
+    secrets_resolver: &S,
     metadata: &mut UnpackMetadata,
     depth: u8,
     layers: &mut Vec<CryptoLayer>,
+    all_layers_pq: &mut bool,
 ) -> Result<Message, String> {
     if depth >= MAX_NEST_DEPTH {
         return Err(format!(
@@ -453,8 +471,16 @@ async fn recurse_decrypted_plaintext(
             .as_deref()
             .zip(inner_sender_public.as_ref())
             .map(|(kid, public)| SenderKey::new(kid, public));
-        let inner = decrypt_bound(inner_str, recipient_kid, recipient_private, inner_sender)
-            .map_err(|e| format!("Couldn't decrypt nested JWE: {e}"))?;
+        let inner = decrypt_layer(
+            inner_str,
+            recipient_kid,
+            recipient_private,
+            inner_sender,
+            secrets_resolver,
+        )
+        .await
+        .map_err(|e| format!("Couldn't decrypt nested JWE: {e}"))?;
+        *all_layers_pq &= inner.is_post_quantum();
 
         layers.push(CryptoLayer::Encrypted(if inner.authenticated {
             EncLayerKind::Authcrypt
@@ -474,15 +500,71 @@ async fn recurse_decrypted_plaintext(
             recipient_kid,
             recipient_private,
             did_resolver,
+            secrets_resolver,
             metadata,
             depth + 1,
             layers,
+            all_layers_pq,
         ))
         .await;
     }
 
     // Plaintext DIDComm message (`type`), or a best-effort parse otherwise.
     Message::from_json(plaintext).map_err(|e| format!("Cannot parse decrypted message: {e}"))
+}
+
+/// Decrypt one JWE layer addressed to `recipient_kid`.
+///
+/// A hybrid post-quantum envelope (`ECDH-ES+MLKEM768+A256KW` /
+/// `ECDH-1PU+MLKEM768+A256KW`) names the recipient's ML-KEM-768 key by
+/// `pq_kid`; exactly that local secret is loaded, and only if it is a key of
+/// the same DID as `recipient_kid`. A classical envelope decrypts as before.
+/// Without the `post-quantum` feature a hybrid envelope is refused.
+async fn decrypt_layer<S: SecretsResolver>(
+    jwe: &str,
+    recipient_kid: &str,
+    recipient_private: &PrivateKeyAgreement,
+    sender: Option<SenderKey<'_>>,
+    secrets_resolver: &S,
+) -> Result<DecryptedJwe, String> {
+    #[cfg(feature = "post-quantum")]
+    {
+        use affinidi_messaging_didcomm::jwe::decrypt::{decrypt_bound_pq, recipient_pq_kid};
+        if let Some(pq_kid) = recipient_pq_kid(jwe, recipient_kid).map_err(|e| e.to_string())? {
+            let pq_private = ml_kem_secret(&pq_kid, recipient_kid, secrets_resolver).await?;
+            return decrypt_bound_pq(jwe, recipient_kid, recipient_private, &pq_private, sender)
+                .map_err(|e| e.to_string());
+        }
+    }
+    #[cfg(not(feature = "post-quantum"))]
+    let _ = secrets_resolver;
+    decrypt_bound(jwe, recipient_kid, recipient_private, sender).map_err(|e| e.to_string())
+}
+
+/// The local ML-KEM-768 secret a hybrid envelope names for `recipient_kid`.
+#[cfg(feature = "post-quantum")]
+async fn ml_kem_secret<S: SecretsResolver>(
+    pq_kid: &str,
+    recipient_kid: &str,
+    secrets_resolver: &S,
+) -> Result<affinidi_crypto::ml_kem::MlKem768PrivateKey, String> {
+    if did_part(pq_kid) != did_part(recipient_kid) {
+        return Err(format!(
+            "post-quantum envelope: pq_kid '{pq_kid}' is not a key of the recipient \
+             '{recipient_kid}'"
+        ));
+    }
+    let secret = secrets_resolver
+        .get_secret(pq_kid)
+        .await
+        .ok_or_else(|| format!("post-quantum envelope: no local ML-KEM-768 secret for {pq_kid}"))?;
+    if secret.get_key_type() != affinidi_crypto::KeyType::MlKem768 {
+        return Err(format!(
+            "post-quantum envelope: {pq_kid} is not an ML-KEM-768 key"
+        ));
+    }
+    affinidi_crypto::ml_kem::MlKem768PrivateKey::from_bytes(secret.get_private_bytes())
+        .map_err(|_| format!("post-quantum envelope: the ML-KEM-768 secret {pq_kid} is unusable"))
 }
 
 /// Extract the signer kid from a parsed JWS (General JSON Serialization).
@@ -907,6 +989,17 @@ fn resolve_public_key(
     None
 }
 
+/// The ML-KEM-768 key a DID document opts in to hybrid post-quantum DIDComm
+/// with, or `None` when it does not (no ML-KEM key in `keyAgreement`, or no
+/// `didcomm/v2;env=pq-hybrid` accept profile).
+#[cfg(feature = "post-quantum")]
+fn pq_opt_in<'a>(
+    doc: &affinidi_did_common::Document,
+    ka_kids: &[&'a str],
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKem768PublicKey)> {
+    affinidi_did_common::key_negotiation::recipient_pq_key(doc, ka_kids)
+}
+
 /// Pack (encrypt) a message for a recipient.
 ///
 /// Key selection negotiates a **shared curve** between sender and recipient
@@ -988,10 +1081,41 @@ pub async fn pack_encrypted<S: SecretsResolver>(
             .find(|(_, _, c)| *c == pairing.curve)
             .ok_or("internal error: negotiated curve has no matching sender key")?;
 
-        let recipients: Vec<(&str, &PublicKeyAgreement)> =
-            vec![(pairing.recipient_kid, &pairing.recipient_pub)];
-        let packed = pack_encrypted_authcrypt(message, sender_kid, sender_private, &recipients)
-            .map_err(|e| format!("Failed to pack authcrypt: {e}"))?;
+        // Hybrid post-quantum authcrypt only when both DID documents opt in
+        // (an ML-KEM-768 key plus the pq-hybrid accept profile); otherwise
+        // standard DIDComm v2.1.
+        #[cfg(feature = "post-quantum")]
+        let pq = pq_opt_in(&recipient_doc.doc, &recipient_ka_kids)
+            .filter(|_| pq_opt_in(&sender_doc.doc, &sender_ka_kids).is_some());
+        #[cfg(not(feature = "post-quantum"))]
+        let pq: Option<()> = None;
+
+        let packed = match pq {
+            #[cfg(feature = "post-quantum")]
+            Some((pq_kid, pq_public)) => {
+                use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, authcrypt_pq};
+                let plaintext = message
+                    .to_json()
+                    .map_err(|e| format!("Failed to serialize message: {e}"))?;
+                authcrypt_pq(
+                    &plaintext,
+                    sender_kid,
+                    sender_private,
+                    &[PqRecipient {
+                        kid: pairing.recipient_kid,
+                        public: &pairing.recipient_pub,
+                        pq_kid,
+                        pq_public: &pq_public,
+                    }],
+                )
+            }
+            _ => {
+                let recipients: Vec<(&str, &PublicKeyAgreement)> =
+                    vec![(pairing.recipient_kid, &pairing.recipient_pub)];
+                pack_encrypted_authcrypt(message, sender_kid, sender_private, &recipients)
+            }
+        }
+        .map_err(|e| format!("Failed to pack authcrypt: {e}"))?;
 
         let metadata = PackEncryptedMetadata {
             from_kid: Some(sender_kid.to_string()),
@@ -1009,9 +1133,37 @@ pub async fn pack_encrypted<S: SecretsResolver>(
         )
         .map_err(|e| e.to_string())?;
 
-        let recipients: Vec<(&str, &PublicKeyAgreement)> = vec![(recipient_kid, &recipient_public)];
-        let packed = pack_encrypted_anoncrypt(message, &recipients)
-            .map_err(|e| format!("Failed to pack anoncrypt: {e}"))?;
+        // Hybrid post-quantum anoncrypt when the recipient's DID document
+        // opts in; there is no sender to check.
+        #[cfg(feature = "post-quantum")]
+        let pq = pq_opt_in(&recipient_doc.doc, &recipient_ka_kids);
+        #[cfg(not(feature = "post-quantum"))]
+        let pq: Option<()> = None;
+
+        let packed = match pq {
+            #[cfg(feature = "post-quantum")]
+            Some((pq_kid, pq_public)) => {
+                use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq};
+                let plaintext = message
+                    .to_json()
+                    .map_err(|e| format!("Failed to serialize message: {e}"))?;
+                anoncrypt_pq(
+                    &plaintext,
+                    &[PqRecipient {
+                        kid: recipient_kid,
+                        public: &recipient_public,
+                        pq_kid,
+                        pq_public: &pq_public,
+                    }],
+                )
+            }
+            _ => {
+                let recipients: Vec<(&str, &PublicKeyAgreement)> =
+                    vec![(recipient_kid, &recipient_public)];
+                pack_encrypted_anoncrypt(message, &recipients)
+            }
+        }
+        .map_err(|e| format!("Failed to pack anoncrypt: {e}"))?;
 
         let metadata = PackEncryptedMetadata {
             to_kids: vec![recipient_kid.to_string()],
@@ -1937,5 +2089,229 @@ mod tests {
                 .is_err(),
             "signature by an unadvertised key must not verify"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Opt-in hybrid post-quantum DIDComm (ML-KEM-768). A party opts in with
+    // an ML-KEM-768 key in `keyAgreement` plus the `didcomm/v2;env=pq-hybrid`
+    // accept profile; anyone else gets standard DIDComm v2.1.
+    // ---------------------------------------------------------------------
+
+    #[cfg(feature = "post-quantum")]
+    mod post_quantum {
+        use super::*;
+        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq, authcrypt_pq};
+
+        struct PqParty {
+            did: String,
+            x_kid: String,
+            pq_kid: String,
+            x: Secret,
+            pq: Secret,
+            doc: serde_json::Value,
+        }
+
+        /// `profile = false` lists the ML-KEM key but not the accept
+        /// profile, which is not an opt-in.
+        fn pq_party(name: &str, profile: bool) -> PqParty {
+            let did = format!("did:example:{name}");
+            let x_kid = format!("{did}#key-1");
+            let pq_kid = format!("{did}#key-pq");
+            let x = Secret::generate_x25519(Some(&x_kid), None).unwrap();
+            let pq = Secret::generate_ml_kem_768(Some(&pq_kid), None);
+            let accept = if profile {
+                json!(["didcomm/v2;env=pq-hybrid", "didcomm/v2"])
+            } else {
+                json!(["didcomm/v2"])
+            };
+            let doc = json!({
+                "id": did,
+                "verificationMethod": [ka_vm(&x_kid, &did, &x), ka_vm(&pq_kid, &did, &pq)],
+                "keyAgreement": [x_kid, pq_kid],
+                "service": [{
+                    "id": format!("{did}#didcomm"),
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": { "uri": "https://example.com/didcomm", "accept": accept }
+                }],
+            });
+            PqParty {
+                did,
+                x_kid,
+                pq_kid,
+                x,
+                pq,
+                doc,
+            }
+        }
+
+        fn alg(packed: &str) -> String {
+            let jwe: serde_json::Value = serde_json::from_str(packed).unwrap();
+            let hdr: serde_json::Value = serde_json::from_slice(
+                &BASE64_URL_SAFE_NO_PAD
+                    .decode(jwe["protected"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            hdr["alg"].as_str().unwrap().to_string()
+        }
+
+        fn public(
+            p: &PqParty,
+        ) -> (
+            PublicKeyAgreement,
+            affinidi_crypto::ml_kem::MlKem768PublicKey,
+        ) {
+            (
+                PublicKeyAgreement::from_raw_bytes(Curve::X25519, p.x.get_public_bytes()).unwrap(),
+                affinidi_crypto::ml_kem::MlKem768PublicKey::from_bytes(p.pq.get_public_bytes())
+                    .unwrap(),
+            )
+        }
+
+        #[tokio::test]
+        async fn mediator_packs_hybrid_authcrypt_when_both_documents_opt_in() {
+            let mediator = pq_party("mediator", true);
+            let client = pq_party("client", true);
+            let resolver = example_resolver(&[mediator.doc.clone(), client.doc.clone()]).await;
+            let med_secrets =
+                SimpleSecretsResolver::new(&[mediator.x.clone(), mediator.pq.clone()]).await;
+
+            let msg = status_message(&mediator.did, &client.did, "pq-authcrypt");
+            let (packed, metadata) = pack_encrypted(
+                &msg,
+                &client.did,
+                Some(&mediator.did),
+                &resolver,
+                &med_secrets,
+            )
+            .await
+            .unwrap();
+            assert_eq!(alg(&packed), "ECDH-1PU+MLKEM768+A256KW");
+            assert_eq!(metadata.to_kids, vec![client.x_kid.clone()]);
+
+            // The client opens it with its X25519 and ML-KEM-768 secrets.
+            let cli_secrets =
+                SimpleSecretsResolver::new(&[client.x.clone(), client.pq.clone()]).await;
+            let (received, meta) = unpack(&packed, &resolver, &cli_secrets).await.unwrap();
+            assert_eq!(received.id, "pq-authcrypt");
+            assert!(meta.authenticated);
+            assert!(meta.post_quantum);
+
+            // Without its ML-KEM-768 secret it cannot.
+            let x_only = SimpleSecretsResolver::new(std::slice::from_ref(&client.x)).await;
+            assert!(unpack(&packed, &resolver, &x_only).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn mediator_stays_classical_unless_the_peer_opts_in() {
+            let mediator = pq_party("mediator", true);
+            let client = pq_party("client", false);
+            let resolver = example_resolver(&[mediator.doc.clone(), client.doc.clone()]).await;
+            let med_secrets =
+                SimpleSecretsResolver::new(&[mediator.x.clone(), mediator.pq.clone()]).await;
+            let cli_secrets =
+                SimpleSecretsResolver::new(&[client.x.clone(), client.pq.clone()]).await;
+
+            let msg = status_message(&mediator.did, &client.did, "classical");
+            let (packed, _) = pack_encrypted(
+                &msg,
+                &client.did,
+                Some(&mediator.did),
+                &resolver,
+                &med_secrets,
+            )
+            .await
+            .unwrap();
+            assert_eq!(alg(&packed), "ECDH-1PU+A256KW");
+            let (packed_anon, _) = pack_encrypted(&msg, &client.did, None, &resolver, &med_secrets)
+                .await
+                .unwrap();
+            assert_eq!(alg(&packed_anon), "ECDH-ES+A256KW");
+
+            let (_, meta) = unpack(&packed, &resolver, &cli_secrets).await.unwrap();
+            assert!(!meta.post_quantum);
+        }
+
+        #[tokio::test]
+        async fn mediator_opens_nested_hybrid_layers_addressed_to_it() {
+            // anoncrypt(authcrypt(plaintext)), both layers hybrid, to the mediator.
+            let mediator = pq_party("mediator", true);
+            let client = pq_party("client", true);
+            let resolver = example_resolver(&[mediator.doc.clone(), client.doc.clone()]).await;
+            let (mx, mq) = public(&mediator);
+            let to_mediator = [PqRecipient {
+                kid: &mediator.x_kid,
+                public: &mx,
+                pq_kid: &mediator.pq_kid,
+                pq_public: &mq,
+            }];
+
+            let msg = status_message(&client.did, &mediator.did, "pq-nested");
+            let client_x =
+                PrivateKeyAgreement::from_raw_bytes(Curve::X25519, client.x.get_private_bytes())
+                    .unwrap();
+            let inner = authcrypt_pq(
+                &msg.to_json().unwrap(),
+                &client.x_kid,
+                &client_x,
+                &to_mediator,
+            )
+            .unwrap();
+            let outer = anoncrypt_pq(inner.as_bytes(), &to_mediator).unwrap();
+
+            let med_secrets =
+                SimpleSecretsResolver::new(&[mediator.x.clone(), mediator.pq.clone()]).await;
+            let (received, meta) = unpack(&outer, &resolver, &med_secrets).await.unwrap();
+            assert_eq!(received.id, "pq-nested");
+            assert!(meta.authenticated);
+            assert!(meta.post_quantum);
+            assert_eq!(
+                meta.encrypted_from_kid.as_deref(),
+                Some(client.x_kid.as_str())
+            );
+
+            // A classical outer layer around a hybrid inner one is not
+            // post-quantum end to end.
+            let classical_outer = affinidi_messaging_didcomm::jwe::encrypt::anoncrypt(
+                inner.as_bytes(),
+                &[(mediator.x_kid.as_str(), &mx)],
+            )
+            .unwrap();
+            let (_, meta) = unpack(&classical_outer, &resolver, &med_secrets)
+                .await
+                .unwrap();
+            assert!(!meta.post_quantum);
+        }
+
+        #[tokio::test]
+        async fn a_pq_kid_of_another_did_is_refused() {
+            // The envelope is addressed to the mediator's X25519 key but names
+            // another identity's ML-KEM key, which the store also holds.
+            let mediator = pq_party("mediator", true);
+            let other = pq_party("other", true);
+            let resolver = example_resolver(&[mediator.doc.clone(), other.doc.clone()]).await;
+            let (mx, _) = public(&mediator);
+            let (_, oq) = public(&other);
+            let packed = anoncrypt_pq(
+                &status_message(&other.did, &mediator.did, "steer")
+                    .to_json()
+                    .unwrap(),
+                &[PqRecipient {
+                    kid: &mediator.x_kid,
+                    public: &mx,
+                    pq_kid: &other.pq_kid,
+                    pq_public: &oq,
+                }],
+            )
+            .unwrap();
+            let secrets = SimpleSecretsResolver::new(&[
+                mediator.x.clone(),
+                mediator.pq.clone(),
+                other.pq.clone(),
+            ])
+            .await;
+            let err = unpack(&packed, &resolver, &secrets).await.unwrap_err();
+            assert!(err.contains("is not a key of the recipient"), "{err}");
+        }
     }
 }
