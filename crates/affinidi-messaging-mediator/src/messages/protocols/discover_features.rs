@@ -46,7 +46,7 @@ pub(crate) fn process(
 
     info!(
         "Discover Features query received from: ({})",
-        msg.from.clone().unwrap_or_else(|| "ANONYMOUS".to_string()),
+        super::sender_for_log(msg),
     );
 
     let response_msg = match state

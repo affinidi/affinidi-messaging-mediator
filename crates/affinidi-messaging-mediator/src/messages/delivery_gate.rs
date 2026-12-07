@@ -243,7 +243,15 @@ pub(crate) fn check_claimed_sender(
         "Sender DID ({1}) doesn't match session DID",
         vec![shown.to_string()],
         StatusCode::BAD_REQUEST,
-        format!("Sender DID ({shown}) doesn't match session DID"),
+        format!(
+            "Sender DID ({}) doesn't match session DID",
+            // Nothing claimed: `shown` is "anonymous" or a kid that isn't a DID URL.
+            match claimed {
+                Some(did) => did_hash(did),
+                None if shown == "anonymous" => shown.to_string(),
+                None => format!("non-DID kid {}", did_hash(shown)),
+            }
+        ),
     ))
 }
 

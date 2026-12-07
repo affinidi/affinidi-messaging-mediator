@@ -431,6 +431,18 @@ impl MediatorError {
     }
 }
 
+impl MediatorError {
+    /// The error as a log line shows it. A problem report shows its log
+    /// message, not `Display`: the report's args go to the client and can
+    /// carry raw DIDs.
+    pub fn log_text(&self) -> String {
+        match self {
+            Self::MediatorError(.., log) => log.clone(),
+            other => other.to_string(),
+        }
+    }
+}
+
 impl From<MediatorError> for ProcessorError {
     fn from(error: MediatorError) -> Self {
         ProcessorError::CommonError(error.to_string())
@@ -1382,6 +1394,27 @@ mod tests {
             }
             _ => panic!("Expected MediatorError::MediatorError variant"),
         }
+    }
+
+    /// A problem report logs its log message, not its args: those go to the
+    /// client and can carry raw DIDs.
+    #[test]
+    fn test_log_text_is_the_log_message_not_the_args() {
+        let err = MediatorError::problem_with_log(
+            1,
+            "s",
+            None,
+            ProblemReportSorter::Error,
+            ProblemReportScope::Protocol,
+            "authorization.did.session_mismatch",
+            "Sender DID ({1}) doesn't match session DID",
+            vec!["did:example:alice".to_string()],
+            StatusCode::BAD_REQUEST,
+            "Sender DID (abc123) doesn't match session DID",
+        );
+        let log = err.log_text();
+        assert!(!log.contains("did:example:alice"), "{log}");
+        assert!(log.contains("abc123"), "{log}");
     }
 
     #[test]

@@ -104,8 +104,8 @@ pub async fn authentication_challenge(
             && state.config.security.mediator_acl_mode == AccessListModeType::ExplicitAllow
         {
             info!(
-                "DID({}) is unknown and mediator_acl_mode is explicit_allow — rejecting",
-                session.did
+                did_hash = %session.did_hash,
+                "DID is unknown and mediator_acl_mode is explicit_allow — rejecting"
             );
             return Err(MediatorError::problem(
                 error_codes::AUTH_DID_BLOCKED,

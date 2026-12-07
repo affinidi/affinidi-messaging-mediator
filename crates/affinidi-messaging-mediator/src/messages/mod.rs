@@ -59,11 +59,11 @@ pub(crate) fn delivery_refused(
 pub(crate) fn authenticated_sender(
     msg: &Message,
     metadata: &UnpackMetadata,
-) -> Result<Option<String>, String> {
-    fn key_did(kid: &str) -> Result<&str, String> {
+) -> Result<Option<String>, SenderRejection> {
+    fn key_did(kid: &str) -> Result<&str, SenderRejection> {
         match kid.split_once('#') {
             Some((did, fragment)) if !did.is_empty() && !fragment.is_empty() => Ok(did),
-            _ => Err(format!("sender key id {kid:?} is not a DID URL")),
+            _ => Err(SenderRejection::KidNotDidUrl(kid.to_string())),
         }
     }
 
@@ -74,22 +74,84 @@ pub(crate) fn authenticated_sender(
     };
     let sender = match (signer, encrypter) {
         (Some(signer), Some(encrypter)) if signer != encrypter => {
-            return Err(format!(
-                "signer ({signer}) and authcrypt sender ({encrypter}) are different DIDs"
-            ));
+            return Err(SenderRejection::SignerNotEncrypter {
+                signer: signer.to_string(),
+                encrypter: encrypter.to_string(),
+            });
         }
         (signer, encrypter) => signer.or(encrypter),
     };
 
     match (msg.from.as_deref(), sender) {
         (Some(from), Some(sender)) if from == sender => Ok(Some(sender.to_string())),
-        (Some(from), Some(sender)) => Err(format!(
-            "message `from` ({from}) does not match the authenticated sender ({sender})"
-        )),
-        (Some(from), None) => Err(format!(
-            "message `from` ({from}) is not backed by a signature or authcrypt"
-        )),
+        (Some(from), Some(sender)) => Err(SenderRejection::FromNotSender {
+            from: from.to_string(),
+            sender: sender.to_string(),
+        }),
+        (Some(from), None) => Err(SenderRejection::FromUnbacked(from.to_string())),
         (None, sender) => Ok(sender.map(str::to_string)),
+    }
+}
+
+/// `text` with every occurrence of `did` replaced by its DID hash, for a log
+/// line that embeds an error (a resolver's, a packer's) which may echo the DID.
+/// Left as is unless `did` looks like a DID: `did` can be whatever a client
+/// sent, and replacing "" or a short string would garble or inflate the line.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+pub(crate) fn hash_did_in(text: &str, did: &str) -> String {
+    if did.len() > "did:".len() && did.starts_with("did:") {
+        text.replace(
+            did,
+            &affinidi_messaging_mediator_common::did_identity::did_hash(did),
+        )
+    } else {
+        text.to_string()
+    }
+}
+
+/// Why [`authenticated_sender`] refused a message. `Display` is the text the
+/// sender is told; [`Self::log_text`] is the same with DIDs hashed.
+#[cfg(feature = "didcomm")]
+#[derive(Debug)]
+pub(crate) enum SenderRejection {
+    KidNotDidUrl(String),
+    SignerNotEncrypter { signer: String, encrypter: String },
+    FromNotSender { from: String, sender: String },
+    FromUnbacked(String),
+}
+
+#[cfg(feature = "didcomm")]
+impl SenderRejection {
+    fn render(&self, show: impl Fn(&str) -> String) -> String {
+        match self {
+            Self::KidNotDidUrl(kid) => format!("sender key id {:?} is not a DID URL", show(kid)),
+            Self::SignerNotEncrypter { signer, encrypter } => format!(
+                "signer ({}) and authcrypt sender ({}) are different DIDs",
+                show(signer),
+                show(encrypter)
+            ),
+            Self::FromNotSender { from, sender } => format!(
+                "message `from` ({}) does not match the authenticated sender ({})",
+                show(from),
+                show(sender)
+            ),
+            Self::FromUnbacked(from) => format!(
+                "message `from` ({}) is not backed by a signature or authcrypt",
+                show(from)
+            ),
+        }
+    }
+
+    /// The refusal for logs: every DID shown as its DID hash.
+    pub(crate) fn log_text(&self) -> String {
+        self.render(|did| affinidi_messaging_mediator_common::did_identity::did_hash(did))
+    }
+}
+
+#[cfg(feature = "didcomm")]
+impl std::fmt::Display for SenderRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render(|did| did.to_string()))
     }
 }
 
@@ -417,7 +479,7 @@ impl MessageHandler for Message {
                     None,
                 )),
                 StatusCode::BAD_REQUEST.as_u16(),
-                format!("DID ({to_did}) couldn't be resolved: {e}"),
+                hash_did_in(&format!("DID ({to_did}) couldn't be resolved: {e}"), to_did),
             )
         })?;
 
@@ -444,8 +506,9 @@ impl MessageHandler for Message {
                 )),
                 StatusCode::BAD_REQUEST.as_u16(),
                 format!(
-                    "Couldn't pack DIDComm message: recipient ({to_did}) publishes {key_count} \
+                    "Couldn't pack DIDComm message: recipient ({}) publishes {key_count} \
                      key-agreement keys, more than the limit of {}",
+                    affinidi_messaging_mediator_common::did_identity::did_hash(to_did),
                     pack_options.to_keys_per_recipient_limit
                 ),
             ));
@@ -477,7 +540,7 @@ impl MessageHandler for Message {
                             None,
                         )),
                         StatusCode::BAD_REQUEST.as_u16(),
-                        format!("Couldn't pack DIDComm message: {e}"),
+                        hash_did_in(&format!("Couldn't pack DIDComm message: {e}"), to_did),
                     ));
                 }
             };
@@ -685,6 +748,22 @@ mod authenticated_sender_tests {
                 .unwrap()
                 .as_deref(),
             Some("did:example:alice")
+        );
+    }
+
+    /// The sender is told the DIDs; the log line carries only their hashes.
+    #[test]
+    fn sender_rejection_logs_hashes_not_dids() {
+        let meta = authcrypt_meta("did:example:mallory#key-1");
+        let err = authenticated_sender(&message_from(Some("did:example:alice")), &meta)
+            .expect_err("from and authcrypt sender differ");
+        assert!(err.to_string().contains("did:example:alice"));
+        let log = err.log_text();
+        assert!(!log.contains("did:example"), "{log}");
+        assert!(
+            log.contains(&affinidi_messaging_mediator_common::did_identity::did_hash(
+                "did:example:mallory"
+            ))
         );
     }
 

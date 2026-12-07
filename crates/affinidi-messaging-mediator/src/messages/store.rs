@@ -298,7 +298,11 @@ async fn store_reply(
                     .push((recipient.to_string(), msg_id));
             }
             Err(e) => {
-                warn!("error storing message recipient({}): {:?}", recipient, e);
+                warn!(
+                    "error storing message recipient_hash({}): {}",
+                    affinidi_messaging_mediator_common::did_identity::did_hash(recipient),
+                    e.log_text()
+                );
                 stored_messages
                     .errors
                     .push((recipient.to_string(), e.to_string()));
@@ -367,7 +371,11 @@ pub(crate) async fn store_envelope(
             Ok(msg_id)
         }
         Err(e) => {
-            warn!("error storing message recipient({}): {:?}", to_did, e);
+            warn!(
+                "error storing message recipient_hash({}): {}",
+                to_hash,
+                e.log_text()
+            );
             Err(e)
         }
     }
@@ -479,7 +487,11 @@ pub(crate) async fn store_forwarded_message(
             // and a message that was not stored must not be reported as
             // forwarded.
             Err(e) => {
-                warn!("error storing message recipient({}): {:?}", recipient, e);
+                warn!(
+                    "error storing message recipient_hash({}): {}",
+                    recipient_did_hash,
+                    e.log_text()
+                );
                 return Err(e);
             }
         }

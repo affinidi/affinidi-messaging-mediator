@@ -806,6 +806,23 @@ pub(crate) fn tt_problem(
     tt_problem_with_args(session, code, message, vec![], status)
 }
 
+/// [`tt_problem`] whose log line differs from what the client is told: `log`
+/// names DIDs by hash where `message` names them in full.
+pub(crate) fn tt_problem_logged(
+    session: &Session,
+    code: &str,
+    message: String,
+    log: String,
+    status: StatusCode,
+) -> MediatorError {
+    match tt_problem(session, code, message, status) {
+        MediatorError::MediatorError(code, session, msg_id, report, http, _) => {
+            MediatorError::MediatorError(code, session, msg_id, report, http, log)
+        }
+        other => other,
+    }
+}
+
 /// [`tt_problem`] with problem-report arguments: the values a declared
 /// code's `details` are built from (`currentEpoch`, `size`).
 pub(crate) fn tt_problem_with_args(

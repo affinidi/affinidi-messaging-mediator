@@ -78,7 +78,7 @@ pub async fn seed(
         match serde_json::from_str::<ScidSourceRecord>(&raw) {
             Ok(record) if resolver.scid_sources().seed(&record) => seeded += 1,
             Ok(record) => {
-                warn!(did = %record.did, "stored did:scid source record is not a did:scid")
+                warn!(did_hash = %did_identity::did_hash(&record.did), "stored did:scid source record is not a did:scid")
             }
             Err(e) => warn!("stored did:scid source record is unreadable: {e}"),
         }
@@ -142,7 +142,7 @@ fn persist_every(
         .scid_sources()
         .set_listener(Arc::new(move |record: &ScidSourceRecord| {
             if tx.try_send(record.clone()).is_err() {
-                warn!(did = %record.did, "did:scid source record deferred to the next sweep: the writer is behind");
+                warn!(did_hash = %did_identity::did_hash(&record.did), "did:scid source record deferred to the next sweep: the writer is behind");
             }
         }));
     let resolver = resolver.clone();
@@ -174,7 +174,7 @@ fn persist_every(
                     }
                     Err(e) => {
                         handled.remove(&record.did);
-                        warn!(did = %record.did, "did:scid source record not persisted; retried at the next sweep: {e}");
+                        warn!(did_hash = %did_identity::did_hash(&record.did), "did:scid source record not persisted; retried at the next sweep: {e}");
                     }
                 }
             }
@@ -198,7 +198,7 @@ pub async fn remember(store: &dyn MediatorStore, resolver: &DIDCacheClient, did:
     };
     // No own-DID exemption here: the mediator does not authenticate to itself.
     if let Err(e) = write(store, "", &record).await {
-        warn!(did = %record.did, "did:scid source record not persisted: {e}");
+        warn!(did_hash = %did_identity::did_hash(&record.did), "did:scid source record not persisted: {e}");
     }
 }
 

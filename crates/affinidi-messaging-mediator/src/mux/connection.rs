@@ -300,6 +300,7 @@ pub async fn seal_document(
         match crate::messages::inbound::resolve_tsp_vid(state, recipient_did, what).await {
             Ok(r) => r,
             Err(e) => {
+                let e = crate::messages::hash_did_in(&e.to_string(), recipient_did);
                 warn!("{what} not sealed, recipient VID unresolved: {e}");
                 return None;
             }

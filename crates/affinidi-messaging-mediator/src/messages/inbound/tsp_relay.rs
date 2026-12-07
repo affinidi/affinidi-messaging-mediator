@@ -4,7 +4,9 @@
 
 use crate::error_codes;
 use crate::{SharedData, common::session::Session};
+use affinidi_messaging_mediator_common::did_identity::did_hash;
 use affinidi_messaging_mediator_common::errors::MediatorError;
+use affinidi_messaging_sdk::messages::problem_report::{ProblemReportScope, ProblemReportSorter};
 use affinidi_messaging_sdk::messages::sending::InboundMessageResponse;
 use affinidi_tsp::MetaEnvelope as TspMetaEnvelope;
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -171,7 +173,7 @@ async fn forward_tsp_remote(
     let entry = ForwardQueueEntry {
         stream_id: String::new(),
         message: BASE64_URL_SAFE_NO_PAD.encode(bytes),
-        to_did_hash: affinidi_messaging_mediator_common::did_identity::did_hash(next),
+        to_did_hash: did_hash(next),
         from_did_hash: affinidi_messaging_mediator_common::did_identity::did_hash(from_vid),
         from_did: from_vid.to_string(),
         // §5.3.3: an endpoint-to-endpoint VID is not written to the queue. The
@@ -211,7 +213,7 @@ async fn forward_tsp_remote(
         &entry.message,
         crate::monitor::Protocol::Tsp,
     );
-    tracing::info!(%next, %endpoint_url, "TSP message enqueued for remote forwarding");
+    tracing::info!(next_hash = %entry.to_did_hash, %endpoint_url, "TSP message enqueued for remote forwarding");
     Ok(InboundMessageResponse::Forwarded)
 }
 
@@ -316,8 +318,9 @@ async fn tsp_forward_endpoint(
         TspRelay::Direct(url) => {
             let blocked = &state.config.processors.forwarding;
             if crate::common::relay_target::relay_target_blocked(blocked, [url.as_str(), next]) {
-                return Err(tsp_problem(
+                return Err(next_hop_problem(
                     session,
+                    next,
                     error_codes::FORWARD_LOOP_DETECTED,
                     "protocol.forwarding.loop_detected",
                     format!(
@@ -332,8 +335,9 @@ async fn tsp_forward_endpoint(
             return Err(endpoint_not_permitted(session, next, &url, &why));
         }
         TspRelay::Loop(what) => {
-            return Err(tsp_problem(
+            return Err(next_hop_problem(
                 session,
+                next,
                 error_codes::FORWARD_LOOP_DETECTED,
                 "protocol.forwarding.loop_detected",
                 format!("TSP next hop {next} resolves back to this mediator ({what})"),
@@ -341,8 +345,9 @@ async fn tsp_forward_endpoint(
             ));
         }
         TspRelay::Nothing => {
-            return Err(tsp_problem(
+            return Err(next_hop_problem(
                 session,
+                next,
                 error_codes::TSP_NO_ENDPOINT,
                 "message.tsp.no_endpoint",
                 format!("next hop {next} publishes no TSP transport endpoint"),
@@ -356,8 +361,9 @@ async fn tsp_forward_endpoint(
     let peer = resolve_tsp_vid(state, &mediator, &session.session_id)
         .await
         .map_err(|e| {
-            tsp_problem(
+            next_hop_problem(
                 session,
+                next,
                 error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
                 "message.tsp.mediator.unresolvable",
                 format!("next hop {next} is mediated by {mediator}, which did not resolve: {e}"),
@@ -377,8 +383,9 @@ async fn tsp_forward_endpoint(
                 blocked,
                 [url.as_str(), mediator.as_str(), next],
             ) {
-                return Err(tsp_problem(
+                return Err(next_hop_problem(
                     session,
+                    next,
                     error_codes::FORWARD_LOOP_DETECTED,
                     "protocol.forwarding.loop_detected",
                     format!(
@@ -391,8 +398,9 @@ async fn tsp_forward_endpoint(
             Ok(url)
         }
         TspRelay::NotPermitted(url, why) => Err(endpoint_not_permitted(session, next, &url, &why)),
-        TspRelay::Loop(what) => Err(tsp_problem(
+        TspRelay::Loop(what) => Err(next_hop_problem(
             session,
+            next,
             error_codes::FORWARD_LOOP_DETECTED,
             "protocol.forwarding.loop_detected",
             format!(
@@ -402,8 +410,9 @@ async fn tsp_forward_endpoint(
             StatusCode::LOOP_DETECTED,
         )),
         // A second hop of indirection is deliberately not chased.
-        TspRelay::ViaMediator(_) | TspRelay::Nothing => Err(tsp_problem(
+        TspRelay::ViaMediator(_) | TspRelay::Nothing => Err(next_hop_problem(
             session,
+            next,
             error_codes::TSP_NO_ENDPOINT,
             "message.tsp.no_endpoint",
             format!(
@@ -419,12 +428,39 @@ async fn tsp_forward_endpoint(
 /// sender gets the uniform refusal; the reason is logged.
 #[cfg(feature = "tsp")]
 fn endpoint_not_permitted(session: &Session, next: &str, url: &str, why: &str) -> MediatorError {
+    let next = did_hash(next);
     crate::messages::delivery_refused(
         session,
         None,
         &format!(
             "TSP next hop {next} relays to {url}, which this mediator does not forward to: {why}"
         ),
+    )
+}
+
+/// [`tsp_problem`] for a next hop the sender named: the sender is told `message`
+/// as is; the log shows the next hop by its DID hash.
+#[cfg(feature = "tsp")]
+fn next_hop_problem(
+    session: &Session,
+    next: &str,
+    code: u16,
+    code_str: &str,
+    message: String,
+    status: StatusCode,
+) -> MediatorError {
+    let log = crate::messages::hash_did_in(&message, next);
+    MediatorError::problem_with_log(
+        code,
+        &session.session_id,
+        None,
+        ProblemReportSorter::Error,
+        ProblemReportScope::Protocol,
+        code_str,
+        &message,
+        vec![],
+        status,
+        log,
     )
 }
 

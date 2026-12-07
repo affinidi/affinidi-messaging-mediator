@@ -262,8 +262,9 @@ pub async fn authentication_response(
                 vec![],
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "DID mismatch during authentication process: first_did({}) second_did({})",
-                    session.did, from_did
+                    "DID mismatch during authentication process: first_did_hash({}) second_did_hash({})",
+                    session.did_hash,
+                    affinidi_messaging_mediator_common::did_identity::did_hash(from_did)
                 ),
             )
             .into());

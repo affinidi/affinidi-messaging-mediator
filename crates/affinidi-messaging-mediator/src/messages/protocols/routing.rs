@@ -667,7 +667,10 @@ pub(crate) async fn send_as_mediator(
         NextHop::Unroutable { reason, .. } => Err(MediatorError::InternalError(
             crate::error_codes::FORWARD_ENQUEUE_ERROR,
             "mediator".into(),
-            format!("no route to {to_did}: {reason}"),
+            format!(
+                "no route to {}: {reason}",
+                affinidi_messaging_mediator_common::did_identity::did_hash(to_did)
+            ),
         )),
     }
 }
@@ -724,8 +727,10 @@ async fn classify_next_hop(state: &SharedData, next: &str) -> NextHop {
         // resolver outage does not stop local delivery, and a next hop with no
         // account gets the same `delivery_refused` either way.
         Err(e) => {
+            let next_hash = affinidi_messaging_mediator_common::did_identity::did_hash(next);
             warn!(
-                "Next hop ({next}) couldn't be resolved ({e}); delivering only to a local account"
+                "Next hop ({next_hash}) couldn't be resolved ({}); delivering only to a local account",
+                crate::messages::hash_did_in(&e.to_string(), next)
             );
             NextHop::Local
         }
@@ -913,9 +918,12 @@ async fn resolve_forward_sender(
             ProblemReportScope::Protocol,
             "authorization.sender.mismatch",
             "Message sender is not the authenticated sender: {1}",
-            vec![reason.clone()],
+            vec![reason.to_string()],
             StatusCode::FORBIDDEN,
-            format!("Message sender is not the authenticated sender: {reason}"),
+            format!(
+                "Message sender is not the authenticated sender: {}",
+                reason.log_text()
+            ),
         )
     })?;
     if let Some(from) = &sender {
@@ -1318,11 +1326,18 @@ pub(crate) fn didcomm_endpoints(doc: &Document) -> Vec<String> {
 /// here), plus the operator's `blocked_forwarding_dids` and their endpoints.
 fn refuse_blocked(state: &SharedData, next: &str, hop: RemoteHop) -> NextHop {
     if blocked_relay(&state.config.processors.forwarding, next, &hop) {
+        let next_hash = affinidi_messaging_mediator_common::did_identity::did_hash(next);
+        // `relay_to` is the next hop itself when it publishes its own endpoint.
+        let relay_to = if hop.relay_to == next {
+            &next_hash
+        } else {
+            &hop.relay_to
+        };
         return NextHop::Unroutable {
             reason: format!(
-                "next hop ({next}) relays via ({}) at ({}), which is on this mediator's \
-                 forwarding block list",
-                hop.relay_to, hop.endpoint
+                "next hop ({next_hash}) relays via ({relay_to}) at ({}), which is on this \
+                 mediator's forwarding block list",
+                hop.endpoint
             ),
             retryable: false,
         };
@@ -1333,9 +1348,10 @@ fn refuse_blocked(state: &SharedData, next: &str, hop: RemoteHop) -> NextHop {
 /// A next hop whose endpoint the forwarding egress policy refuses. Final: the
 /// processor would refuse the same URL, so nothing is queued.
 fn not_permitted(next: &str, url: &str, why: &str) -> NextHop {
+    let next_hash = affinidi_messaging_mediator_common::did_identity::did_hash(next);
     NextHop::Unroutable {
         reason: format!(
-            "next hop ({next}) relays to ({url}), which this mediator does not forward to: {why}"
+            "next hop ({next_hash}) relays to ({url}), which this mediator does not forward to: {why}"
         ),
         retryable: false,
     }
@@ -1383,6 +1399,8 @@ async fn service_endpoint_for_remote(
     next: &str,
     next_doc: &Document,
 ) -> NextHop {
+    // Reasons are logged, never sent: name the next hop by its hash.
+    let next_hash = affinidi_messaging_mediator_common::did_identity::did_hash(next);
     let endpoints = didcomm_endpoints(next_doc);
     if endpoints.is_empty() {
         // No DIDComm service published at all — local. A local account is
@@ -1423,7 +1441,7 @@ async fn service_endpoint_for_remote(
     let Some(peer_mediator) = peer_mediator else {
         return NextHop::Unroutable {
             reason: format!(
-                "next hop ({next}) publishes a DIDCommMessaging service this mediator can't \
+                "next hop ({next_hash}) publishes a DIDCommMessaging service this mediator can't \
                  turn into an endpoint ({endpoints:?})"
             ),
             retryable: false,
@@ -1436,7 +1454,7 @@ async fn service_endpoint_for_remote(
         Err(e) => {
             return NextHop::Unroutable {
                 reason: format!(
-                    "next hop ({next}) is mediated by ({peer_mediator}), which couldn't be \
+                    "next hop ({next_hash}) is mediated by ({peer_mediator}), which couldn't be \
                      resolved: {e}"
                 ),
                 retryable: true,
@@ -1471,7 +1489,7 @@ async fn service_endpoint_for_remote(
 
     NextHop::Unroutable {
         reason: format!(
-            "next hop ({next}) is mediated by ({peer_mediator}), whose document publishes no \
+            "next hop ({next_hash}) is mediated by ({peer_mediator}), whose document publishes no \
              DIDComm endpoint URL"
         ),
         retryable: false,
