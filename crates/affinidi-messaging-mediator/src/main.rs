@@ -77,6 +77,7 @@ pub static MALLOC_CONF: &[u8; 63] =
 #[derive(Parser)]
 #[command(
     name = "mediator",
+    version,
     about = "Affinidi Messaging Mediator",
     long_about = "Run the mediator server (default), or invoke an operator subcommand \
                   like `mediator rotate-admin`."
@@ -187,4 +188,39 @@ fn init_subcommand_tracing() {
         )
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn version_flag_prints_the_crate_version() {
+        for flag in ["--version", "-V"] {
+            let err = match Cli::try_parse_from(["mediator", flag]) {
+                Ok(_) => panic!("{flag} should short-circuit parsing"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(
+                err.to_string().trim(),
+                format!("mediator {}", env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
+
+    #[test]
+    fn no_args_still_runs_the_server_with_the_default_config() {
+        let cli = Cli::try_parse_from(["mediator"]).expect("parses");
+        assert!(cli.command.is_none());
+        assert_eq!(cli.config, "conf/mediator.toml");
+        let cli = Cli::try_parse_from(["mediator", "-c", "x.toml"]).expect("parses");
+        assert_eq!(cli.config, "x.toml");
+    }
 }
