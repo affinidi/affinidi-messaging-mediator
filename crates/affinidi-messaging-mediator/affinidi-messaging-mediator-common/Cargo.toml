@@ -165,10 +165,10 @@ aws-sdk-secretsmanager = { workspace = true, optional = true }
 ## GCP Secret Manager (official googleapis/google-cloud-rust crate).
 ## gRPC client via tonic; uses rustls (via `default-rustls-provider`)
 ## so it joins the workspace TLS story without pulling native-tls.
-google-cloud-secretmanager-v1 = { version = "1.8", optional = true }
+google-cloud-secretmanager-v1 = { version = "2.0", optional = true }
 ## Transitive dep of `google-cloud-secretmanager-v1`; reached directly
 ## so the GCP backend can classify errors by their rpc::Code.
-google-cloud-gax = { version = "1.9", optional = true }
+google-cloud-gax = { version = "1.15", optional = true }
 ## Azure Key Vault Secrets (official Microsoft crate). Paired with
 ## `azure_identity` for the credential chain.
 azure_security_keyvault_secrets = { version = "1", optional = true }
