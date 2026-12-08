@@ -385,7 +385,7 @@ dependencies = [
  "http-body",
  "hyper-util",
  "jsonwebtoken",
- "metrics 0.24.6",
+ "metrics",
  "metrics-exporter-prometheus",
  "rand 0.10.4",
  "regex",
@@ -429,7 +429,7 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "hmac 0.13.0",
- "metrics 0.24.6",
+ "metrics",
  "num-format",
  "rand 0.10.4",
  "reqwest",
@@ -510,9 +510,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.54.3"
+version = "0.54.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcdb09614b36746a0484e9b06fec0170d06b3ef768db01886b3c18e27420ba5"
+checksum = "9539618496457342ffde4d0d0b01a788e7df569c4804b17273e45fd0353dd33c"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -3087,16 +3087,6 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "metrics"
-version = "0.24.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
-dependencies = [
- "portable-atomic",
- "rapidhash",
-]
-
-[[package]]
-name = "metrics"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
@@ -3119,7 +3109,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics 0.25.1",
+ "metrics",
  "metrics-util",
  "quanta",
  "rustls",
@@ -3137,7 +3127,7 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.17.2",
  "loom",
- "metrics 0.25.1",
+ "metrics",
  "quanta",
  "rand 0.10.4",
  "rand_xoshiro",
@@ -5165,9 +5155,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-proof"
-version = "0.44.5"
+version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0686a19c2e22e57c8df7eb0531db0fe52b0b04f061646d55de6344cecd8f9254"
+checksum = "9bed8bbdeb64211631253d444a5318fdccc36718117ce6280808a3f93fc23c9d"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -5185,9 +5175,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.44.9"
+version = "0.45.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d65cb200135f80685b1ded02f8a90113e273bc46051119526666f4c7b223c46"
+checksum = "840a770566104de1e7d265917413c3d017775eabd63a296cb6b1b7862c24bf32"
 dependencies = [
  "async-trait",
  "chrono",
