@@ -6,9 +6,214 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.61.0 (2026-12-08)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Breaking — A forward to an internal endpoint is refused on arrival
+
+- A DIDComm forward or TSP relay whose next hop advertises an endpoint the
+  forwarding egress policy refuses (cloud metadata, a private or loopback
+  address, a special-use name such as `*.internal`, plaintext `http`/`ws`) is
+  now refused when it arrives, with the uniform `delivery.refused`. Nothing is
+  queued. Previously it was queued, dropped on the first send attempt, and the
+  sender was told later by an `e.p.me.res.forwarding.endpoint-not-permitted`
+  problem report, or not at all if it had no account here.
+- Messages the mediator sends on its own behalf to such a next hop are refused
+  the same way.
+- A client that waited for that problem report now gets the refusal as the
+  reply to its send (R3.6). The send-time check still runs, because what a
+  name resolves to can change after the forward is queued.
+- A deployment whose peer mediators sit on private addresses was already
+  refused at send; it now sets `processors.forwarding.egress_allowed_cidrs`
+  (see the Added entry) to reach them.
+- `mediator-common` exposes the shared policy as
+  `tasks::forwarding::forwarding_egress_policy` and `vet_forward_endpoint`.
+
+### Breaking — Unused `mediator-common` methods removed
+
+- `MediatorSecrets::from_url_async`, `MediatorSecrets::store_arc`,
+  `MediatorSecrets::delete_entry`, `MediatorSecrets::delete_admin_credential`
+  and `DeletionAuthority::principal_did_hash` are removed. Nothing in the
+  mediator or its known consumers called them. Replacements:
+  `MediatorSecrets::new(open_store_async(url).await?)`,
+  `Arc::clone(secrets.store())` and `secrets.store().delete(key)`.
+
+### Breaking — `security.trust_task_verification` defaults to `"enforce"`
+
+- A management Trust Task (account, ACL, queue) that fails its acceptance
+  checks is now refused with a problem report by default: a missing or
+  invalid `proof`, a stale or missing `issuedAt`, an `issuer` that is not the
+  authenticated sender, or a replayed (duplicate) id. Before, the default was
+  `"warn"`, which logged and counted the failure and still ran the task.
+  This applies to a config that does not set the key (or sets it empty) and
+  to `TrustTaskVerification::default()`; `conf/mediator.toml` now sets
+  `"enforce"`.
+- `affinidi-messaging-sdk` 0.26.13 and later signs every Trust Task, so its
+  clients are unaffected. Operators whose clients do not sign yet must set
+  `trust_task_verification = "warn"` (env `TRUST_TASK_VERIFICATION=warn`)
+  explicitly before upgrading. `"warn"` stays fully supported, and the
+  mediator still logs a warning at startup while it is set.
+- Before upgrading, check `trust_task_acceptance_failures_total` (label
+  `mode="warn"`) on the running mediator: any growth there is a client whose
+  tasks this release will refuse.
+- `affinidi-messaging-test-mediator`: `TestMediator` now enforces by default,
+  as in production; a test that needs the old behaviour calls
+  `.trust_task_verification(TrustTaskVerification::Warn)`.
+
+### Changed — `messaging/access-list/update` takes at most 100 entries
+
+- **Behaviour change (R3.6):** one `messaging/access-list/update` may name at
+  most 100 entries, `add` and `remove` together. A larger request is refused
+  whole with `malformedRequest` (error number 120, HTTP 400) before anything
+  is read or written; it is never truncated. The pinned schema has no
+  `maxItems` on either list, so the bound is enforced in code, as for
+  `messaging/acl/get`. Send a larger change as several updates.
+- `MediatorConsole::update_access_list` in `affinidi-messaging-mediator-admin`
+  sends a change of more than 100 entries as several updates, in order
+  (`clear` with the first, every addition before any removal), and answers
+  with their merged result. Each update is atomic; the whole change is not.
+  The limit is `ACCESS_LIST_UPDATE_MAX_ENTRIES`.
+
+### Changed — the access-list cap test sends over-cap updates by hand
+
+- SDK 0.54.2 splits an access-list change over 100 entries into several
+  updates, so the e2e test of the mediator's 100-entry cap now builds the
+  over-cap `messaging/access-list/update` itself. The mediator's behaviour is
+  unchanged.
+
+### Changed — dependency refresh before release
+
+- Moved to the latest compatible version of every dependency (both
+  `Cargo.lock` and `fuzz/Cargo.lock`). This includes affinidi-tdk 0.53.1,
+  trust-tasks-rs 0.44.9, hyper 1.13, rustls 0.23.48, redis 1.8.4 and the AWS
+  SDKs, and replaces the yanked pin-project-lite 0.2.17.
+- New major versions: vta-sdk 0.106, axum-server 0.9, metrics 0.25 with
+  metrics-exporter-prometheus 0.19 (and metrics-util 0.21 in tests),
+  tikv-jemallocator 0.8 (still `_rjem_`-prefixed, so `_rjem_malloc_conf`
+  tuning is unchanged) and google-cloud-secretmanager-v1 2.0 with
+  google-cloud-gax 1.15.
+- `deny.toml`: removed seven licence entries no crate uses any more, and
+  allowed Apache-2.0 WITH LLVM-exception for the build-only
+  `ar_archive_writer`.
+- The developer-only Credo interop harness (`interop/didcomm-v1`) overrides
+  `tar` to 8.x, clearing its node-tar advisories.
+
+### Changed — trust-tasks 0.45
+
+- Moved to trust-tasks-rs 0.45, trust-tasks-proof 0.46 and
+  trust-tasks-build 0.3.2, with affinidi-messaging-sdk 0.54.4 and vta-sdk
+  0.107 (both accept trust-tasks-rs 0.44 or 0.45). The only API removed in
+  trust-tasks-rs 0.45 is `DiscoveryRegistry::require_ext`, which the mediator
+  does not use; there is no wire or behaviour change.
+
+### Added — `processors.forwarding.egress_allowed_cidrs` for internal mediator meshes
+
+- A mediator could forward only to globally routable next hops, so peer
+  mediators on an internal network were unreachable. The new
+  `processors.forwarding.egress_allowed_cidrs` key (env
+  `PROCESSOR_FORWARDING_EGRESS_ALLOWED_CIDRS`) takes comma-separated CIDR
+  ranges, such as `"10.20.0.0/16, fd00:1234::/32"`, that the forwarding egress
+  guard admits. It applies both when a forward or TSP relay arrives and when
+  the processor sends it, including to what a name resolves to.
+- Empty, the default, keeps the guard fail-closed. Each range must sit inside
+  a private block (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+  `100.64.0.0/10` or `fc00::/7`) and must not cover a cloud-metadata address
+  in one: Alibaba Cloud's `100.100.100.200` or AWS's IPv6 IMDS
+  `fd00:ec2::254`. So `fd00::/8`, `100.64.0.0/10`, `0.0.0.0/0` and public
+  ranges are refused; list narrower ones. Loopback and link-local addresses
+  (`169.254.169.254`) are never admitted.
+  Peers are still reached over `https`/`wss`, and special-use names
+  (`*.internal`, `*.local`, single labels) are still refused. A value that is
+  not a CIDR stops startup. The processor logs the admitted ranges when it
+  starts.
+- `mediator-common`: `ForwardingConfig::egress_allowed_cidrs` (serde default
+  empty, so the standalone processor's TOML reads `egress_allowed_cidrs = []`),
+  `ForwardingConfig::egress_policy`, `parse_egress_allowed_cidrs`,
+  `check_mesh_range` (a range that fails it is left out of the policy even
+  when set in code), and the
+  re-exported `Cidr` and `EgressPolicy`. `forwarding_egress_policy` now takes
+  the allowed ranges, and `vet_forward_endpoint` takes the policy.
+- `test-mediator`: `TestMediatorBuilder::egress_allowed_cidrs`, and `Cidr`
+  re-exported.
+
+### Added — opt-in hybrid post-quantum DIDComm
+
+- New `post-quantum` feature, on by default. The mediator opens hybrid
+  post-quantum envelopes (`ECDH-ES+MLKEM768+A256KW` /
+  `ECDH-1PU+MLKEM768+A256KW`, an Affinidi extension of DIDComm v2.1)
+  addressed to it, outer and nested layers alike, using the ML-KEM-768 secret
+  the envelope names. That secret must be a key of the same DID as the
+  envelope's X25519 recipient key.
+- Its own messages (`pack_encrypted`) use the hybrid envelope when the DID
+  documents opt in: an ML-KEM-768 key in `keyAgreement` plus the
+  `didcomm/v2;env=pq-hybrid` accept profile on the `DIDCommMessaging`
+  service. Authcrypt needs both the mediator's and the peer's documents to opt
+  in; anoncrypt needs the peer's. Everything else is standard DIDComm v2.1,
+  byte for byte. A mediator whose DID document advertises neither keeps
+  sending and receiving exactly as before.
+- Forwarding relays hybrid envelopes unchanged; it needs none of this.
+- To opt the mediator in, add an ML-KEM-768 key to its DID document and
+  secrets, and the accept profile to its `DIDCommMessaging` service.
+- Requires affinidi-messaging-didcomm 0.17.1, affinidi-messaging-sdk 0.54.3,
+  affinidi-crypto 0.5.1, affinidi-did-common 0.6.1 and
+  affinidi-secrets-resolver 0.7.1.
+
+### Security — A release `mediator` binary refuses to build with `test-clock`
+
+- The test-only `test-clock` feature admits loopback and plaintext forwarding
+  next hops, and lets the forwarding client honour
+  `danger_accept_invalid_certs`. A release build of the `mediator` binary with it enabled (for
+  example a `cargo build --release --workspace`, which unifies the test
+  fixture's features) now fails to compile, and a `mediator` binary built
+  with it in any profile refuses to start. The library is unchanged: the
+  in-process test fixture is the feature's only user.
+- `mediator-common` exposes `TEST_CLOCK`, true when the feature is compiled in.
+
+### Security — `mediator-common` requires `affinidi-net-guard` 0.1.3
+
+- `affinidi-net-guard` 0.1.3 never lets an allowed range reach the
+  cloud-metadata addresses outside link-local: `100.100.100.200`,
+  `192.0.0.192` and `fd00:ec2::254`. The forwarding egress allow-list
+  (`processors.forwarding.egress_allowed_cidrs`) already refuses a range that
+  covers one of them. This adds the same rule one layer down, in the guard
+  itself, including for a `ForwardingConfig` built in code. The requirement
+  floor moves from 0.1.1 to 0.1.3.
+
+### Security — attacker-supplied values are escaped in logs
+
+- The forward next-hop resolution error and remote endpoint, and the message
+  id and type in the non-conformant-layering warning, are logged as Debug
+  fields (DEBUG next-hop lines show the next hop the same way). Control
+  characters are escaped, so a crafted value cannot forge log lines
+  (CWE-117).
+
+### Security — Logs name a customer by DID hash, not raw DID
+
+- INFO, WARN and ERROR lines no longer carry a customer's raw DID; they log
+  its DID hash (the SHA-256 the mediator keys accounts by) instead. This
+  covers trust-ping, Discover Features and Message Pickup requests, the
+  `explicit_allow` login refusal, message store failures, DIDComm v1
+  mediation and keylist refusals (the routing key too, as `verkey_hash`:
+  a did:key is derived from it), did:scid source record warnings, refused
+  Trust Tasks (both `enforce` and `warn`), non-conformant
+  envelope warnings, sender/session and authentication mismatches, DID
+  resolve and pack failures, refused or unroutable next hops (DIDComm and
+  TSP), TSP remote forwarding, mux notices and events that couldn't be
+  packed or sealed, relay and TSP WebSocket refusals, Trust Task error
+  answers, WebSocket reconnect-churn warnings, and unsent forwarding
+  problem reports (including their pack failures).
+- What a client is told is unchanged: problem reports still name the DIDs
+  the client sent.
+- `MediatorError::log_text()` gives the line a log should show: for a
+  problem report its log message, not the interpolated report whose args
+  can carry raw DIDs; for a `DIDError` the DID's hash, in its field and in
+  the reason.
+- The operator's own DIDs from configuration (mediator, VTA, admin, blocked
+  forwarding DIDs) and peer mediator DIDs are still logged in full. DEBUG
+  lines are unchanged.
+- Log queries or alerts that match on these lines need updating: structured
+  fields were renamed (`did` → `did_hash`, `sender` → `sender_hash`,
+  `recipient` → `recipient_hash`, `previous_owner` → `previous_owner_hash`,
+  `next` → `next_hash`, `verkey` → `verkey_hash`).
 
 ## 0.60.0 (release/0.60)
 
