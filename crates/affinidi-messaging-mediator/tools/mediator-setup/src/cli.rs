@@ -8,6 +8,7 @@ use clap::{Parser, ValueEnum};
 #[derive(Parser, Default)]
 #[command(
     name = "mediator-setup",
+    version,
     about = "Interactive setup wizard for Affinidi Messaging Mediator",
     long_about = "Interactive setup wizard for Affinidi Messaging Mediator.\n\n\
         Run with no arguments on a terminal for the interactive wizard. For \
@@ -403,6 +404,23 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad:?} should be rejected");
         }
         assert!(parse(&["--from", "r.toml", "--bundle", "b", "--digest", "ab"]).is_ok());
+    }
+
+    #[test]
+    fn version_flag_prints_the_crate_version() {
+        for flag in ["--version", "-V"] {
+            let err = match parse(&[flag]) {
+                Ok(_) => panic!("{flag} should short-circuit parsing"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(
+                err.to_string().trim(),
+                format!("mediator-setup {}", env!("CARGO_PKG_VERSION"))
+            );
+        }
+        // No arguments is still the interactive wizard, not an error.
+        assert!(parse(&[]).is_ok());
     }
 
     #[test]
