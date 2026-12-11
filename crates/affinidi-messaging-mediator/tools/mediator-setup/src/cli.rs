@@ -71,7 +71,7 @@ pub struct Args {
     /// mandatory Ed25519 (signing) + X25519 (key-agreement) pair.
     /// Repeatable: `--key-suite p256`. Counterparties that can't speak
     /// Curve25519 (JOSE-first stacks, hardware wallets, ES256 issuers) need
-    /// these. Applies to the locally-generated did:peer / did:webvh methods;
+    /// these; `ml-kem-768` opts in to hybrid post-quantum DIDComm. Applies to the locally-generated did:peer / did:webvh methods;
     /// VTA-managed DIDs take their key set from the VTA's template. Recipe
     /// key: `identity.extra_key_suites`.
     #[arg(long, value_enum, value_name = "SUITE")]
@@ -275,15 +275,22 @@ pub enum DidMethod {
 }
 
 /// Optional extra key suites layered on top of the always-present Ed25519 +
-/// X25519 mediator identity keys. Each suite contributes a signing key plus a
-/// key-agreement key so the mediator can both authenticate and receive
-/// authcrypt traffic on that curve family.
+/// X25519 mediator identity keys. A curve suite contributes a signing key plus
+/// a key-agreement key so the mediator can both authenticate and receive
+/// authcrypt traffic on that curve family; `ml-kem-768` contributes a
+/// key-agreement key only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum KeySuite {
     /// NIST P-256 — ES256 signing + ECDH-ES (P-256) key agreement.
     P256,
     /// secp256k1 — ES256K signing + ECDH-ES (secp256k1) key agreement.
     Secp256k1,
+    /// ML-KEM-768 — opts the mediator in to hybrid post-quantum DIDComm: an
+    /// ML-KEM-768 key-agreement key plus the `didcomm/v2;env=pq-hybrid`
+    /// accept profile. did:webvh only; the mediator must be built with its
+    /// `post-quantum` feature (the default).
+    #[value(name = "ml-kem-768")]
+    MlKem768,
 }
 
 impl std::fmt::Display for KeySuite {
@@ -291,6 +298,7 @@ impl std::fmt::Display for KeySuite {
         match self {
             Self::P256 => write!(f, "p256"),
             Self::Secp256k1 => write!(f, "secp256k1"),
+            Self::MlKem768 => write!(f, "ml-kem-768"),
         }
     }
 }
