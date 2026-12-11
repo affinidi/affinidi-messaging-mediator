@@ -579,7 +579,9 @@ pickup_round_robin = "true"
 ### Maximum message size in bytes (1MB).
 ### Scale: raise for large-payload workloads; must be at least 1 and no more
 ### than http_size and ws_size (startup fails otherwise); higher = more memory
-### per message and per queued copy.
+### per message and per queued copy. Keep it well above 64 KiB: an ML-DSA-87
+### signed message can be about 23 KiB before its body (30 KiB inside an
+### encrypted envelope).
 message_size = "1048576"
 
 ### Env: LIMIT_QUEUED_SEND_MESSAGES_PER_PEER

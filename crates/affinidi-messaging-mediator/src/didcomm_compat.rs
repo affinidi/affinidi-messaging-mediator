@@ -24,6 +24,8 @@ use affinidi_did_common::{
     verification_method::{VerificationMethod, VerificationRelationship},
 };
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+#[cfg(feature = "post-quantum")]
+use affinidi_messaging_didcomm::jws::verify::{MlDsaParameterSet, verify_ml_dsa_bound};
 use affinidi_messaging_didcomm::{
     jwe::{
         decrypt::{DecryptedJwe, SenderKey, decrypt_bound},
@@ -432,9 +434,10 @@ async fn recurse_decrypted_plaintext<S: SecretsResolver>(
 
     if value.get("payload").is_some() && value.get("signatures").is_some() {
         // Nested JWS: sign-then-encrypt. Verify the inner signature with the
-        // signer's resolved key (Ed25519/EdDSA, P-256/ES256, or
-        // secp256k1/ES256K) and attribute non-repudiation. Never trust the
-        // kid without verifying — a bad signature must error.
+        // signer's resolved key (Ed25519/EdDSA, P-256/ES256, secp256k1/ES256K,
+        // or ML-DSA-44/65/87 with the `post-quantum` feature) and attribute
+        // non-repudiation. Never trust the kid without verifying — a bad
+        // signature must error.
         let jws_str = std::str::from_utf8(plaintext)
             .map_err(|e| format!("Inner JWS is not valid UTF-8: {e}"))?;
         layers.push(CryptoLayer::Sign);
@@ -652,11 +655,31 @@ fn extract_jws_alg(jws: &serde_json::Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Verify an inner/top-level JWS, dispatching on the JOSE `alg`:
-/// `EdDSA`/`Ed25519` (Ed25519), `ES256` (P-256), or `ES256K` (secp256k1).
-/// Resolves the signer's verification key from their DID document and
-/// verifies the signature. Any other `alg` (including a missing/undecodable
-/// one) is rejected rather than assumed.
+/// Whether `alg` is one this mediator verifies a JWS under: `EdDSA` /
+/// `Ed25519`, `ES256`, `ES256K`, and, with the `post-quantum` feature, the
+/// RFC 9964 ML-DSA `alg`s. Checked before the signer's DID is resolved, so an
+/// unknown `alg` (`none` included) costs no resolution.
+fn is_verifiable_jws_alg(alg: &str) -> bool {
+    if matches!(alg, "EdDSA" | "Ed25519" | "ES256" | "ES256K") {
+        return true;
+    }
+    #[cfg(feature = "post-quantum")]
+    if MlDsaParameterSet::from_alg(alg).is_some() {
+        return true;
+    }
+    false
+}
+
+/// Verify an inner/top-level JWS under the signer's key, resolved from their
+/// DID document.
+///
+/// An ML-DSA key (Multikey `0x1210`–`0x1212`, or an RFC 9964 AKP JWK) fixes
+/// the parameter set itself: the header `alg` is only checked against it, so a
+/// header cannot choose the algorithm a key is verified under. A classical key
+/// is verified under the `alg` it was resolved for: `EdDSA`/`Ed25519`
+/// (Ed25519), `ES256` (P-256) or `ES256K` (secp256k1), and the key must be of
+/// that family. Any other `alg`, including `none` and a missing or
+/// undecodable one, is rejected before anything is resolved.
 async fn verify_inner_jws(
     jws_str: &str,
     alg: &str,
@@ -664,45 +687,71 @@ async fn verify_inner_jws(
     signer_kid: &str,
     did_resolver: &DIDCacheClient,
 ) -> Result<VerifiedJws, String> {
+    if !is_verifiable_jws_alg(alg) {
+        return Err(format!(
+            "Unsupported JWS signature algorithm {alg:?} (expected {SUPPORTED_JWS_ALGS})"
+        ));
+    }
+    let vm = resolve_authentication_vm(signer_did, Some(signer_kid), did_resolver).await;
+
+    #[cfg(feature = "post-quantum")]
+    {
+        if let Some((parameter_set, public_key)) = vm.as_ref().and_then(ml_dsa_verification_key) {
+            return verify_ml_dsa_bound(jws_str, signer_kid, parameter_set, &public_key)
+                .map_err(|e| e.to_string());
+        }
+        if MlDsaParameterSet::from_alg(alg).is_some() {
+            return Err(format!(
+                "JWS alg {alg:?} names ML-DSA, but the verification key resolved for signer \
+                 {signer_kid} is not an ML-DSA key"
+            ));
+        }
+    }
+
     match alg {
         // `EdDSA` is the polymorphic JOSE alg (RFC 8037); `Ed25519` is its
         // fully-specified equivalent (draft-ietf-jose-fully-specified-algorithms).
         // Both denote Ed25519 signatures here.
         "EdDSA" | "Ed25519" => {
-            let pubkey =
-                resolve_did_ed25519_verification(signer_did, Some(signer_kid), did_resolver)
-                    .await
-                    .ok_or_else(|| {
-                        format!(
-                            "Could not resolve Ed25519 verification key for signer {signer_kid}"
-                        )
-                    })?;
+            let pubkey = vm
+                .as_ref()
+                .and_then(ed25519_verification_key)
+                .ok_or_else(|| {
+                    format!("Could not resolve Ed25519 verification key for signer {signer_kid}")
+                })?;
             verify_signed_by(jws_str, signer_kid, VerifyKey::Ed25519(pubkey))
         }
         "ES256" => {
-            let pubkey = resolve_did_p256_verification(signer_did, Some(signer_kid), did_resolver)
-                .await
+            let pubkey = vm
+                .as_ref()
+                .and_then(|vm| ecdsa_verification_key(vm, affinidi_encoding::P256_PUB, "P-256"))
                 .ok_or_else(|| {
                     format!("Could not resolve P-256 verification key for signer {signer_kid}")
                 })?;
             verify_signed_by(jws_str, signer_kid, VerifyKey::P256(pubkey))
         }
         "ES256K" => {
-            let pubkey =
-                resolve_did_secp256k1_verification(signer_did, Some(signer_kid), did_resolver)
-                    .await
-                    .ok_or_else(|| {
-                        format!(
-                            "Could not resolve secp256k1 verification key for signer {signer_kid}"
-                        )
-                    })?;
+            let pubkey = vm
+                .as_ref()
+                .and_then(|vm| {
+                    ecdsa_verification_key(vm, affinidi_encoding::SECP256K1_PUB, "secp256k1")
+                })
+                .ok_or_else(|| {
+                    format!("Could not resolve secp256k1 verification key for signer {signer_kid}")
+                })?;
             verify_signed_by(jws_str, signer_kid, VerifyKey::Secp256k1(pubkey))
         }
         other => Err(format!(
-            "Unsupported JWS signature algorithm {other:?} (expected EdDSA/Ed25519, ES256, or ES256K)"
+            "Unsupported JWS signature algorithm {other:?} (expected {SUPPORTED_JWS_ALGS})"
         )),
     }
 }
+
+/// The `alg`s [`verify_inner_jws`] accepts, for its refusal message.
+#[cfg(feature = "post-quantum")]
+const SUPPORTED_JWS_ALGS: &str = "EdDSA/Ed25519, ES256, ES256K, ML-DSA-44, ML-DSA-65 or ML-DSA-87";
+#[cfg(not(feature = "post-quantum"))]
+const SUPPORTED_JWS_ALGS: &str = "EdDSA/Ed25519, ES256, or ES256K";
 
 /// Verify the signature by `signer_kid` under the key resolved for it; the
 /// reported signer is `signer_kid`.
@@ -766,8 +815,8 @@ pub async fn unpack<S: SecretsResolver>(
     envelope.unpack(did_resolver, secrets_resolver).await
 }
 
-/// Unpack a top-level (unencrypted) JWS. Resolves the signer's Ed25519 key,
-/// verifies the signature, and records `sign_from` — without this the message
+/// Unpack a top-level (unencrypted) JWS. Resolves the signer's key, verifies
+/// the signature ([`verify_inner_jws`]), and records `sign_from` — without this the message
 /// is sender-authenticated but `sign_from` stays `None`, so the inbound
 /// anonymous-envelope check wrongly rejects it.
 async fn unpack_jws(
@@ -825,17 +874,11 @@ async fn resolve_authentication_vm(
     doc.doc.get_verification_method(&kid).cloned()
 }
 
-/// Resolve a DID's Ed25519 verification (signing) public key as raw 32 bytes.
+/// A verification method's Ed25519 public key as raw 32 bytes.
 ///
 /// Supports `publicKeyMultibase` (multikey, `ed25519-pub` codec) and
 /// `publicKeyJwk` (`OKP`/`Ed25519`).
-async fn resolve_did_ed25519_verification(
-    did: &str,
-    prefer_kid: Option<&str>,
-    did_resolver: &DIDCacheClient,
-) -> Option<[u8; 32]> {
-    let vm = resolve_authentication_vm(did, prefer_kid, did_resolver).await?;
-
+fn ed25519_verification_key(vm: &VerificationMethod) -> Option<[u8; 32]> {
     if let Some(multibase_value) = vm.property_set.get("publicKeyMultibase")
         && let Some(multibase_str) = multibase_value.as_str()
         && let Ok((codec, key_bytes)) = affinidi_encoding::decode_multikey_with_codec(multibase_str)
@@ -858,21 +901,17 @@ async fn resolve_did_ed25519_verification(
     None
 }
 
-/// Resolve a DID's ECDSA verification (signing) public key as SEC1 bytes,
-/// shared by the ES256 (P-256) and ES256K (secp256k1) paths — the curves
-/// differ only in multicodec and JOSE `crv` name.
+/// A verification method's ECDSA public key as SEC1 bytes, shared by the
+/// ES256 (P-256) and ES256K (secp256k1) paths — the curves differ only in
+/// multicodec and JOSE `crv` name.
 ///
 /// Supports `publicKeyMultibase` (multikey, `multicodec` — compressed SEC1)
 /// and `publicKeyJwk` (`EC`/`jose_crv` — assembled into uncompressed SEC1).
-async fn resolve_did_ecdsa_verification(
-    did: &str,
-    prefer_kid: Option<&str>,
-    did_resolver: &DIDCacheClient,
+fn ecdsa_verification_key(
+    vm: &VerificationMethod,
     multicodec: u64,
     jose_crv: &str,
 ) -> Option<Vec<u8>> {
-    let vm = resolve_authentication_vm(did, prefer_kid, did_resolver).await?;
-
     if let Some(multibase_value) = vm.property_set.get("publicKeyMultibase")
         && let Some(multibase_str) = multibase_value.as_str()
         && let Ok((codec, key_bytes)) = affinidi_encoding::decode_multikey_with_codec(multibase_str)
@@ -903,38 +942,18 @@ async fn resolve_did_ecdsa_verification(
     None
 }
 
-/// Resolve a DID's ECDSA P-256 verification (signing) public key as SEC1
-/// bytes (JWS `alg: ES256`).
-async fn resolve_did_p256_verification(
-    did: &str,
-    prefer_kid: Option<&str>,
-    did_resolver: &DIDCacheClient,
-) -> Option<Vec<u8>> {
-    resolve_did_ecdsa_verification(
-        did,
-        prefer_kid,
-        did_resolver,
-        affinidi_encoding::P256_PUB,
-        "P-256",
-    )
-    .await
-}
-
-/// Resolve a DID's ECDSA secp256k1 verification (signing) public key as SEC1
-/// bytes (JWS `alg: ES256K`).
-async fn resolve_did_secp256k1_verification(
-    did: &str,
-    prefer_kid: Option<&str>,
-    did_resolver: &DIDCacheClient,
-) -> Option<Vec<u8>> {
-    resolve_did_ecdsa_verification(
-        did,
-        prefer_kid,
-        did_resolver,
-        affinidi_encoding::SECP256K1_PUB,
-        "secp256k1",
-    )
-    .await
+/// A verification method's ML-DSA public key and its parameter set, or `None`
+/// when the method holds no ML-DSA key.
+///
+/// The parameter set is the key's own: the Multikey multicodec (`0x1210`
+/// ML-DSA-44, `0x1211` ML-DSA-65, `0x1212` ML-DSA-87) or the RFC 9964 AKP
+/// JWK's `alg`. `decode_public_key` checks the key is that set's length and
+/// refuses an AKP JWK carrying `priv`.
+#[cfg(feature = "post-quantum")]
+fn ml_dsa_verification_key(vm: &VerificationMethod) -> Option<(MlDsaParameterSet, Vec<u8>)> {
+    let (codec, public_key) = vm.decode_public_key().ok()?;
+    let parameter_set = MlDsaParameterSet::from_public_codec(codec)?;
+    (public_key.len() == parameter_set.public_key_len()).then_some((parameter_set, public_key))
 }
 
 /// Resolve the sender's key-agreement public key named by `skid` (a full DID
@@ -2316,6 +2335,338 @@ mod tests {
             .await;
             let err = unpack(&packed, &resolver, &secrets).await.unwrap_err();
             assert!(err.contains("is not a key of the recipient"), "{err}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // ML-DSA (FIPS 204) signed DIDComm messages from a client DID: the
+    // parameter set is the resolved key's, never the JWS header's
+    // (RFC 9964 `alg`s ML-DSA-44 / -65 / -87).
+    // ---------------------------------------------------------------------
+
+    #[cfg(feature = "post-quantum")]
+    mod ml_dsa_jws {
+        use super::*;
+        use affinidi_messaging_didcomm::jws::sign::sign_ml_dsa;
+
+        const PAYLOAD: &[u8] = br#"{"id":"1","type":"https://didcomm.org/test/1.0/msg","body":{}}"#;
+
+        /// A client's ML-DSA key pair, from a fixed seed.
+        struct Signer {
+            set: MlDsaParameterSet,
+            seed: [u8; 32],
+            public: Vec<u8>,
+        }
+
+        fn signer(set: MlDsaParameterSet, seed_byte: u8) -> Signer {
+            let seed = [seed_byte; 32];
+            let public = set.generate(Some(&seed)).public_bytes.clone();
+            assert_eq!(public.len(), set.public_key_len());
+            Signer { set, seed, public }
+        }
+
+        /// A `did:example` document whose one authentication key is `vm`.
+        fn doc_with(did: &str, vm: serde_json::Value) -> serde_json::Value {
+            let kid = vm["id"].as_str().unwrap().to_string();
+            json!({
+                "id": did,
+                "verificationMethod": [vm],
+                "authentication": [kid],
+            })
+        }
+
+        /// The key as a Multikey verification method (`0x1210`-`0x1212`).
+        fn multikey_vm(kid: &str, did: &str, s: &Signer) -> serde_json::Value {
+            json!({
+                "id": kid,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase":
+                    affinidi_encoding::encode_multikey(s.set.public_codec(), &s.public),
+            })
+        }
+
+        /// The key as an RFC 9964 AKP JWK verification method.
+        fn akp_vm(kid: &str, did: &str, s: &Signer) -> serde_json::Value {
+            let jwk = affinidi_crypto::ml_dsa::public_jwk(s.set, &s.public).unwrap();
+            json!({
+                "id": kid,
+                "type": "JsonWebKey",
+                "controller": did,
+                "publicKeyJwk": serde_json::to_value(&jwk).unwrap(),
+            })
+        }
+
+        /// A JWS over `payload` whose protected header names `alg`, signed by
+        /// `s` whatever `alg` says, so a header that lies can be built.
+        fn jws_with_alg(payload: &[u8], kid: &str, alg: &str, s: &Signer) -> String {
+            let protected = protected_b64(&json!({
+                "typ": "application/didcomm-signed+json",
+                "alg": alg,
+                "kid": kid,
+            }));
+            let payload_b64 = BASE64_URL_SAFE_NO_PAD.encode(payload);
+            let signing_input = format!("{protected}.{payload_b64}");
+            let signature = s.set.sign(&s.seed, signing_input.as_bytes()).unwrap();
+            json!({
+                "payload": payload_b64,
+                "signatures": [{
+                    "protected": protected,
+                    "signature": BASE64_URL_SAFE_NO_PAD.encode(signature),
+                }]
+            })
+            .to_string()
+        }
+
+        fn sets() -> [(MlDsaParameterSet, u8); 3] {
+            [
+                (MlDsaParameterSet::MlDsa44, 0x44),
+                (MlDsaParameterSet::MlDsa65, 0x65),
+                (MlDsaParameterSet::MlDsa87, 0x87),
+            ]
+        }
+
+        #[tokio::test]
+        async fn each_parameter_set_verifies_from_a_multikey() {
+            for (set, seed) in sets() {
+                let s = signer(set, seed);
+                let did = format!("did:example:mldsa-multikey-{seed:x}");
+                let kid = format!("{did}#key-1");
+                let resolver =
+                    example_resolver(&[doc_with(&did, multikey_vm(&kid, &did, &s))]).await;
+                let jws = sign_ml_dsa(PAYLOAD, &kid, set, &s.seed).unwrap();
+
+                let verified = verify_inner_jws(&jws, set.alg(), &did, &kid, &resolver)
+                    .await
+                    .unwrap_or_else(|e| panic!("{set}: {e}"));
+                assert_eq!(verified.payload, PAYLOAD);
+                assert_eq!(verified.signer_kid.as_deref(), Some(kid.as_str()));
+            }
+        }
+
+        #[tokio::test]
+        async fn each_parameter_set_verifies_from_an_akp_jwk() {
+            for (set, seed) in sets() {
+                let s = signer(set, seed);
+                let did = format!("did:example:mldsa-akp-{seed:x}");
+                let kid = format!("{did}#key-1");
+                let resolver = example_resolver(&[doc_with(&did, akp_vm(&kid, &did, &s))]).await;
+                let jws = sign_ml_dsa(PAYLOAD, &kid, set, &s.seed).unwrap();
+
+                let verified = verify_inner_jws(&jws, set.alg(), &did, &kid, &resolver)
+                    .await
+                    .unwrap_or_else(|e| panic!("{set}: {e}"));
+                assert_eq!(verified.payload, PAYLOAD);
+            }
+        }
+
+        /// The header names another parameter set than the key's, or a
+        /// classical `alg`: refused, though the signature itself is the key's.
+        #[tokio::test]
+        async fn a_header_alg_other_than_the_keys_parameter_set_is_refused() {
+            let s = signer(MlDsaParameterSet::MlDsa65, 0x65);
+            let did = "did:example:mldsa-mismatch";
+            let kid = format!("{did}#key-1");
+            let resolver = example_resolver(&[doc_with(did, multikey_vm(&kid, did, &s))]).await;
+
+            for alg in ["ML-DSA-44", "ML-DSA-87", "EdDSA", "ES256"] {
+                let jws = jws_with_alg(PAYLOAD, &kid, alg, &s);
+                let err = verify_inner_jws(&jws, alg, did, &kid, &resolver)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("alg {alg} on an ML-DSA-65 key must be refused"));
+                assert!(err.contains("ML-DSA-65"), "{alg}: {err}");
+            }
+        }
+
+        /// An ML-DSA `alg` against a classical key is refused rather than
+        /// verified under some other key.
+        #[tokio::test]
+        async fn an_ml_dsa_alg_on_an_ed25519_key_is_refused() {
+            let did = "did:example:ed25519-signer";
+            let kid = format!("{did}#key-1");
+            let ed = Secret::generate_ed25519(Some(&kid), Some(&[0x11u8; 32]));
+            let resolver = example_resolver(&[doc_with(
+                did,
+                json!({
+                    "id": &kid,
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": ed.get_public_keymultibase().unwrap(),
+                }),
+            )])
+            .await;
+            let s = signer(MlDsaParameterSet::MlDsa65, 0x66);
+            let jws = sign_ml_dsa(PAYLOAD, &kid, s.set, &s.seed).unwrap();
+
+            let err = verify_inner_jws(&jws, "ML-DSA-65", did, &kid, &resolver)
+                .await
+                .err()
+                .expect("must be refused");
+            assert!(err.contains("not an ML-DSA key"), "{err}");
+        }
+
+        #[tokio::test]
+        async fn a_tampered_message_is_refused() {
+            for (set, seed) in sets() {
+                let s = signer(set, seed);
+                let did = format!("did:example:mldsa-tamper-{seed:x}");
+                let kid = format!("{did}#key-1");
+                let resolver =
+                    example_resolver(&[doc_with(&did, multikey_vm(&kid, &did, &s))]).await;
+                let jws = sign_ml_dsa(PAYLOAD, &kid, set, &s.seed).unwrap();
+
+                // Another payload under the original signature.
+                let mut value: serde_json::Value = serde_json::from_str(&jws).unwrap();
+                value["payload"] =
+                    json!(BASE64_URL_SAFE_NO_PAD.encode(
+                        br#"{"id":"2","type":"https://didcomm.org/test/1.0/msg","body":{}}"#
+                    ));
+                let err = verify_inner_jws(&value.to_string(), set.alg(), &did, &kid, &resolver)
+                    .await
+                    .err()
+                    .expect("must be refused");
+                assert!(err.contains(&set.to_string()), "{set}: {err}");
+
+                // One flipped bit in the signature.
+                let mut value: serde_json::Value = serde_json::from_str(&jws).unwrap();
+                let mut sig = BASE64_URL_SAFE_NO_PAD
+                    .decode(value["signatures"][0]["signature"].as_str().unwrap())
+                    .unwrap();
+                sig[10] ^= 0x01;
+                value["signatures"][0]["signature"] = json!(BASE64_URL_SAFE_NO_PAD.encode(sig));
+                assert!(
+                    verify_inner_jws(&value.to_string(), set.alg(), &did, &kid, &resolver)
+                        .await
+                        .is_err(),
+                    "{set}: a flipped signature bit must not verify"
+                );
+            }
+        }
+
+        /// A key the DID document does not list cannot sign for it.
+        #[tokio::test]
+        async fn a_signature_by_another_key_is_refused() {
+            let listed = signer(MlDsaParameterSet::MlDsa87, 0x87);
+            let rogue = signer(MlDsaParameterSet::MlDsa87, 0x88);
+            let did = "did:example:mldsa-rogue";
+            let kid = format!("{did}#key-1");
+            let resolver =
+                example_resolver(&[doc_with(did, multikey_vm(&kid, did, &listed))]).await;
+            let jws = sign_ml_dsa(PAYLOAD, &kid, rogue.set, &rogue.seed).unwrap();
+
+            assert!(
+                verify_inner_jws(&jws, "ML-DSA-87", did, &kid, &resolver)
+                    .await
+                    .is_err()
+            );
+        }
+
+        /// `alg: none` is refused, with no signature and with one, and before
+        /// the signer's DID is resolved (the resolver here knows no DID).
+        #[tokio::test]
+        async fn alg_none_is_refused() {
+            let s = signer(MlDsaParameterSet::MlDsa65, 0x65);
+            let did = "did:example:unknown";
+            let kid = format!("{did}#key-1");
+            let resolver = example_resolver(&[]).await;
+            let signed = jws_with_alg(PAYLOAD, &kid, "none", &s);
+            let mut unsigned: serde_json::Value = serde_json::from_str(&signed).unwrap();
+            unsigned["signatures"][0]["signature"] = json!("");
+
+            for jws in [signed, unsigned.to_string()] {
+                let err = verify_inner_jws(&jws, "none", did, &kid, &resolver)
+                    .await
+                    .err()
+                    .expect("must be refused");
+                assert!(err.contains("Unsupported JWS signature algorithm"), "{err}");
+            }
+        }
+
+        /// The whole top-level path: `unpack` reads the signer and `alg` from
+        /// the JWS, resolves the key and reports the verified signer.
+        #[tokio::test]
+        async fn unpack_verifies_a_top_level_ml_dsa_jws() {
+            let s = signer(MlDsaParameterSet::MlDsa87, 0x87);
+            let did = "did:example:mldsa-unpack";
+            let kid = format!("{did}#key-1");
+            let resolver = example_resolver(&[doc_with(did, akp_vm(&kid, did, &s))]).await;
+            let payload = json!({
+                "id": "mldsa-1",
+                "type": "https://didcomm.org/test/1.0/msg",
+                "from": did,
+                "body": {},
+            })
+            .to_string();
+            let jws = sign_ml_dsa(payload.as_bytes(), &kid, s.set, &s.seed).unwrap();
+            let secrets = SimpleSecretsResolver::new(&[]).await;
+
+            let (msg, meta) = unpack(&jws, &resolver, &secrets).await.unwrap();
+            assert_eq!(msg.id, "mldsa-1");
+            assert!(meta.non_repudiation);
+            assert_eq!(meta.sign_from.as_deref(), Some(kid.as_str()));
+
+            let lying = jws_with_alg(payload.as_bytes(), &kid, "ML-DSA-65", &s);
+            assert!(unpack(&lying, &resolver, &secrets).await.is_err());
+        }
+
+        /// A DID document listing an ML-DSA-87 key both ways, beside a
+        /// classical one, resolves and each key is read correctly.
+        #[tokio::test]
+        async fn a_large_key_did_document_resolves() {
+            let s = signer(MlDsaParameterSet::MlDsa87, 0x87);
+            let did = "did:example:mldsa-large";
+            let ed = Secret::generate_ed25519(Some("did:example:mldsa-large#ed"), Some(&[1u8; 32]));
+            let doc = json!({
+                "id": did,
+                "verificationMethod": [
+                    multikey_vm(&format!("{did}#mk"), did, &s),
+                    akp_vm(&format!("{did}#jwk"), did, &s),
+                    {
+                        "id": format!("{did}#ed"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": ed.get_public_keymultibase().unwrap(),
+                    },
+                ],
+                "authentication": [format!("{did}#mk"), format!("{did}#jwk"), format!("{did}#ed")],
+            });
+            assert!(doc.to_string().len() > 6000);
+            let resolver = example_resolver(&[doc]).await;
+
+            for fragment in ["mk", "jwk"] {
+                let kid = format!("{did}#{fragment}");
+                let vm = resolve_authentication_vm(did, Some(&kid), &resolver)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ml_dsa_verification_key(&vm),
+                    Some((MlDsaParameterSet::MlDsa87, s.public.clone())),
+                    "{fragment}"
+                );
+            }
+            let vm = resolve_authentication_vm(did, Some(&format!("{did}#ed")), &resolver)
+                .await
+                .unwrap();
+            assert!(ml_dsa_verification_key(&vm).is_none());
+            assert!(ed25519_verification_key(&vm).is_some());
+        }
+
+        /// An ML-DSA-87 signed message, its signer's kid as long as a `did:key`
+        /// holding the key would make it, is well inside the default 1 MiB
+        /// `message_size`, and nested in an encrypted envelope too (about 23
+        /// KiB and 30 KiB).
+        #[test]
+        fn an_ml_dsa_87_signed_message_fits_the_default_message_size() {
+            let s = signer(MlDsaParameterSet::MlDsa87, 0x87);
+            let multikey = affinidi_encoding::encode_multikey(s.set.public_codec(), &s.public);
+            let kid = format!("did:key:{multikey}#{multikey}");
+            let jws = sign_ml_dsa(PAYLOAD, &kid, s.set, &s.seed).unwrap();
+            // Base64url of the JWS again, as an encrypted envelope would carry it.
+            let nested = BASE64_URL_SAFE_NO_PAD.encode(&jws).len();
+            assert!(jws.len() < 24 * 1024, "{}", jws.len());
+            assert!(nested < 32 * 1024, "{nested}");
+            assert!(nested < affinidi_messaging_mediator_config::defaults::limits::MESSAGE_SIZE);
         }
     }
 }
