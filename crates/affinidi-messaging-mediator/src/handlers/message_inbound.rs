@@ -60,6 +60,12 @@ pub(crate) fn looks_like_tsp_bytes(bytes: &[u8]) -> bool {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RecipientHeader {
     pub kid: String,
+    /// Hybrid post-quantum envelopes only. Dropping either leaves an envelope
+    /// nobody can open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ek: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -372,6 +378,8 @@ mod tests {
             recipients: vec![Recipient {
                 header: RecipientHeader {
                     kid: "did:example:bob#key-1".to_string(),
+                    pq_kid: None,
+                    ek: None,
                 },
                 encrypted_key: "encrypted-key-value".to_string(),
             }],
@@ -415,11 +423,25 @@ mod tests {
 
     /// `InboundMessage` round-trips through serde without altering field order,
     /// so re-serialisation is idempotent (a second store of the same message is
-    /// deduplicated by id).
+    /// deduplicated by id). A hybrid envelope keeps its `pq_kid` and `ek`; a
+    /// classical one gains neither.
     #[test]
     fn inbound_message_serialisation_is_idempotent() {
-        let s = serde_json::to_string(&sample()).unwrap();
-        let back: InboundMessage = serde_json::from_str(&s).unwrap();
-        assert_eq!(serde_json::to_string(&back).unwrap(), s);
+        let mut hybrid = sample();
+        hybrid.recipients[0].header.pq_kid = Some("did:example:bob#key-6".to_string());
+        hybrid.recipients[0].header.ek = Some("ml-kem-ciphertext".to_string());
+
+        for (msg, is_hybrid) in [(sample(), false), (hybrid, true)] {
+            let s = serde_json::to_string(&msg).unwrap();
+            let back: InboundMessage = serde_json::from_str(&s).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), s);
+            let header = serde_json::to_value(&back.recipients[0].header).unwrap();
+            let expected = if is_hybrid {
+                serde_json::json!({ "kid": "did:example:bob#key-1", "pq_kid": "did:example:bob#key-6", "ek": "ml-kem-ciphertext" })
+            } else {
+                serde_json::json!({ "kid": "did:example:bob#key-1" })
+            };
+            assert_eq!(header, expected);
+        }
     }
 }
