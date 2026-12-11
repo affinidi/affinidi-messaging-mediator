@@ -291,7 +291,7 @@ pub async fn generate_did_webvh_as(
     // ── Opt-in extra key suites ────────────────────────────────────
     // Each requested suite contributes a signing key (`#key-2`) + a
     // key-agreement key (`#key-3`) advertised through the template's
-    // optional P-256 slots. Only P-256 is supported today. When no suite
+    // optional P-256 slots. When no suite
     // is requested the slots stay pruned, so the default document is
     // byte-identical to before.
     let include_p256 = key_suites.contains(&KeySuite::P256);
@@ -539,18 +539,9 @@ fn inject_secp256k1_vms(
     signing_mb: &str,
     key_agreement_mb: &str,
 ) -> anyhow::Result<()> {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
-    let obj = did_document
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Rendered DID document is not a JSON object"))?;
-
-    let vms = obj
-        .get_mut("verificationMethod")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Rendered DID document has no `verificationMethod` array")
-        })?;
+    let vms = doc_array(did_document, "verificationMethod")?;
     vms.push(json!({
         "id": "{DID}#key-4",
         "type": "Multikey",
@@ -569,14 +560,31 @@ fn inject_secp256k1_vms(
         ("assertionMethod", "{DID}#key-4"),
         ("keyAgreement", "{DID}#key-5"),
     ] {
-        let arr = obj
-            .get_mut(field)
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| anyhow::anyhow!("Rendered DID document has no `{field}` array"))?;
-        arr.push(Value::String(kid.to_string()));
+        doc_array(did_document, field)?.push(json!(kid));
     }
 
     Ok(())
+}
+
+/// The array `field` of a rendered DID document.
+fn doc_array<'a>(
+    did_document: &'a mut serde_json::Value,
+    field: &str,
+) -> anyhow::Result<&'a mut Vec<serde_json::Value>> {
+    did_document
+        .get_mut(field)
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("Rendered DID document has no `{field}` array"))
+}
+
+/// Whether a service's `type` (a string or an array of strings) is `want`.
+fn service_type_is(svc: &serde_json::Value, want: &str) -> bool {
+    use serde_json::Value;
+    svc.get("type").is_some_and(|t| match t {
+        Value::String(s) => s == want,
+        Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(want)),
+        _ => false,
+    })
 }
 
 /// Opt a rendered (pre-SCID) mediator DID document in to hybrid post-quantum
@@ -589,35 +597,17 @@ fn opt_in_to_pq_hybrid(
 ) -> anyhow::Result<()> {
     use serde_json::{Value, json};
 
-    let missing = |what: &str| anyhow::anyhow!("Rendered DID document has no {what}");
-    did_document
-        .get_mut("verificationMethod")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| missing("`verificationMethod` array"))?
-        .push(json!({
-            "id": "{DID}#key-6",
-            "type": "Multikey",
-            "controller": "{DID}",
-            "publicKeyMultibase": key_agreement_mb,
-        }));
-    did_document
-        .get_mut("keyAgreement")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| missing("`keyAgreement` array"))?
-        .push(json!("{DID}#key-6"));
+    doc_array(did_document, "verificationMethod")?.push(json!({
+        "id": "{DID}#key-6",
+        "type": "Multikey",
+        "controller": "{DID}",
+        "publicKeyMultibase": key_agreement_mb,
+    }));
+    doc_array(did_document, "keyAgreement")?.push(json!("{DID}#key-6"));
 
-    let accepts: Vec<&mut Vec<Value>> = did_document
-        .get_mut("service")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| missing("`service` array"))?
+    let accepts: Vec<&mut Vec<Value>> = doc_array(did_document, "service")?
         .iter_mut()
-        .filter(|svc| {
-            let ty = &svc["type"];
-            ty == "DIDCommMessaging"
-                || ty
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|t| t == "DIDCommMessaging"))
-        })
+        .filter(|svc| service_type_is(svc, "DIDCommMessaging"))
         .filter_map(|svc| svc.get_mut("serviceEndpoint"))
         .flat_map(|ep| match ep {
             Value::Array(endpoints) => endpoints.iter_mut().collect::<Vec<_>>(),
@@ -627,7 +617,9 @@ fn opt_in_to_pq_hybrid(
         .collect();
     // No `accept` to extend would leave the key advertised but never used.
     if accepts.is_empty() {
-        return Err(missing("DIDCommMessaging endpoint with an `accept` list"));
+        anyhow::bail!(
+            "Rendered DID document has no DIDCommMessaging endpoint with an `accept` list"
+        );
     }
     for accept in accepts {
         accept.insert(0, json!("didcomm/v2;env=pq-hybrid"));
@@ -650,18 +642,7 @@ fn opt_in_to_pq_hybrid(
 fn augment_webvh_doc_with_tsp_service(did_document: &mut serde_json::Value) -> anyhow::Result<()> {
     use serde_json::Value;
 
-    let service_type_is = |svc: &Value, want: &str| {
-        svc.get("type").is_some_and(|t| match t {
-            Value::String(s) => s == want,
-            Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(want)),
-            _ => false,
-        })
-    };
-
-    let services = did_document
-        .get_mut("service")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| anyhow::anyhow!("Rendered DID document has no `service` array"))?;
+    let services = doc_array(did_document, "service")?;
 
     // Already advertised (e.g. a forked template) — leave it be.
     if services
