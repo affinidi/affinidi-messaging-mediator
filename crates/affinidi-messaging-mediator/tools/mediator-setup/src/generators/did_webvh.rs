@@ -335,6 +335,12 @@ pub async fn generate_did_webvh_as(
             None
         };
 
+    // ML-KEM-768 key-agreement key (`#key-6`), injected after templating
+    // like secp256k1. It has no signing half.
+    let mut ml_kem = key_suites
+        .contains(&KeySuite::MlKem768)
+        .then(|| Secret::generate_ml_kem_768(None, None));
+
     // ── Render the DID document ────────────────────────────────────
     // Opt-in P-256 verification methods. The objects keep the `{DID}`
     // sentinel — didwebvh-rs resolves it across the whole document after SCID
@@ -403,6 +409,12 @@ pub async fn generate_did_webvh_as(
             anyhow::anyhow!("Failed to get secp256k1 key-agreement public key: {e}")
         })?;
         inject_secp256k1_vms(&mut did_document, &k1_sign_mb, &k1_ka_mb)?;
+    }
+    if let Some(ml_kem) = ml_kem.as_ref() {
+        let ml_kem_mb = ml_kem
+            .get_public_keymultibase()
+            .map_err(|e| anyhow::anyhow!("Failed to get ML-KEM-768 public key: {e}"))?;
+        opt_in_to_pq_hybrid(&mut did_document, &ml_kem_mb)?;
     }
 
     // ── Authorization + pre-rotation ───────────────────────────────
@@ -484,6 +496,10 @@ pub async fn generate_did_webvh_as(
         k1_ka.id = format!("{final_did}#key-5");
         secrets.push(k1_ka);
     }
+    if let Some(mut ml_kem) = ml_kem.take() {
+        ml_kem.id = format!("{final_did}#key-6");
+        secrets.push(ml_kem);
+    }
 
     let did_doc = serde_json::to_string(result.log_entry())?;
 
@@ -560,6 +576,62 @@ fn inject_secp256k1_vms(
         arr.push(Value::String(kid.to_string()));
     }
 
+    Ok(())
+}
+
+/// Opt a rendered (pre-SCID) mediator DID document in to hybrid post-quantum
+/// DIDComm: an ML-KEM-768 key (`#key-6`) under `keyAgreement`, and the
+/// `didcomm/v2;env=pq-hybrid` profile first in every `DIDCommMessaging`
+/// endpoint's `accept`. Senders need both to use the hybrid envelope.
+fn opt_in_to_pq_hybrid(
+    did_document: &mut serde_json::Value,
+    key_agreement_mb: &str,
+) -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+
+    let missing = |what: &str| anyhow::anyhow!("Rendered DID document has no {what}");
+    did_document
+        .get_mut("verificationMethod")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| missing("`verificationMethod` array"))?
+        .push(json!({
+            "id": "{DID}#key-6",
+            "type": "Multikey",
+            "controller": "{DID}",
+            "publicKeyMultibase": key_agreement_mb,
+        }));
+    did_document
+        .get_mut("keyAgreement")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| missing("`keyAgreement` array"))?
+        .push(json!("{DID}#key-6"));
+
+    let accepts: Vec<&mut Vec<Value>> = did_document
+        .get_mut("service")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| missing("`service` array"))?
+        .iter_mut()
+        .filter(|svc| {
+            let ty = &svc["type"];
+            ty == "DIDCommMessaging"
+                || ty
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|t| t == "DIDCommMessaging"))
+        })
+        .filter_map(|svc| svc.get_mut("serviceEndpoint"))
+        .flat_map(|ep| match ep {
+            Value::Array(endpoints) => endpoints.iter_mut().collect::<Vec<_>>(),
+            endpoint => vec![endpoint],
+        })
+        .filter_map(|endpoint| endpoint.get_mut("accept").and_then(Value::as_array_mut))
+        .collect();
+    // No `accept` to extend would leave the key advertised but never used.
+    if accepts.is_empty() {
+        return Err(missing("DIDCommMessaging endpoint with an `accept` list"));
+    }
+    for accept in accepts {
+        accept.insert(0, json!("didcomm/v2;env=pq-hybrid"));
+    }
     Ok(())
 }
 
@@ -1099,6 +1171,39 @@ mod tests {
         assert!(vms[2]["id"].as_str().unwrap().ends_with("#key-4"));
         assert!(vms[3]["id"].as_str().unwrap().ends_with("#key-5"));
         assert!(!result.did_doc.contains("{DID}"));
+    }
+
+    /// The check a sender runs before it packs a hybrid envelope
+    /// (`recipient_pq_key`) finds the key only with the suite, and the stored
+    /// secret is the one that key id names.
+    #[tokio::test]
+    async fn ml_kem_suite_opts_in_to_pq_hybrid() {
+        use affinidi_did_common::{DocumentExt, key_negotiation::recipient_pq_key};
+        use affinidi_secrets_resolver::secrets::KeyType;
+
+        for (suites, opted_in) in [(&[][..], false), (&[KeySuite::MlKem768][..], true)] {
+            let result = generate_did_webvh(
+                "https://mediator.example.com",
+                "https://mediator.example.com/mediator/v1",
+                suites,
+                false,
+            )
+            .await
+            .unwrap();
+            let entry: Value = serde_json::from_str(&result.did_doc).unwrap();
+            let doc: affinidi_did_common::Document =
+                serde_json::from_value(entry["state"].clone()).unwrap();
+            let pq_kid = recipient_pq_key(&doc, &doc.find_key_agreement(None)).map(|(kid, _)| kid);
+
+            assert_eq!(pq_kid.is_some(), opted_in, "{suites:?}");
+            let ml_kem_secrets: Vec<&str> = result
+                .secrets
+                .iter()
+                .filter(|s| s.get_key_type() == KeyType::MlKem768)
+                .map(|s| s.id.as_str())
+                .collect();
+            assert_eq!(ml_kem_secrets, pq_kid.into_iter().collect::<Vec<_>>());
+        }
     }
 
     #[tokio::test]

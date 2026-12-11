@@ -84,7 +84,8 @@ url.workspace = true
 ## Uses did-peer feature for did:peer generation. Does NOT depend on the
 ## mediator crate itself — only writes config files the mediator reads.
 affinidi-tdk = { workspace = true, features = ["did-peer"] }
-affinidi-secrets-resolver.workspace = true
+## `ml-kem`: the ML-KEM-768 key of `--key-suite ml-kem-768`.
+affinidi-secrets-resolver = { workspace = true, features = ["ml-kem"] }
 ## did:key helpers used by the sealed-handoff full-setup path to derive
 ## the `client_did` from the ephemeral Ed25519 pubkey when signing a
 ## VP-framed `provision_integration::BootstrapRequest`. Small, no cycles.
@@ -170,6 +171,8 @@ aws-sdk-ssm = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 
 [dev-dependencies]
+## `post-quantum`: the opt-in check senders run, for the ml-kem-768 suite test.
+affinidi-did-common = { workspace = true, features = ["post-quantum"] }
 ## Test fixtures from `provision_client::test_helpers` (e.g.
 ## `sample_provision_result`) used by exit-recap and main.rs tests.
 ## Additive — `cargo test` unions [dependencies] + [dev-dependencies]
