@@ -106,9 +106,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68de5c67e6ff9f4979b089406dfbf544a6394789ce867c23e8bc445a964ccdb8"
+checksum = "eb32ddc8522ce8026eab35969400479b84f9f2c6bbf6e44533720de379f570f5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -153,9 +153,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7195ef01a5323a7160c82c8feba351ced5cea58c4c5203a86ed38e1dd7e274af"
+checksum = "3468963a97632808dde31ba3ec237fe85b83e5cd157b4554e6a3381df5a5c8f5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -170,14 +170,15 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.2"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f85ba418eb1124217063733bbde775617a126ccc9c0fb0f526dc075e9a67dd6"
+checksum = "4ad5aea333f9b04d7ff1e8e2e356953fa4f4c863f844bd3cd9f34fa710095454"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
  "affinidi-did-web",
  "affinidi-did-webs",
+ "affinidi-encoding",
  "affinidi-task-utils",
  "ahash",
  "base64 0.23.1",
@@ -959,9 +960,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "427fbcd8bcc53893f7edea35918162ec6505e7edceb304b1100db36f82bde7a1"
+checksum = "75529d4297e1166f206c7e20c34a479d118b29eb8dc85407455bf3a0ead5ae13"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -2897,7 +2898,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -7077,7 +7078,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

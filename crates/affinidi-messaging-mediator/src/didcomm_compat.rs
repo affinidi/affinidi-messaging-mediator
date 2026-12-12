@@ -2652,6 +2652,82 @@ mod tests {
             assert!(ed25519_verification_key(&vm).is_some());
         }
 
+        /// A resolver cache with no network and no `did:example` documents:
+        /// what it resolves, it resolves from the DID itself.
+        async fn local_resolver() -> DIDCacheClient {
+            DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .expect("local DID cache client")
+        }
+
+        /// A `did:key` holding an ML-DSA key (1804 to 3552 characters) resolves
+        /// under the default 1000-byte `max_did_size_in_bytes`, and a message
+        /// it signed verifies, through `verify_inner_jws` and the whole `unpack`
+        /// path. Needs the resolver cache's `ml-dsa` feature.
+        #[tokio::test]
+        async fn an_ml_dsa_did_key_signer_resolves_and_verifies() {
+            let resolver = local_resolver().await;
+            let secrets = SimpleSecretsResolver::new(&[]).await;
+            for (set, seed) in sets() {
+                let s = signer(set, seed);
+                let multikey = affinidi_encoding::encode_multikey(s.set.public_codec(), &s.public);
+                let did = format!("did:key:{multikey}");
+                assert!(did.len() > 1000, "{set}: {}", did.len());
+                let kid = format!("{did}#{multikey}");
+
+                let jws = sign_ml_dsa(PAYLOAD, &kid, set, &s.seed).unwrap();
+                let verified = verify_inner_jws(&jws, set.alg(), &did, &kid, &resolver)
+                    .await
+                    .unwrap_or_else(|e| panic!("{set}: {e}"));
+                assert_eq!(verified.payload, PAYLOAD);
+                assert_eq!(verified.signer_kid.as_deref(), Some(kid.as_str()));
+
+                let payload = json!({
+                    "id": format!("mldsa-did-key-{seed:x}"),
+                    "type": "https://didcomm.org/test/1.0/msg",
+                    "from": did,
+                    "body": {},
+                })
+                .to_string();
+                let jws = sign_ml_dsa(payload.as_bytes(), &kid, set, &s.seed).unwrap();
+                let (msg, meta) = unpack(&jws, &resolver, &secrets)
+                    .await
+                    .unwrap_or_else(|e| panic!("{set}: {e}"));
+                assert_eq!(msg.from.as_deref(), Some(did.as_str()));
+                assert!(meta.non_repudiation);
+                assert_eq!(meta.sign_from.as_deref(), Some(kid.as_str()));
+
+                // Another key of the same parameter set, signing as this DID.
+                let rogue = signer(set, seed.wrapping_add(1));
+                let forged = sign_ml_dsa(PAYLOAD, &kid, set, &rogue.seed).unwrap();
+                assert!(
+                    verify_inner_jws(&forged, set.alg(), &did, &kid, &resolver)
+                        .await
+                        .is_err(),
+                    "{set}"
+                );
+            }
+        }
+
+        /// A `did:peer:2` whose signing (`V`) key is ML-DSA, beside an X25519
+        /// key-agreement key, resolves and its signature verifies.
+        #[tokio::test]
+        async fn an_ml_dsa_did_peer_2_signer_resolves_and_verifies() {
+            let resolver = local_resolver().await;
+            let s = signer(MlDsaParameterSet::MlDsa65, 0x65);
+            let multikey = affinidi_encoding::encode_multikey(s.set.public_codec(), &s.public);
+            let did =
+                format!("did:peer:2.V{multikey}.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc");
+            let kid = format!("{did}#key-1");
+
+            let jws = sign_ml_dsa(PAYLOAD, &kid, s.set, &s.seed).unwrap();
+            let verified = verify_inner_jws(&jws, s.set.alg(), &did, &kid, &resolver)
+                .await
+                .unwrap();
+            assert_eq!(verified.payload, PAYLOAD);
+            assert_eq!(verified.signer_kid.as_deref(), Some(kid.as_str()));
+        }
+
         /// An ML-DSA-87 signed message, its signer's kid as long as a `did:key`
         /// holding the key would make it, is well inside the default 1 MiB
         /// `message_size`, and nested in an encrypted envelope too (about 23

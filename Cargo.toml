@@ -45,9 +45,9 @@ rust-version = "1.95.0"
 # affinidi-data-integrity 0.8.7 / did-common 0.4.7 moved their public
 # `KeyType` to affinidi-crypto 0.3; every member must be on it too.
 affinidi-crypto = "0.5.2"
-affinidi-data-integrity = "0.10.1"
-affinidi-did-common = "0.6.2"
-affinidi-did-resolver-cache-sdk = "0.10.0"
+affinidi-data-integrity = "0.10.2"
+affinidi-did-common = "0.6.3"
+affinidi-did-resolver-cache-sdk = "0.10.3"
 affinidi-messaging-core = "0.1.15"
 affinidi-messaging-didcomm = "0.17.2"
 affinidi-messaging-didcomm-v1 = "0.4.0"
@@ -56,7 +56,7 @@ affinidi-messaging-sdk = "0.54.5"
 affinidi-secrets-resolver = "0.7.2"
 affinidi-tdk = { version = "0.53.0", default-features = false }
 affinidi-tdk-common = "0.9"
-affinidi-tsp = "0.6"
+affinidi-tsp = "0.6.1"
 didwebvh-rs = "0.8.3"
 trust-tasks-proof = { version = "0.46", default-features = false }
 trust-tasks-rs = { version = "0.45", default-features = false }

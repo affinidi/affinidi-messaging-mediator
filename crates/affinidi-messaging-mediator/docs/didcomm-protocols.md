@@ -41,11 +41,14 @@ about 23 KiB with a `kid` as long as a `did:key` holding the key (about 30 KiB
 once base64url-encoded inside an encrypted envelope). A deployment that lowers
 `message_size` should keep it well above that, plus the message body.
 
-The signer's DID document must be hosted (`did:web`, `did:webvh`, …): a
-`did:key` or `did:peer:2` holding an ML-DSA key does not resolve yet, since
-`affinidi-did-common` 0.6.2 expands only classical keys from the DID itself.
-Such a DID is also longer than the resolver's 1000-byte limit (1804, 2678 and
-3552 bytes as a `did:key` for ML-DSA-44, -65 and -87).
+The signer's DID may be hosted (`did:web`, `did:webvh`, …) or carry the key
+itself: a `did:key` (or `did:peer:0`) of an ML-DSA key, or a `did:peer:2` with
+one under a signing purpose (`V`, `A`, `I`, `D`), resolves locally. Such a DID
+is 1804, 2678 or 3552 bytes as a `did:key` for ML-DSA-44, -65 and -87, longer
+than the resolver's 1000-byte `max_did_size_in_bytes`; the resolver cache does
+not count an ML-DSA key the DID carries against that limit, and still counts
+every other byte. A key of ML-DSA length that does not decode to an ML-DSA key
+is refused as oversized.
 
 Trust Task proofs (`proof` on a Trust Task, `messaging/mux/*` statements) and
 TSP signatures are still verified with classical keys only; see the changelog.

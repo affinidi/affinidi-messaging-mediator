@@ -17,9 +17,8 @@
   base64url `proofValue` of `mldsa65-*`; TSP needs an `affinidi-tsp` release
   whose resolved VIDs carry an ML-DSA-65 key. Both still verify classical keys
   only.
-- The signer's DID document must be hosted (`did:web`, `did:webvh`, …): a
-  `did:key` or `did:peer:2` holding an ML-DSA key does not resolve with
-  `affinidi-did-common` 0.6.2.
+- The signer's DID may be hosted, or a `did:key` / `did:peer` holding the
+  ML-DSA key (see "ML-DSA `did:key` and `did:peer` signers resolve").
 - An ML-DSA-87 signed message is up to about 23 KiB before its body (30 KiB
   inside an encrypted envelope), far inside the default 1 MiB `message_size`.
 - Dependency floors: `affinidi-messaging-didcomm` 0.17.2,
