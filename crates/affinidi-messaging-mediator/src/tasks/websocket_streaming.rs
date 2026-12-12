@@ -24,7 +24,14 @@
    polled the live stream and saw nothing.
 
  Both are at-least-once, consistent with the message-pickup delete-to-ack
- contract. Disabling live delivery deliberately does *not* redeliver.
+ contract. Disabling live delivery deliberately does *not* redeliver, and
+ neither does a repeated `live_delivery: true` on a socket already live.
+
+ A client already live can also **ask** for a redelivery: a
+ `live-delivery-change` with `"redeliver": true`
+ ([`StreamingUpdateState::Redeliver`]), its answer to the resync signal a
+ dropped live push raises. That one is rate-limited per socket and skipped
+ while a drain for the DID is still running.
 
  The notification stream comes from `StreamingStore::streaming_subscribe`,
  so the task runs unchanged whether the backend is Redis pub/sub,
@@ -35,7 +42,7 @@ use crate::common::metrics::names::{
     STREAMING_ENTRIES_RECLAIMED_TOTAL, STREAMING_HEARTBEAT_LAPSES_TOTAL,
     WEBSOCKET_CHURN_REFUSED_TOTAL, WEBSOCKET_DUPLICATE_CHURN_TOTAL,
     WEBSOCKET_DUPLICATE_REPLACEMENTS_TOTAL, WEBSOCKET_REDELIVERED_MESSAGES_TOTAL,
-    WS_LIVE_DELIVERY_DROPPED, WS_STREAMING_LAGGED_TOTAL,
+    WS_LIVE_DELIVERY_DROPPED, WS_REDELIVERY_REQUESTS_TOTAL, WS_STREAMING_LAGGED_TOTAL,
 };
 use crate::common::ws_budget::{SendPermit, WsSendBudget};
 use crate::mux::fair_queue::{MuxSlots, SlotCredit, SlotRefusal};
@@ -102,6 +109,11 @@ const REDELIVERY_MAX: usize = 1000;
 const REDELIVERY_FRAME_WAIT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const REDELIVERY_FRAME_WAIT: Duration = Duration::from_millis(300);
+
+/// The floor between two inbox redeliveries a client may ask for on one
+/// socket ([`StreamingUpdateState::Redeliver`]): the same floor the socket
+/// keeps between two resync signals, the hint the request answers.
+const MIN_REDELIVERY_REQUEST_INTERVAL: Duration = crate::handlers::websocket::MIN_RESYNC_INTERVAL;
 
 /// How often the drain re-tries a mux share or the byte budget, neither of
 /// which can be awaited, while it waits for room.
@@ -273,6 +285,11 @@ struct ClientEntry {
     /// stored inbox itself (a raw-TSP socket), so an inbox redelivery to it
     /// is one wake-up, not a push of every stored message.
     wake_only: bool,
+    /// When an inbox redelivery was last started for this entry, by live
+    /// delivery turning on or by the client asking for one. A client's
+    /// request ([`StreamingUpdateState::Redeliver`]) is refused within
+    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`] of it.
+    last_redelivery: Option<Instant>,
 }
 
 impl ClientEntry {
@@ -356,7 +373,6 @@ impl Default for Redeliveries {
 
 impl Redeliveries {
     /// Whether a drain is running for `did_hash`.
-    #[cfg(all(test, feature = "memory-backend"))]
     pub(crate) fn contains(&self, did_hash: &str) -> bool {
         self.running.contains_key(did_hash)
     }
@@ -396,6 +412,42 @@ impl Redeliveries {
             return None;
         }
         self.handover(did_hash)
+    }
+}
+
+/// What became of a client's inbox redelivery request
+/// ([`StreamingUpdateState::Redeliver`]) on a live socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedeliveryRequest {
+    /// A drain was started.
+    Started,
+    /// The entry's last redelivery was within
+    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`].
+    RateLimited,
+    /// A drain for the DID is still running and covers the inbox.
+    InProgress,
+}
+
+impl RedeliveryRequest {
+    fn label(self) -> &'static str {
+        match self {
+            RedeliveryRequest::Started => "started",
+            RedeliveryRequest::RateLimited => "rate_limited",
+            RedeliveryRequest::InProgress => "in_progress",
+        }
+    }
+}
+
+/// Decide a client's redelivery request: `since_last` is the time since the
+/// entry's last redelivery, if it had one; `running` whether a drain for the
+/// DID is in flight.
+fn redelivery_request_outcome(since_last: Option<Duration>, running: bool) -> RedeliveryRequest {
+    if running {
+        RedeliveryRequest::InProgress
+    } else if since_last.is_some_and(|since| since < MIN_REDELIVERY_REQUEST_INTERVAL) {
+        RedeliveryRequest::RateLimited
+    } else {
+        RedeliveryRequest::Started
     }
 }
 
@@ -448,6 +500,22 @@ pub enum StreamingUpdateState {
     /// session acts on whichever connection currently holds the slot — which
     /// may not be the one that sent it.
     Start { session_id: String },
+    /// Enable live delivery for the socket owned by `session_id`, as
+    /// [`Start`](Self::Start) does, and if it was **already** on, redeliver
+    /// the DID's stored inbox to that socket.
+    ///
+    /// Sent only for a client's Message Pickup 3.0 `live-delivery-change`
+    /// carrying `"live_delivery": true, "redeliver": true`: the client's way
+    /// to collect a message whose live push it missed (the mediator's resync
+    /// `status`) without turning live delivery off and on. A plain `Start`
+    /// on a live socket still redelivers nothing, so a client repeating
+    /// `live_delivery: true` (the SDK's receive-leg probe does) is unchanged.
+    ///
+    /// Bounded like every redelivery (one drain per DID, at most
+    /// [`REDELIVERY_MAX`] messages), and refused within
+    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`] of the entry's last redelivery or
+    /// while one is still running for the DID.
+    Redeliver { session_id: String },
     /// Disable live delivery for the socket owned by `session_id`.
     Stop { session_id: String },
     /// Remove the map entry for this DID — but only if it is still *this*
@@ -995,6 +1063,9 @@ impl StreamingTask {
                                 StreamingUpdateState::Start { session_id } => {
                                     self._handle_activation(&database, clients, standby, &replay_in_progress, &value.did_hash, session_id, true).await;
                                 },
+                                StreamingUpdateState::Redeliver { session_id } => {
+                                    self._handle_redeliver(&database, clients, standby, &replay_in_progress, &value.did_hash, session_id).await;
+                                },
                                 StreamingUpdateState::Stop { session_id } => {
                                     self._handle_activation(&database, clients, standby, &replay_in_progress, &value.did_hash, session_id, false).await;
                                 },
@@ -1156,6 +1227,11 @@ impl StreamingTask {
     /// arrive. Ordering makes this safe for legitimate traffic: `Register` and
     /// `Start` travel the same FIFO channel, so a live session's own `Start`
     /// always finds its entry.
+    ///
+    /// Returns `true` when the change was a `Start` for the session that owns
+    /// the slot whose live delivery was already on (and still is): the one
+    /// case in which a client's redelivery request
+    /// ([`StreamingUpdateState::Redeliver`]) has anything left to do.
     #[allow(clippy::too_many_arguments)]
     async fn _handle_activation(
         &self,
@@ -1166,7 +1242,7 @@ impl StreamingTask {
         did_hash: &str,
         session_id: &str,
         active: bool,
-    ) {
+    ) -> bool {
         // The socket to flush to, captured while the entry is borrowed, and
         // whether live delivery was already on: a repeated `Start` changes
         // nothing, and must not drain the inbox again.
@@ -1175,6 +1251,11 @@ impl StreamingTask {
                 let was_active = std::mem::replace(&mut entry.active, active);
                 // This change writes the store's state itself.
                 entry.store_demoted = false;
+                if active && !was_active {
+                    // The drain below starts the floor for a client's own
+                    // redelivery request: it already covers the inbox.
+                    entry.last_redelivery = Some(Instant::now());
+                }
                 (entry.drain_target(), entry.kind, was_active)
             }
             Some(entry) => {
@@ -1185,7 +1266,7 @@ impl StreamingTask {
                     .and_then(|v| v.iter_mut().find(|e| e.session_id == session_id))
                 {
                     waiting.active = active;
-                    return;
+                    return false;
                 }
                 debug!(
                     did_hash = %did_hash,
@@ -1194,7 +1275,7 @@ impl StreamingTask {
                     active,
                     "Ignoring a live-delivery change from a session that no longer owns this DID's slot",
                 );
-                return;
+                return false;
             }
             None => {
                 // A mux entry standing by while a direct socket on another
@@ -1205,7 +1286,7 @@ impl StreamingTask {
                     .and_then(|v| v.iter_mut().find(|e| e.session_id == session_id))
                 {
                     waiting.active = active;
-                    return;
+                    return false;
                 }
                 debug!(
                     did_hash = %did_hash,
@@ -1213,7 +1294,7 @@ impl StreamingTask {
                     active,
                     "Ignoring a live-delivery change for a DID with no registered client",
                 );
-                return;
+                return false;
             }
         };
 
@@ -1249,7 +1330,7 @@ impl StreamingTask {
                     );
                     standby.entry(did_hash.to_string()).or_default().push(entry);
                 }
-                return;
+                return false;
             }
             Ok(_) => {}
         }
@@ -1277,13 +1358,86 @@ impl StreamingTask {
         // usual.
         //
         // Only when delivery turns on: a `Start` for a socket already live
-        // has nothing new to cover, and a client repeating it must not be
-        // able to re-dump its inbox each time.
+        // has nothing new to cover, and a client repeating it (the SDK's
+        // receive-leg probe does) must not re-dump its inbox each time. A
+        // client that does want the inbox again asks for it explicitly
+        // (`Redeliver`), which is rate-limited.
         if active && !was_active {
             self.redeliver(database, replay_in_progress, did_hash, target);
+            false
         } else if active {
             debug!(did_hash = %did_hash, "live delivery already on; no redelivery");
+            true
+        } else {
+            false
         }
+    }
+
+    /// [`StreamingUpdateState::Redeliver`]: a `Start`, plus a redelivery on
+    /// request if live delivery was already on.
+    #[allow(clippy::too_many_arguments)]
+    async fn _handle_redeliver(
+        &self,
+        database: &Arc<dyn MediatorStore>,
+        clients: &mut HashMap<String, ClientEntry>,
+        standby: &mut HashMap<String, Vec<ClientEntry>>,
+        replays: &Arc<Redeliveries>,
+        did_hash: &str,
+        session_id: &str,
+    ) {
+        if self
+            ._handle_activation(
+                database, clients, standby, replays, did_hash, session_id, true,
+            )
+            .await
+        {
+            self.redeliver_on_request(database, clients, replays, did_hash, session_id);
+        }
+    }
+
+    /// A client asked, on a socket whose live delivery was already on, for
+    /// its stored inbox to be redelivered ([`StreamingUpdateState::Redeliver`]).
+    ///
+    /// Only the entry the asking session owns is ever drained, and only to
+    /// that session's own socket: the request names no DID, it is the
+    /// authenticated session's. Refused, with nothing sent, while a drain is
+    /// already running for the DID (it is covering the inbox now, and
+    /// claiming again would restart it from the top and push what it has
+    /// already queued a second time) and within
+    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`] of the entry's last redelivery. A
+    /// refused client still has its `status` reply, with the inbox count, and
+    /// asks again later.
+    fn redeliver_on_request(
+        &self,
+        database: &Arc<dyn MediatorStore>,
+        clients: &mut HashMap<String, ClientEntry>,
+        replays: &Arc<Redeliveries>,
+        did_hash: &str,
+        session_id: &str,
+    ) {
+        let Some(entry) = clients
+            .get_mut(did_hash)
+            .filter(|entry| entry.session_id == session_id && entry.active)
+        else {
+            return;
+        };
+        let outcome = redelivery_request_outcome(
+            entry.last_redelivery.map(|at| at.elapsed()),
+            replays.contains(did_hash),
+        );
+        metrics::counter!(WS_REDELIVERY_REQUESTS_TOTAL, "outcome" => outcome.label()).increment(1);
+        if outcome != RedeliveryRequest::Started {
+            debug!(
+                did_hash = %did_hash,
+                outcome = outcome.label(),
+                "client's inbox redelivery request refused"
+            );
+            return;
+        }
+        entry.last_redelivery = Some(Instant::now());
+        let target = entry.drain_target();
+        info!("Redelivering the stored inbox on request for DID: ({did_hash})");
+        self.redeliver(database, replays, did_hash, target);
     }
 
     /// Remove the entry `channel` registered for `did_hash`, if it still has
@@ -1405,6 +1559,7 @@ impl StreamingTask {
             kind: *kind,
             slots: client_slots.clone(),
             wake_only: *wake_only,
+            last_redelivery: None,
         };
 
         // The connection that already holds this DID's entry registering it
@@ -2449,6 +2604,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         );
         clients
@@ -2476,6 +2632,7 @@ mod tests {
             kind: EntryKind::Direct,
             slots: None,
             wake_only: false,
+            last_redelivery: None,
         };
         let budget = WsSendBudget::new(1_000_000);
 
@@ -2529,6 +2686,7 @@ mod tests {
             kind: EntryKind::Mux,
             slots: Some(slots.clone()),
             wake_only: false,
+            last_redelivery: None,
         };
         let (busy, quiet) = (entry(), entry());
         let budget = WsSendBudget::new(1_000_000);
@@ -2598,6 +2756,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         )]);
         let record = |msg_id: Option<&str>| PubSubRecord {
@@ -2718,6 +2877,7 @@ mod tests {
             kind: EntryKind::Direct,
             slots: None,
             wake_only: false,
+            last_redelivery: None,
         };
         let budget = WsSendBudget::new(1_000_000);
 
@@ -2958,6 +3118,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         );
 
@@ -3050,6 +3211,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         );
 
@@ -3199,6 +3361,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         );
 
@@ -3307,6 +3470,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         );
         let record = || PubSubRecord {
@@ -3391,6 +3555,7 @@ mod tests {
                 kind: EntryKind::Mux,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         )]);
         let mut standby = HashMap::new();
@@ -3470,6 +3635,7 @@ mod tests {
             kind: EntryKind::Direct,
             slots: None,
             wake_only: false,
+            last_redelivery: None,
         };
         let (gone, elsewhere, closed) = (
             digest("did:example:gone"),
@@ -3571,6 +3737,7 @@ mod tests {
                     kind: EntryKind::Direct,
                     slots: None,
                     wake_only: false,
+                    last_redelivery: None,
                 },
             )]);
             task._handle_activation(
@@ -3635,6 +3802,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         );
 
@@ -3840,6 +4008,7 @@ mod tests {
                 kind: EntryKind::Direct,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             },
         );
 
@@ -4067,6 +4236,7 @@ mod tests {
                 kind: EntryKind::Mux,
                 slots: None,
                 wake_only: false,
+                last_redelivery: None,
             }],
         );
         assert!(!remove_standby(&mut standby, "h", "someone-else", &channel));
@@ -4149,6 +4319,7 @@ mod tests {
             kind: EntryKind::Direct,
             slots: None,
             wake_only: false,
+            last_redelivery: None,
         }
     }
 
@@ -4248,6 +4419,212 @@ mod tests {
             frames += 1;
         }
         assert_eq!(frames, 1, "one drain, on the first Start only");
+    }
+
+    /// Frames queued on `rx` so far.
+    fn frames_in(rx: &mut mpsc::Receiver<QueuedCommand>) -> usize {
+        let mut frames = 0;
+        while rx.try_recv().is_ok() {
+            frames += 1;
+        }
+        frames
+    }
+
+    /// An entry already live, whose last redelivery is long past the floor.
+    fn already_live(tx: mpsc::Sender<QueuedCommand>, session_id: &str) -> ClientEntry {
+        let mut entry = live_entry(tx, session_id, Arc::new(AtomicBool::new(false)));
+        entry.active = true;
+        entry.last_redelivery = Some(Instant::now() - MIN_REDELIVERY_REQUEST_INTERVAL * 2);
+        entry
+    }
+
+    /// A client already live asks for its inbox again (`redeliver`): what is
+    /// stored is pushed to its socket, and live delivery stays on throughout.
+    #[tokio::test]
+    async fn a_redeliver_request_on_a_live_socket_redelivers_the_inbox() {
+        let database: Arc<dyn MediatorStore> = Arc::new(MemoryStore::new());
+        let did_hash = digest("did:example:already-live");
+        for body in ["missed-1", "missed-2"] {
+            database
+                .store_message("s", body, &did_hash, None, 0, 1000)
+                .await
+                .unwrap();
+        }
+        let task = streaming_task();
+        let replays = Arc::new(Redeliveries::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut clients = HashMap::from([(did_hash.clone(), already_live(tx, "A"))]);
+
+        task._handle_redeliver(
+            &database,
+            &mut clients,
+            &mut HashMap::new(),
+            &replays,
+            &did_hash,
+            "A",
+        )
+        .await;
+        drained(&replays, &did_hash).await;
+
+        let mut seen = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let WebSocketCommands::Message(m) = cmd.cmd {
+                seen.push(m);
+            }
+        }
+        assert_eq!(seen, ["missed-1", "missed-2"]);
+        assert!(clients[&did_hash].active, "live delivery stayed on");
+    }
+
+    /// The floor: a second request within it pushes nothing; one past it
+    /// pushes the (still undeleted) inbox again. Live delivery turning on
+    /// starts the floor too, since its drain already covered the inbox.
+    #[tokio::test]
+    async fn a_redeliver_request_is_rate_limited_per_socket() {
+        let database: Arc<dyn MediatorStore> = Arc::new(MemoryStore::new());
+        let did_hash = digest("did:example:rate-limited");
+        database
+            .store_message("s", "stored", &did_hash, None, 0, 1000)
+            .await
+            .unwrap();
+        let task = streaming_task();
+        let replays = Arc::new(Redeliveries::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut clients = HashMap::from([(
+            did_hash.clone(),
+            live_entry(tx, "A", Arc::new(AtomicBool::new(false))),
+        )]);
+
+        // Live delivery turns on: one drain, which starts the floor.
+        task._handle_activation(
+            &database,
+            &mut clients,
+            &mut HashMap::new(),
+            &replays,
+            &did_hash,
+            "A",
+            true,
+        )
+        .await;
+        drained(&replays, &did_hash).await;
+        assert_eq!(frames_in(&mut rx), 1, "activation redelivers");
+
+        // Asked again at once, and again: both within the floor.
+        for _ in 0..2 {
+            task._handle_redeliver(
+                &database,
+                &mut clients,
+                &mut HashMap::new(),
+                &replays,
+                &did_hash,
+                "A",
+            )
+            .await;
+            drained(&replays, &did_hash).await;
+        }
+        assert_eq!(frames_in(&mut rx), 0, "within the floor: refused");
+
+        // Past the floor: honoured once more.
+        clients.get_mut(&did_hash).unwrap().last_redelivery =
+            Some(Instant::now() - MIN_REDELIVERY_REQUEST_INTERVAL);
+        task._handle_redeliver(
+            &database,
+            &mut clients,
+            &mut HashMap::new(),
+            &replays,
+            &did_hash,
+            "A",
+        )
+        .await;
+        drained(&replays, &did_hash).await;
+        assert_eq!(frames_in(&mut rx), 1, "past the floor: redelivered");
+    }
+
+    /// `redeliver` on a socket that was not live is the plain off-to-on
+    /// change: one drain, not two.
+    #[tokio::test]
+    async fn a_redeliver_request_turning_live_delivery_on_drains_once() {
+        let database: Arc<dyn MediatorStore> = Arc::new(MemoryStore::new());
+        let did_hash = digest("did:example:not-yet-live");
+        database
+            .store_message("s", "stored", &did_hash, None, 0, 1000)
+            .await
+            .unwrap();
+        let task = streaming_task();
+        let replays = Arc::new(Redeliveries::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut clients = HashMap::from([(
+            did_hash.clone(),
+            live_entry(tx, "A", Arc::new(AtomicBool::new(false))),
+        )]);
+        task._handle_redeliver(
+            &database,
+            &mut clients,
+            &mut HashMap::new(),
+            &replays,
+            &did_hash,
+            "A",
+        )
+        .await;
+        drained(&replays, &did_hash).await;
+        assert!(clients[&did_hash].active);
+        assert_eq!(frames_in(&mut rx), 1);
+    }
+
+    /// A request from a session that does not own the DID's slot (a replaced
+    /// socket) drains nothing, to anyone.
+    #[tokio::test]
+    async fn a_stale_sessions_redeliver_request_is_ignored() {
+        let database: Arc<dyn MediatorStore> = Arc::new(MemoryStore::new());
+        let did_hash = digest("did:example:stale-redeliver");
+        database
+            .store_message("s", "stored", &did_hash, None, 0, 1000)
+            .await
+            .unwrap();
+        let task = streaming_task();
+        let replays = Arc::new(Redeliveries::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut clients = HashMap::from([(did_hash.clone(), already_live(tx, "CURRENT"))]);
+        task._handle_redeliver(
+            &database,
+            &mut clients,
+            &mut HashMap::new(),
+            &replays,
+            &did_hash,
+            "STALE",
+        )
+        .await;
+        drained(&replays, &did_hash).await;
+        assert_eq!(frames_in(&mut rx), 0);
+    }
+
+    /// The decision itself: a running drain wins (it covers the inbox, and
+    /// claiming again would restart it and push its frames twice), then the
+    /// floor; an entry never redelivered to may ask at once.
+    #[test]
+    fn a_redeliver_request_waits_for_a_running_drain_and_the_floor() {
+        let floor = MIN_REDELIVERY_REQUEST_INTERVAL;
+        assert_eq!(
+            redelivery_request_outcome(None, false),
+            RedeliveryRequest::Started
+        );
+        assert_eq!(
+            redelivery_request_outcome(Some(floor), false),
+            RedeliveryRequest::Started
+        );
+        assert_eq!(
+            redelivery_request_outcome(Some(floor - Duration::from_millis(1)), false),
+            RedeliveryRequest::RateLimited
+        );
+        assert_eq!(
+            redelivery_request_outcome(None, true),
+            RedeliveryRequest::InProgress
+        );
+        assert_eq!(
+            redelivery_request_outcome(Some(floor * 2), true),
+            RedeliveryRequest::InProgress
+        );
+        assert_eq!(floor, Duration::from_secs(5), "the resync floor");
     }
 
     /// #113: a socket that drains its inbox itself on any notification (raw

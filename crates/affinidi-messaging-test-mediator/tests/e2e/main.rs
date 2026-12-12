@@ -38,6 +38,7 @@ mod forwarding_processor;
 mod health_endpoints;
 mod http_hardening;
 mod lifecycle;
+mod live_redelivery_request;
 mod local_did_websocket;
 mod mediator_ops;
 mod monitor_membership;
