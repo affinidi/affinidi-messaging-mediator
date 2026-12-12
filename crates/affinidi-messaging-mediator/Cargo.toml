@@ -102,6 +102,10 @@ didcomm = [
 ## Also verifies a signed (JWS) DIDComm message from a client whose DID
 ## document holds an ML-DSA-44, -65 or -87 key (Multikey `0x1210`-`0x1212`, or
 ## an RFC 9964 AKP JWK), under the RFC 9964 `alg` of that key's parameter set.
+## The signer's DID may be a `did:key` or `did:peer` holding that key: the
+## resolver cache's `ml-dsa` feature resolves them, and does not count the
+## ML-DSA key against `max_did_size_in_bytes` (1000), which a 1804 to 3552
+## character ML-DSA `did:key` would otherwise exceed.
 ## The mediator's own keys stay Ed25519 / X25519.
 post-quantum = [
   "didcomm",
@@ -110,6 +114,7 @@ post-quantum = [
   "affinidi-crypto/ml-dsa",
   "affinidi-did-common/post-quantum",
   "affinidi-did-common/ml-dsa",
+  "affinidi-did-resolver-cache-sdk/ml-dsa",
   "affinidi-secrets-resolver/ml-kem",
 ]
 
