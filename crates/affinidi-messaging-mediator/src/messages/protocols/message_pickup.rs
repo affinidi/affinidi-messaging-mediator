@@ -16,8 +16,8 @@ use affinidi_messaging_sdk::{
         problem_report::{ProblemReportScope, ProblemReportSorter},
     },
     protocols::message_pickup::{
-        MessagePickupDeliveryRequest, MessagePickupLiveDelivery, MessagePickupMessagesReceived,
-        MessagePickupStatusReply, MessagePickupStatusRequest,
+        MessagePickupDeliveryRequest, MessagePickupMessagesReceived, MessagePickupStatusReply,
+        MessagePickupStatusRequest,
     },
 };
 use base64::prelude::*;
@@ -35,6 +35,22 @@ use crate::{
 
 const MAX_RETRIEVED_MSGS: usize = 100;
 const MIN_RETRIEVED_MSGS: usize = 1;
+
+/// The body of a `live-delivery-change`.
+///
+/// `redeliver` is this mediator's extension to Message Pickup 3.0: with
+/// `live_delivery: true` it asks for the stored inbox to be pushed again even
+/// when live delivery is already on (`StreamingUpdateState::Redeliver`). It
+/// is opt-in rather than read into a repeated `true`, because clients repeat
+/// `true` for other reasons (the SDK's receive-leg probe) and the spec says
+/// live mode does not touch queued messages. Unknown fields are ignored, as
+/// they always were, so older mediators ignore `redeliver` too.
+#[derive(serde::Deserialize)]
+struct LiveDeliveryChange {
+    live_delivery: bool,
+    #[serde(default)]
+    redeliver: bool,
+}
 
 /// Most ids one `messages-received` may acknowledge, as the v1 twin and
 /// `messaging/message/delete` allow. Each id costs store round trips.
@@ -258,9 +274,9 @@ pub(crate) async fn toggle_live_delivery(
         debug!("thid = ({})", thid);
 
         // Pull live_delivery from message body
-        let live_delivery: bool =
-            match serde_json::from_value::<MessagePickupLiveDelivery>(msg.body.to_owned()) {
-                Ok(body) => body.live_delivery,
+        let (live_delivery, redeliver) =
+            match serde_json::from_value::<LiveDeliveryChange>(msg.body.to_owned()) {
+                Ok(body) => (body.live_delivery, body.redeliver),
                 Err(e) => {
                     return Err(MediatorError::problem_with_log(
                         error_codes::MESSAGE_BODY_PARSE_ERROR,
@@ -276,12 +292,13 @@ pub(crate) async fn toggle_live_delivery(
                     ));
                 }
             };
-        debug!("Body: live_delivery: {}", live_delivery);
+        debug!("Body: live_delivery: {live_delivery} redeliver: {redeliver}");
 
         info!(
-            "MessagePickup live_delivery received from: ({}) live_delivery?({})",
+            "MessagePickup live_delivery received from: ({}) live_delivery?({}) redeliver?({})",
             super::sender_for_log(msg),
-            live_delivery
+            live_delivery,
+            redeliver
         );
 
         // Live delivery needs the streaming task. Without it the mediator
@@ -303,15 +320,21 @@ pub(crate) async fn toggle_live_delivery(
 
         // Take action to change live delivery status
         if live_delivery {
-            // Enable Live delivery
+            // Enable live delivery; with `redeliver`, also push the stored
+            // inbox again if it was already on (rate-limited by the
+            // streaming task, and only ever for this session's own DID).
+            let session_id = session.session_id.clone();
+            let change = if redeliver {
+                StreamingUpdateState::Redeliver { session_id }
+            } else {
+                StreamingUpdateState::Start { session_id }
+            };
             if let Some(stream_task) = &state.streaming_task {
                 stream_task
                     .channel
                     .send(StreamingUpdate {
                         did_hash: session.did_hash.clone(),
-                        state: StreamingUpdateState::Start {
-                            session_id: session.session_id.clone(),
-                        },
+                        state: change,
                     })
                     .await
                     .map_err(|e| {
@@ -829,7 +852,23 @@ fn _validate_msg(
 
 #[cfg(test)]
 mod tests {
-    use super::delivery_byte_budget;
+    use super::{LiveDeliveryChange, delivery_byte_budget};
+
+    /// `redeliver` is opt-in and defaults off, so every body that parsed
+    /// before parses the same; unknown fields are still ignored; a
+    /// non-boolean `redeliver` is a parse error, not a silent `false`.
+    #[test]
+    fn the_live_delivery_change_body_takes_an_optional_redeliver() {
+        let parse = |body: serde_json::Value| serde_json::from_value::<LiveDeliveryChange>(body);
+        let plain = parse(serde_json::json!({ "live_delivery": true })).unwrap();
+        assert!(plain.live_delivery && !plain.redeliver);
+        let asked = parse(serde_json::json!({ "live_delivery": true, "redeliver": true })).unwrap();
+        assert!(asked.live_delivery && asked.redeliver);
+        let extra = parse(serde_json::json!({ "live_delivery": false, "other": 1 })).unwrap();
+        assert!(!extra.live_delivery && !extra.redeliver);
+        assert!(parse(serde_json::json!({ "live_delivery": true, "redeliver": "yes" })).is_err());
+        assert!(parse(serde_json::json!({ "redeliver": true })).is_err());
+    }
 
     #[test]
     fn the_delivery_budget_is_a_few_message_sizes_and_never_overflows() {

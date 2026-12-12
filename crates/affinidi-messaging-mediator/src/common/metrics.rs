@@ -136,6 +136,13 @@ pub mod names {
     /// A steady rate means the streaming loop cannot keep up with the
     /// notification rate.
     pub const WS_STREAMING_LAGGED_TOTAL: &str = "ws_streaming_lagged_total";
+    /// counter: Inbox redeliveries a client asked for on a socket already
+    /// live (Message Pickup 3.0 `live-delivery-change` with `redeliver`),
+    /// labelled `outcome`: `started`, `rate_limited` (within the 5 s floor of
+    /// the socket's last redelivery) or `in_progress` (a drain for the DID was
+    /// still running). A high `rate_limited` share means a client asking far
+    /// more often than the resync signal it answers.
+    pub const WS_REDELIVERY_REQUESTS_TOTAL: &str = "ws_redelivery_requests_total";
     /// counter: WebSocket writes that did not complete within the write
     /// timeout. Each one closes its connection: the peer has stopped reading,
     /// and nothing queued for it is reported delivered.

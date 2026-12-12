@@ -175,7 +175,7 @@ where
 ///
 /// Well under the default 30s ping interval, so a deferred signal is never waiting long
 /// for a wake-up to carry it.
-const MIN_RESYNC_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const MIN_RESYNC_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Whether a raised resync flag may be acted on yet.
 ///
