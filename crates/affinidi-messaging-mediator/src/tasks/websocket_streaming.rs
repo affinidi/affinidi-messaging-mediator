@@ -288,7 +288,7 @@ struct ClientEntry {
     /// When an inbox redelivery was last started for this entry, by live
     /// delivery turning on or by the client asking for one. A client's
     /// request ([`StreamingUpdateState::Redeliver`]) is refused within
-    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`] of it.
+    /// `MIN_REDELIVERY_REQUEST_INTERVAL` of it.
     last_redelivery: Option<Instant>,
 }
 
@@ -422,7 +422,7 @@ enum RedeliveryRequest {
     /// A drain was started.
     Started,
     /// The entry's last redelivery was within
-    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`].
+    /// `MIN_REDELIVERY_REQUEST_INTERVAL`.
     RateLimited,
     /// A drain for the DID is still running and covers the inbox.
     InProgress,
@@ -512,8 +512,8 @@ pub enum StreamingUpdateState {
     /// `live_delivery: true` (the SDK's receive-leg probe does) is unchanged.
     ///
     /// Bounded like every redelivery (one drain per DID, at most
-    /// [`REDELIVERY_MAX`] messages), and refused within
-    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`] of the entry's last redelivery or
+    /// `REDELIVERY_MAX` messages), and refused within
+    /// `MIN_REDELIVERY_REQUEST_INTERVAL` of the entry's last redelivery or
     /// while one is still running for the DID.
     Redeliver { session_id: String },
     /// Disable live delivery for the socket owned by `session_id`.
@@ -1404,7 +1404,7 @@ impl StreamingTask {
     /// already running for the DID (it is covering the inbox now, and
     /// claiming again would restart it from the top and push what it has
     /// already queued a second time) and within
-    /// [`MIN_REDELIVERY_REQUEST_INTERVAL`] of the entry's last redelivery. A
+    /// `MIN_REDELIVERY_REQUEST_INTERVAL` of the entry's last redelivery. A
     /// refused client still has its `status` reply, with the inbox count, and
     /// asks again later.
     fn redeliver_on_request(
@@ -2361,7 +2361,7 @@ fn remove_standby(
 /// Being a task of its own, the drain waits for room in the socket's queue
 /// (and its mux share, and the global byte budget) rather than giving up on
 /// the first full queue, so it is paced to the socket and the paging and
-/// [`REDELIVERY_MAX`] take effect. A socket that makes no room for
+/// `REDELIVERY_MAX` take effect. A socket that makes no room for
 /// [`REDELIVERY_FRAME_WAIT`], a fetch that fails, or the cap being reached
 /// stops the drain with messages possibly left behind: the client's resync is
 /// raised, as a dropped live push does, since a client that only listens
