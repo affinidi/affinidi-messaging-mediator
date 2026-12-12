@@ -43,12 +43,13 @@ once base64url-encoded inside an encrypted envelope). A deployment that lowers
 
 The signer's DID may be hosted (`did:web`, `did:webvh`, …) or carry the key
 itself: a `did:key` (or `did:peer:0`) of an ML-DSA key, or a `did:peer:2` with
-one under a signing purpose (`V`, `A`, `I`, `D`), resolves locally. Such a DID
-is 1804, 2678 or 3552 bytes as a `did:key` for ML-DSA-44, -65 and -87, longer
-than the resolver's 1000-byte `max_did_size_in_bytes`; the resolver cache does
-not count an ML-DSA key the DID carries against that limit, and still counts
-every other byte. A key of ML-DSA length that does not decode to an ML-DSA key
-is refused as oversized.
+one under purpose `V`, resolves locally. Such a DID is 1804, 2678 or 3552 bytes
+as a `did:key` for ML-DSA-44, -65 and -87, longer than the resolver's 1000-byte
+`max_did_size_in_bytes`; the resolver cache does not count **one** ML-DSA key
+the DID carries against that limit, and still counts every other byte. A
+`did:peer:2` with a second ML-DSA key, or with its ML-DSA key under `A`, `I` or
+`D`, is refused as oversized before it is parsed, and a key of ML-DSA length
+that does not decode to an ML-DSA key is refused too.
 
 Trust Task proofs (`proof` on a Trust Task, `messaging/mux/*` statements) and
 TSP signatures are still verified with classical keys only; see the changelog.

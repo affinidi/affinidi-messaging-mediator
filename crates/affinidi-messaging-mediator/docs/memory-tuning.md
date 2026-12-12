@@ -30,7 +30,7 @@ which knob to turn for more performance, and what it costs you.
 | Storage read cache (Fjall) | up to 16 MiB | reads (warms once) | `storage.fjall.block_cache` |
 | WebSocket send queues | up to 32 MiB | slow live-delivery clients | `limits.ws_send_buffer` |
 | Live-delivery pub/sub ring | up to 16 MiB | message throughput | `limits.pubsub_buffer` |
-| DID document cache | ~2–8 MB | distinct DIDs seen | `did_resolver.cache_capacity` |
+| DID document cache | ~2–8 MB, up to 32 MiB | distinct DIDs seen | `did_resolver.cache_capacity` |
 
 Measured on the shipped defaults with the Fjall backend: **~23 MB idle**, and
 **~44 MB after writing 500 MB of message bodies** — resident memory tracks the
@@ -118,6 +118,18 @@ ring holds `pubsub_buffer / message_size` messages (16 at the defaults).
 
 **Many distinct DIDs** — raise `did_resolver.cache_capacity` (a count, not bytes;
 each cached DID document is roughly 1–10 KB).
+
+The DID document cache is also bounded in bytes: 32 MiB, the resolver's
+default byte budget (`affinidi-did-resolver-cache-sdk` 0.10.4), which the
+mediator does not change and does not yet expose as a setting. Each document
+weighs one unit per `32 MiB / cache_capacity` bytes of its JSON (about 33 KB
+at the default `cache_capacity` of 1000), at least one, and whichever bound is
+reached first evicts. A classical document weighs one unit, so 1000 of them
+fit as before (the ~2–8 MB above). An ML-DSA document weighs more: about
+40 KB for a `did:key` (one or two units) and up to about 190 KB for the largest DID
+the resolver admits, so a mediator seeing many distinct ML-DSA DIDs holds
+fewer of them, never more than the 32 MiB budget. Raising `cache_capacity`
+lowers the unit, not the budget: the cache still stops at 32 MiB.
 
 ### Durability is a separate setting
 
