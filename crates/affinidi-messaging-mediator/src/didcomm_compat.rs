@@ -2728,6 +2728,49 @@ mod tests {
             assert_eq!(verified.signer_kid.as_deref(), Some(kid.as_str()));
         }
 
+        /// A `did:peer:2` carrying two ML-DSA keys is refused as oversized by
+        /// the resolver's size guard, before it is parsed or resolved, and a
+        /// message it signed does not verify. The resolver cache leaves one
+        /// ML-DSA key per DID uncounted (affinidi-did-resolver-cache-sdk
+        /// 0.10.4); 0.10.3 left up to `max_did_parts` uncounted, so anyone
+        /// could mint distinct DIDs of eleven unchecked 2592-byte keys and
+        /// cost the mediator decoding and cache memory before any signature
+        /// was checked.
+        #[tokio::test]
+        async fn a_did_peer_2_with_two_ml_dsa_keys_is_refused_before_resolution() {
+            let resolver = local_resolver().await;
+            let s = signer(MlDsaParameterSet::MlDsa87, 0x87);
+            let multikey = affinidi_encoding::encode_multikey(s.set.public_codec(), &s.public);
+            let x25519 = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+            let did = format!("did:peer:2.V{multikey}.V{multikey}.E{x25519}");
+            let kid = format!("{did}#key-1");
+
+            let err = resolver.resolve(&did).await.unwrap_err().to_string();
+            assert!(err.contains("exceeds the limit"), "{err}");
+
+            let jws = sign_ml_dsa(PAYLOAD, &kid, s.set, &s.seed).unwrap();
+            assert!(
+                verify_inner_jws(&jws, s.set.alg(), &did, &kid, &resolver)
+                    .await
+                    .is_err()
+            );
+
+            // Refused by the size guard, not by parsing: the same shape with
+            // keys no parse would accept is refused the same way.
+            let junk = format!("z{}", "0".repeat(multikey.len() - 1));
+            let err = resolver
+                .resolve(&format!("did:peer:2.V{junk}.V{junk}.E{x25519}"))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("exceeds the limit"), "{err}");
+
+            // Nothing was cached.
+            let cache = resolver.get_cache();
+            cache.run_pending_tasks().await;
+            assert_eq!(cache.entry_count(), 0);
+        }
+
         /// An ML-DSA-87 signed message, its signer's kid as long as a `did:key`
         /// holding the key would make it, is well inside the default 1 MiB
         /// `message_size`, and nested in an encrypted envelope too (about 23
