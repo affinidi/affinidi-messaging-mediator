@@ -121,7 +121,7 @@ flag the run does not use.
 | `--protocol` | `didcomm` (DIDComm only), `tsp` (DIDComm + TSP) | `tsp` |
 | `--did-method` | `peer`, `webvh`, `vta` | required with `--non-interactive` (see note) |
 | `--public-url` | URL | required for `webvh` |
-| `--key-suite` | `p256`, `secp256k1` (repeatable) | none (Ed25519 + X25519 only) |
+| `--key-suite` | `p256`, `secp256k1`, `ml-kem-768`, `ml-kem-1024` (repeatable) | none (Ed25519 + X25519 only) |
 | `--save-did-web` | flag | off |
 | `--secret-storage` | `file`, `keyring`, `aws`, `gcp`, `azure`, `vault`, `k8s` | `keyring` |
 | `--allow-plaintext-file` | flag | unencrypted `file://` refused outside `local` |
@@ -135,6 +135,7 @@ flag the run does not use.
 | `--force-reprovision` | flag | refuse to write into a backend that holds a mediator |
 | `--show-admin-key` | flag | the admin key is never printed |
 | `--uninstall` | flag | delete the stored keys and every file the setup wrote |
+| `--add-ml-kem` | flag | add ML-KEM key agreement to a provisioned self-hosted did:webvh ([guide](docs/setup-guide.md#adding-the-keys-to-a-provisioned-mediator)) |
 
 `--non-interactive` cannot provision a VTA-managed DID — there is no VTA
 session — so `--did-method vta` is refused (exit 5); use a sealed-mint recipe,
@@ -317,6 +318,7 @@ admin credential into your secret backend. See
 ```sh
 mediator-setup --force-reprovision   # overwrite an existing setup (rotates every key)
 mediator-setup --uninstall --config conf/mediator.toml   # delete stored keys and every file the setup wrote
+mediator-setup --add-ml-kem --config conf/mediator.toml  # publish ML-KEM-1024 + ML-KEM-768 keys (restart after)
 mediator rotate-admin --dry-run      # preview an admin credential rotation
 mediator rotate-admin                # rotate it (VTA-linked deployments)
 ```

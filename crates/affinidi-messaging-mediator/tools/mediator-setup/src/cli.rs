@@ -22,7 +22,8 @@ use clap::{Parser, ValueEnum};
 pub struct Args {
     /// Path to the mediator configuration file to write [default:
     /// conf/mediator.toml]. Recipe key: `output.config_path`. With
-    /// `--uninstall`, the configuration to tear down.
+    /// `--uninstall`, the configuration to tear down; with `--add-ml-kem`, the
+    /// configuration of the mediator to update.
     #[arg(long, short = 'c')]
     pub config: Option<String>,
 
@@ -71,7 +72,8 @@ pub struct Args {
     /// mandatory Ed25519 (signing) + X25519 (key-agreement) pair.
     /// Repeatable: `--key-suite p256`. Counterparties that can't speak
     /// Curve25519 (JOSE-first stacks, hardware wallets, ES256 issuers) need
-    /// these; `ml-kem-768` opts in to hybrid post-quantum DIDComm. Applies to the locally-generated did:peer / did:webvh methods;
+    /// these; `ml-kem-768` / `ml-kem-1024` opt in to hybrid post-quantum
+    /// DIDComm. Applies to the locally-generated did:peer / did:webvh methods;
     /// VTA-managed DIDs take their key set from the VTA's template. Recipe
     /// key: `identity.extra_key_suites`.
     #[arg(long, value_enum, value_name = "SUITE")]
@@ -226,6 +228,17 @@ pub struct Args {
         conflicts_with_all = ["from", "non_interactive", "setup_key_file", "bundle", "set"]
     )]
     pub uninstall: bool,
+
+    /// Opt an already-provisioned mediator in to hybrid post-quantum
+    /// DIDComm: append a did:webvh log entry publishing ML-KEM-1024 and
+    /// ML-KEM-768 key-agreement keys beside X25519, and store their
+    /// secrets. For a mediator that serves its own locally generated log
+    /// (`[server].did_web_self_hosted`); restart it afterwards.
+    #[arg(
+        long,
+        conflicts_with_all = ["from", "non_interactive", "setup_key_file", "setup_key_out", "bundle", "set", "uninstall"]
+    )]
+    pub add_ml_kem: bool,
 }
 
 impl Args {
@@ -277,8 +290,8 @@ pub enum DidMethod {
 /// Optional extra key suites layered on top of the always-present Ed25519 +
 /// X25519 mediator identity keys. A curve suite contributes a signing key plus
 /// a key-agreement key so the mediator can both authenticate and receive
-/// authcrypt traffic on that curve family; `ml-kem-768` contributes a
-/// key-agreement key only.
+/// authcrypt traffic on that curve family; an ML-KEM suite contributes
+/// key-agreement keys only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum KeySuite {
     /// NIST P-256 — ES256 signing + ECDH-ES (P-256) key agreement.
@@ -290,6 +303,18 @@ pub enum KeySuite {
     /// accept profile. did:webvh with DIDComm only.
     #[value(name = "ml-kem-768")]
     MlKem768,
+    /// ML-KEM-1024 — as `ml-kem-768`, with the CNSA 2.0 parameter set: an
+    /// ML-KEM-1024 key-agreement key, plus an ML-KEM-768 one for senders that
+    /// support only that parameter set.
+    #[value(name = "ml-kem-1024")]
+    MlKem1024,
+}
+
+impl KeySuite {
+    /// Whether the suite publishes ML-KEM keys, which only did:webvh can carry.
+    pub fn is_ml_kem(self) -> bool {
+        matches!(self, Self::MlKem768 | Self::MlKem1024)
+    }
 }
 
 impl std::fmt::Display for KeySuite {
@@ -298,6 +323,7 @@ impl std::fmt::Display for KeySuite {
             Self::P256 => write!(f, "p256"),
             Self::Secp256k1 => write!(f, "secp256k1"),
             Self::MlKem768 => write!(f, "ml-kem-768"),
+            Self::MlKem1024 => write!(f, "ml-kem-1024"),
         }
     }
 }
@@ -403,6 +429,8 @@ mod tests {
             &["--digest", "abc"][..],
             &["--bundle", "b.armor"],
             &["--uninstall", "--from", "r.toml"],
+            &["--add-ml-kem", "--uninstall"],
+            &["--add-ml-kem", "--from", "r.toml"],
             &["--setup-key-out", "k", "--setup-key-file", "k"],
             &["--wait-for-acl", "5"],
             &["--admin", "skip", "--admin-did", "did:key:z6Mk"],

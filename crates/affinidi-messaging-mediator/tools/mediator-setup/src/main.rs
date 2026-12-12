@@ -35,6 +35,7 @@ pub(crate) fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
 #[macro_use]
 mod style;
 
+mod add_ml_kem;
 mod admin_monitor_profile;
 mod app;
 #[cfg(feature = "vta")]
@@ -89,6 +90,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let headless = args.from.is_some()
         || args.non_interactive
         || args.uninstall
+        || args.add_ml_kem
         || args.setup_key_out.is_some()
         || args.setup_key_file.is_some();
     if headless {
@@ -99,6 +101,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // enforces it), so flag combinations can't re-provision after teardown.
     if args.uninstall {
         return reprovision::run_uninstall(&args.config_path()).await;
+    }
+    if args.add_ml_kem {
+        return add_ml_kem::run_add_ml_kem(&args.config_path()).await;
     }
 
     // Two-phase online admin-only VTA setup.

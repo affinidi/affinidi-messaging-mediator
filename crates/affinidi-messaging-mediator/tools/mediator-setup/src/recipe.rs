@@ -172,8 +172,9 @@ fn parse_extra_key_suites(raw: &[String]) -> anyhow::Result<Vec<crate::cli::KeyS
             "p256" | "p-256" | "es256" => Ok(crate::cli::KeySuite::P256),
             "secp256k1" | "k256" | "es256k" => Ok(crate::cli::KeySuite::Secp256k1),
             "ml-kem-768" | "mlkem768" => Ok(crate::cli::KeySuite::MlKem768),
+            "ml-kem-1024" | "mlkem1024" => Ok(crate::cli::KeySuite::MlKem1024),
             other => anyhow::bail!(
-                "Invalid identity.extra_key_suites entry '{other}': supported suites are 'p256', 'secp256k1', 'ml-kem-768'"
+                "Invalid identity.extra_key_suites entry '{other}': supported suites are 'p256', 'secp256k1', 'ml-kem-768', 'ml-kem-1024'"
             ),
         })
         .collect()
