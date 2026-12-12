@@ -65,7 +65,7 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       # Toolchain from rust-toolchain.toml.
-      - uses: affinidi/pipeline-rust/.github/actions/release-publish@main
+      - uses: affinidi/pipeline-rust/.github/actions/release-publish@93a761dffea18a08933e6c9e63bf4ab83eb6fd8a # main, 2026-12-04
         with:
           build-jobs: "4"
           # Matches CI. Deliberately without `-D warnings`: CI's publish dry-run
