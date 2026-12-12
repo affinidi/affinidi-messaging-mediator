@@ -190,6 +190,7 @@ fixed buckets, so it aggregates across instances.
 | `ws_live_delivery_dropped_total` | counter | | Live pushes dropped for a full send buffer or queue. Not loss: the message stays in the inbox. |
 | `ws_live_resync_sent_total`, `ws_live_resync_suppressed_total` | counter | | Pickup `status` messages sent after a dropped push, and those held back by the per-socket minimum interval. |
 | `ws_streaming_lagged_total` | counter | | Times the streaming task fell behind its notification feed; clients are resynced. |
+| `ws_redelivery_requests_total` | counter | `outcome` | Inbox redeliveries clients asked for on a live socket (`live-delivery-change` with `redeliver`): `started`, `rate_limited` (within 5 s of the socket's last redelivery) or `in_progress`. |
 | `ws_write_timeouts_total` | counter | | Writes that missed the write deadline; each closes its socket. |
 | `ws_pong_timeouts_total` | counter | | Sockets closed for silence past `limits.ws_pong_timeout_secs`. |
 | `websocket_duplicate_replacements_total`, `websocket_duplicate_churn_total`, `websocket_churn_refused_total` | counter | | A newer socket for the same DID replacing an older one; replacements in quick succession; registrations refused to damp a duel. |

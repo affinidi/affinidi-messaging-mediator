@@ -249,11 +249,42 @@ Toggle real-time message delivery via WebSocket.
 }
 ```
 
-| Field           | Type   | Required | Description                                         |
-| --------------- | ------ | -------- | --------------------------------------------------- |
-| `live_delivery` | `bool` | Yes      | `true` to enable live delivery, `false` to disable. |
+| Field           | Type   | Required | Description                                                                                       |
+| --------------- | ------ | -------- | ------------------------------------------------------------------------------------------------- |
+| `live_delivery` | `bool` | Yes      | `true` to enable live delivery, `false` to disable.                                               |
+| `redeliver`     | `bool` | No       | Mediator extension, default `false`. With `live_delivery: true`, also redeliver the stored inbox. |
 
 **Response:** Returns a **Status Response** message (type `status`) with the updated `live_delivery` value. On a mediator without streaming, turning live delivery on is refused (`protocol.pickup.live_streaming`, 501) rather than answered with a status claiming it is on.
+
+**Stored messages.** When live delivery turns *on* (from off, or on a new
+socket), the mediator also pushes the socket every message already waiting in
+the inbox: a message that arrived before live delivery was on was stored and
+never pushed. A `live_delivery: true` on a socket that is already live changes
+nothing and pushes nothing, so a client may repeat it (the SDK's receive-leg
+probe does).
+
+**Asking for the inbox again (`redeliver`).** A client whose socket is already
+live, told by the mediator's resync `status` (an unthreaded `status` with a
+`message_count`) that a live push was missed, sends
+`{"live_delivery": true, "redeliver": true}` to have the stored inbox pushed
+again, without turning live delivery off and on (which leaves it off if the
+second request fails). The redelivery:
+
+- goes only to the asking session's own socket, from its own inbox;
+- is the same drain as on activation: at least once, fetched without deleting,
+  at most 1000 messages, paced to the socket. The client deletes what it has
+  processed as usual; a message it already had, but had not yet deleted,
+  arrives again with the same id;
+- is refused, silently, within 5 s of the socket's last redelivery (its
+  activation included) and while a redelivery for the DID is still running.
+  The `status` reply is sent either way, with the inbox count; a client that
+  still sees messages waiting asks again after 5 s.
+
+On a socket that was not live, `redeliver` adds nothing: turning live delivery
+on redelivers anyway. With `live_delivery: false` it is ignored. A mediator
+older than this field ignores it (unknown body fields are ignored), so a client
+can send it unconditionally. It is not part of Message Pickup 3.0, whose spec
+leaves queued messages to `delivery-request`.
 
 ### 3.4 Delivery Request
 
