@@ -187,7 +187,7 @@ jobs:
       github.event_name == 'push' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.user.login != 'dependabot[bot]')
-    uses: affinidi/pipeline-rust/.github/workflows/checks-no-test.yaml@main
+    uses: affinidi/pipeline-rust/.github/workflows/checks-no-test.yaml@93a761dffea18a08933e6c9e63bf4ab83eb6fd8a # main, 2026-12-04
     # Every job the called workflow declares is checked at startup, enabled or not.
     permissions:
       contents: read

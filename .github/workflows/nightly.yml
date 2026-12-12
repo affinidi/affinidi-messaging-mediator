@@ -37,6 +37,6 @@ jobs:
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-actions: read
-      - uses: affinidi/pipeline-rust/.github/actions/release-nightly@main
+      - uses: affinidi/pipeline-rust/.github/actions/release-nightly@93a761dffea18a08933e6c9e63bf4ab83eb6fd8a # main, 2026-12-04
         with:
           token: ${{ steps.app.outputs.token }}
