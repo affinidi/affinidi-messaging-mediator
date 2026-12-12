@@ -98,11 +98,18 @@ didcomm = [
 ## when the DID documents opt in (an ML-KEM-768 key in `keyAgreement` plus the
 ## `didcomm/v2;env=pq-hybrid` accept profile). Every other message is standard
 ## DIDComm v2.1. Relaying a hybrid envelope needs none of this.
+##
+## Also verifies a signed (JWS) DIDComm message from a client whose DID
+## document holds an ML-DSA-44, -65 or -87 key (Multikey `0x1210`-`0x1212`, or
+## an RFC 9964 AKP JWK), under the RFC 9964 `alg` of that key's parameter set.
+## The mediator's own keys stay Ed25519 / X25519.
 post-quantum = [
   "didcomm",
   "affinidi-messaging-didcomm/post-quantum",
   "affinidi-crypto/ml-kem",
+  "affinidi-crypto/ml-dsa",
   "affinidi-did-common/post-quantum",
+  "affinidi-did-common/ml-dsa",
   "affinidi-secrets-resolver/ml-kem",
 ]
 

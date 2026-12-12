@@ -166,6 +166,11 @@ halves how many messages fit in the same `pubsub_buffer`.
 `http_size` and `ws_size` are *transport* caps — they bound one request or one
 frame. Keep them at or above `message_size`.
 
+Post-quantum signatures set a floor under `message_size`: a message signed with
+ML-DSA-87 carries a 4627-byte signature, so it is up to about 23 KiB before its
+body when the signer's `kid` is long (30 KiB once encrypted around it). See
+[Signed messages](./didcomm-protocols.md#signed-messages).
+
 ## The allocator
 
 The mediator binary uses **jemalloc** (the `jemalloc` feature, on by default).

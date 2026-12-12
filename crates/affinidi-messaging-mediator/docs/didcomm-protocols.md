@@ -15,6 +15,41 @@ Authentication (`https://affinidi.com/atm/1.0/authenticate`) and out-of-band
 invitations run over the REST endpoints, not as DIDComm messages to the
 mediator.
 
+### Signed messages
+
+A signed (JWS) message, on its own or inside an encrypted envelope, is verified
+under the signer's key from their DID document's `authentication` keys:
+
+| Signer key in the DID document | JWS `alg` |
+|---|---|
+| Ed25519 (Multikey `0xed`, or `OKP` / `Ed25519` JWK) | `EdDSA` or `Ed25519` |
+| P-256 (Multikey `0x1200`, or `EC` / `P-256` JWK) | `ES256` |
+| secp256k1 (Multikey `0xe7`, or `EC` / `secp256k1` JWK) | `ES256K` |
+| ML-DSA-44 / -65 / -87 (Multikey `0x1210` / `0x1211` / `0x1212`, or an RFC 9964 `AKP` JWK) | `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` |
+
+An ML-DSA key decides its own parameter set: the header's `alg` must name it,
+and a header naming another parameter set or a classical `alg` is refused, so
+a header cannot choose the algorithm a key is checked under. Any other `alg`,
+`none` included, is refused before the signer's DID is resolved. ML-DSA needs
+the `post-quantum` feature (on by default). The mediator's own keys are
+unchanged: Ed25519 for signing, X25519 for key agreement.
+
+ML-DSA signatures and keys are large: an ML-DSA-87 signature is 4627 bytes and
+its public key 2592. A signed message is still far inside the default
+`message_size` (1 MiB): an ML-DSA-87 JWS is under 8 KiB with a short `kid`, and
+about 23 KiB with a `kid` as long as a `did:key` holding the key (about 30 KiB
+once base64url-encoded inside an encrypted envelope). A deployment that lowers
+`message_size` should keep it well above that, plus the message body.
+
+The signer's DID document must be hosted (`did:web`, `did:webvh`, …): a
+`did:key` or `did:peer:2` holding an ML-DSA key does not resolve yet, since
+`affinidi-did-common` 0.6.2 expands only classical keys from the DID itself.
+Such a DID is also longer than the resolver's 1000-byte limit (1804, 2678 and
+3552 bytes as a `did:key` for ML-DSA-44, -65 and -87).
+
+Trust Task proofs (`proof` on a Trust Task, `messaging/mux/*` statements) and
+TSP signatures are still verified with classical keys only; see the changelog.
+
 ---
 
 ## 1. Trust Ping 2.0
