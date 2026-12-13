@@ -510,7 +510,9 @@ tool:
 3. stores their secrets with the operating secrets, then stores the rotated
    log keys (the stored pre-rotation key signs the entry and becomes the
    update key; a fresh key is committed to as the next one);
-4. writes the new log entry to `did.jsonl`.
+4. writes the new log entry to `did.jsonl`;
+5. regenerates `did-web.json` from the new entry, if setup wrote one next
+   to `mediator.toml`.
 
 If it stops part-way, run it again: it reuses secrets it stored but did not
 publish and signs with whichever stored key the log commits to. A run that
@@ -525,8 +527,8 @@ Then:
 - **Republish the log** if it is also hosted somewhere other than the
   mediator, *after* the restart, so no sender sees a key the mediator
   cannot yet open.
-- `did-web.json`, if you serve the did:web form, is not updated; regenerate
-  it from the new document or stop serving it.
+- **Republish `did-web.json`** wherever you host the did:web form, after
+  the restart.
 
 A VTA-managed mediator takes its keys and document from the VTA: add the
 keys there, then restart the mediator. For a log you maintain by hand,

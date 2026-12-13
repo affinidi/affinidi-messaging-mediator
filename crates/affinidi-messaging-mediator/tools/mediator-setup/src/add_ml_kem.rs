@@ -8,7 +8,8 @@
 //! are unaffected.
 //!
 //! Writes, in this order: the operating secrets (with the new ML-KEM
-//! secrets), the rotated log update keys, then `did.jsonl`. A run that stops
+//! secrets), the rotated log update keys, `did.jsonl`, then `did-web.json`
+//! when setup wrote one. A run that stops
 //! part-way is completed by running it again: secrets already stored but
 //! not yet published are reused, and the signer is whichever stored key the
 //! log's pre-rotation commitment names.
@@ -23,10 +24,11 @@ use didwebvh_rs::{
     update::{UpdateDIDConfig, update_did},
 };
 
+use crate::config_writer;
 use crate::consts::{KIND_WEBVH_UPDATE_KEYS, WEBVH_UPDATE_KEYS};
 use crate::generators::did_webvh::{
-    ML_KEM_768_FRAGMENT, ML_KEM_1024_FRAGMENT, WebvhUpdateKeys, opt_in_to_pq_hybrid,
-    webvh_signing_key,
+    ML_KEM_768_FRAGMENT, ML_KEM_1024_FRAGMENT, WebvhUpdateKeys, log_webvh_did, opt_in_to_pq_hybrid,
+    webvh_log_to_did_web, webvh_signing_key,
 };
 
 /// Envelope kind of the [`OPERATING_SECRETS`] entry, as the mediator reads it.
@@ -289,6 +291,10 @@ pub async fn run_add_ml_kem(config_path: &str) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", log_path.display()))?;
 
     let Some(update) = add_ml_kem_entry(&log, operating_secrets, update_keys).await? else {
+        // A run that stopped after the log write still owes did-web.json.
+        if let Some(path) = refresh_did_web(config_path, &log)? {
+            out!("Updated {} from {}.", path.display(), log_path.display());
+        }
         out!("The mediator DID already publishes ML-KEM-1024 and ML-KEM-768 keys; nothing to do.");
         return Ok(());
     };
@@ -318,12 +324,42 @@ pub async fn run_add_ml_kem(config_path: &str) -> anyhow::Result<()> {
     for id in &update.added {
         out!("  \x1b[32m\u{2714}\x1b[0m {id}");
     }
+    if let Some(path) = refresh_did_web(config_path, &update.log)? {
+        out!("Updated {} to match.", path.display());
+    }
     out!(
         "Restart the mediator so it loads the new secrets and serves the new log. If the \
-         log is also published elsewhere, publish this did.jsonl there after the restart. \
+         log or its did:web form is also published elsewhere, publish did.jsonl and \
+         did-web.json there after the restart. \
          Senders pick the keys up when their cached copy of the DID document expires."
     );
     Ok(())
+}
+
+/// Regenerate the `did-web.json` that setup writes next to `config_path`
+/// from the last entry of `log`. Does nothing when there is no such file;
+/// `Ok(Some(path))` when it was rewritten.
+fn refresh_did_web(config_path: &Path, log: &str) -> anyhow::Result<Option<PathBuf>> {
+    let path = config_writer::dir_of(config_path).join("did-web.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let retry = "re-run --add-ml-kem to retry";
+    let webvh_did = log_webvh_did(log)
+        .ok_or_else(|| anyhow::anyhow!("did.jsonl names no did:webvh DID; {retry}"))?;
+    let entry = log
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("did.jsonl is empty"))?;
+    let (_, doc) = webvh_log_to_did_web(entry, &webvh_did)
+        .map_err(|e| anyhow::anyhow!("Could not derive the did:web document: {e}; {retry}"))?;
+    let body = format!("{}\n", doc.trim_end_matches('\n'));
+    if std::fs::read_to_string(&path).is_ok_and(|current| current == body) {
+        return Ok(None);
+    }
+    crate::secure_fs::write_sensitive(&path, body)
+        .map_err(|e| anyhow::anyhow!("Failed to write {}: {e}; {retry}", path.display()))?;
+    Ok(Some(path))
 }
 
 /// The local file `[server].did_web_self_hosted` names, relative paths
@@ -429,6 +465,40 @@ mod tests {
         assert_eq!(update.added.len(), 1);
         assert!(update.added[0].ends_with("#key-7"), "{:?}", update.added);
         assert_eq!(update.operating_secrets.len(), secrets.len() + 1);
+    }
+
+    /// `did-web.json` written at setup is regenerated from the new entry, so
+    /// it lists the ML-KEM keys; without one, none is created.
+    #[tokio::test]
+    async fn did_web_json_follows_the_new_entry() {
+        let (log, secrets, keys) = generated(&[]).await;
+        let update = add_ml_kem_entry(&log, secrets, keys)
+            .await
+            .unwrap()
+            .expect("an update");
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = dir.path().join("mediator.toml");
+        let did_web = dir.path().join("did-web.json");
+
+        assert!(refresh_did_web(&config, &update.log).unwrap().is_none());
+        assert!(!did_web.exists());
+
+        let webvh_did = log_webvh_did(&log).unwrap();
+        let (_, stale) = webvh_log_to_did_web(log.trim_end(), &webvh_did).unwrap();
+        std::fs::write(&did_web, stale).unwrap();
+        assert_eq!(
+            refresh_did_web(&config, &update.log).unwrap(),
+            Some(did_web.clone())
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&did_web).unwrap()).unwrap();
+        let ka = doc["keyAgreement"].to_string();
+        for (_, standard) in ML_KEM_KEYS {
+            assert!(ka.contains(&format!("#{standard}")), "{standard} in {ka}");
+        }
+        assert!(doc["id"].as_str().unwrap().starts_with("did:web:"));
+        // Already current: left alone.
+        assert!(refresh_did_web(&config, &update.log).unwrap().is_none());
     }
 
     /// A run that stored the secrets and rotated keys but not the log is
