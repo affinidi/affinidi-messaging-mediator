@@ -24,13 +24,20 @@ use didwebvh_rs::{
 };
 
 use crate::consts::{KIND_WEBVH_UPDATE_KEYS, WEBVH_UPDATE_KEYS};
-use crate::generators::did_webvh::{WebvhUpdateKeys, opt_in_to_pq_hybrid, webvh_signing_key};
+use crate::generators::did_webvh::{
+    ML_KEM_768_FRAGMENT, ML_KEM_1024_FRAGMENT, WebvhUpdateKeys, opt_in_to_pq_hybrid,
+    webvh_signing_key,
+};
 
 /// Envelope kind of the [`OPERATING_SECRETS`] entry, as the mediator reads it.
 const KIND_OPERATING_SECRETS: &str = "operating-secrets";
 
-/// The parameter sets a post-quantum mediator publishes, strongest first.
-const ML_KEM_KEY_TYPES: [KeyType; 2] = [KeyType::MlKem1024, KeyType::MlKem768];
+/// The parameter sets a post-quantum mediator publishes, strongest first,
+/// with the fragments the `ml-kem-1024` key suite gives them.
+const ML_KEM_KEYS: [(KeyType, &str); 2] = [
+    (KeyType::MlKem1024, ML_KEM_1024_FRAGMENT),
+    (KeyType::MlKem768, ML_KEM_768_FRAGMENT),
+];
 
 /// The result of [`add_ml_kem_entry`]: what to store and publish.
 pub struct MlKemUpdate {
@@ -120,7 +127,7 @@ pub async fn add_ml_kem_entry(
         .ok_or_else(|| anyhow::anyhow!("the operating secrets hold no X25519 key"))?;
 
     let mut new_keys: Vec<(String, String)> = Vec::new();
-    for key_type in ML_KEM_KEY_TYPES {
+    for (key_type, standard) in ML_KEM_KEYS {
         let of_type = |s: &&Secret| s.get_key_type() == key_type;
         if operating_secrets
             .iter()
@@ -137,7 +144,11 @@ pub async fn add_ml_kem_entry(
         let frag = match pending {
             Some(frag) => frag,
             None => {
-                let frag = free_fragment(&taken);
+                let frag = if taken.iter().any(|t| t == standard) {
+                    free_fragment(&taken)
+                } else {
+                    standard.to_string()
+                };
                 let key = match key_type {
                     KeyType::MlKem1024 => Secret::generate_ml_kem_1024(None, None),
                     _ => Secret::generate_ml_kem_768(None, None),
@@ -380,7 +391,7 @@ mod tests {
             "X25519 kept: {ka:?}"
         );
         assert!(recipient_pq_key(&doc, &ka).is_some());
-        for key_type in ML_KEM_KEY_TYPES {
+        for (key_type, standard) in ML_KEM_KEYS {
             let secret = update
                 .operating_secrets
                 .iter()
@@ -390,6 +401,11 @@ mod tests {
                 ka.contains(&secret.id.as_str()),
                 "{} in keyAgreement",
                 secret.id
+            );
+            assert_eq!(
+                fragment(&secret.id),
+                Some(standard),
+                "as the key suite places it"
             );
         }
         assert_eq!(update.operating_secrets.len(), secrets.len() + 2);
