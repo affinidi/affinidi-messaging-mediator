@@ -5,7 +5,8 @@
 //! `DEFAULT_MAX_AGE`/`DEFAULT_EXPIRY_HORIZON`/`DEFAULT_SKEW`).
 //!
 //! An inbound document's attacker-controlled `issuedAt`/`expiresAt`
-//! timestamps flow into `DateTime<Utc>` arithmetic — the same shape as an
+//! timestamps flow into `SystemTime` arithmetic (`trust-tasks-rs` 0.46 reads
+//! each `Rfc3339Timestamp` as an instant through `system_time()`) — the same shape as an
 //! earlier WebSocket session-expiry integer-underflow bug. Reachable, authenticated-remote, via
 //! `crate::messages::protocols::trust_tasks::process` -> `::consume` ->
 //! `trust_task_verify::accept` -> `::check` (freshness) -> `::claim`
@@ -24,9 +25,10 @@
 //!     if is_consequential(policy) { FreshnessPolicy::consequential() }
 //!     else { FreshnessPolicy::default() }
 //! }
-//! fn retention_end(doc, policy, now) -> DateTime<Utc> {
-//!     freshness_for(policy).record_expiry(doc, now).unwrap_or_else(|| {
-//!         doc.issued_at.unwrap_or(now) + DEFAULT_MAX_AGE + freshness.skew
+//! fn retention_end(doc, policy, now) -> Option<SystemTime> {
+//!     freshness_for(policy).record_expiry(doc, now).or_else(|| {
+//!         doc.issued_at.as_ref().map_or(now, |at| at.system_time())
+//!             .checked_add(DEFAULT_MAX_AGE)?.checked_add(freshness.skew)
 //!     })
 //! }
 //! ```
@@ -43,46 +45,61 @@
 //!     (expiry-within-horizon, expiry-clamped-to-horizon,
 //!     no-expiry/max-age fallback) reproduced independently with checked
 //!     arithmetic and compared against the live call. Outside the guarded
-//!     order the live call can overflow near `DateTime::<Utc>::MAX_UTC`; that
-//!     is tolerated only where the checked reference also has no
+//!     order the live call could overflow near the end of the representable
+//!     range; that is tolerated only where the checked reference also has no
 //!     representable answer.
 //!
 //! Part 3 pins the two structural facts that keep `retention_end`'s
-//! unchecked fallback formula out of reach in production.
+//! fallback formula out of reach in production.
+//!
+//! A document's timestamps are RFC 3339 text with a four-digit year, so the
+//! extremes an attacker can send are `0000-01-01T00:00:00Z` and
+//! `9999-12-31T23:59:59Z`; `SystemTime` holds both on every target the
+//! mediator runs on.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use affinidi_time::Rfc3339Timestamp;
 use proptest::prelude::*;
 use serde_json::json;
 use trust_tasks_rs::{
     DEFAULT_EXPIRY_HORIZON, DEFAULT_MAX_AGE, DEFAULT_SKEW, FreshnessPolicy, TrustTask, TypeUri,
 };
 
-/// chrono's own representable-range endpoints, as `i64` Unix seconds — used
-/// to keep the property-test generators inside constructible territory
-/// (constructing a `DateTime<Utc>` outside this range is covered separately,
-/// deterministically, by [`boundary_timestamps`]).
-const MIN_TS: i64 = -8_334_601_228_800; // DateTime::<Utc>::MIN_UTC
-const MAX_TS: i64 = 8_210_266_876_799; // DateTime::<Utc>::MAX_UTC
+/// The representable range of an RFC 3339 `date-time` (four-digit year), as
+/// Unix seconds: `0000-01-01T00:00:00Z` and `9999-12-31T23:59:59Z`.
+const MIN_TS: i64 = -62_167_219_200;
+const MAX_TS: i64 = 253_402_300_799;
+
+fn at(secs: i64) -> SystemTime {
+    affinidi_time::from_unix_seconds(secs).expect("in SystemTime's range")
+}
+
+fn secs(t: SystemTime) -> i64 {
+    affinidi_time::unix_seconds(t)
+}
 
 /// Build a `TrustTask<Value>` the same shape `trust_tasks::consume` hands to
-/// `trust_task_verify::accept` after `serde_json::from_value` — same public
-/// struct, same pub fields (`document.rs`'s `TrustTask<P>` derives
-/// `Deserialize`, and `issued_at`/`expires_at` are plain pub
-/// `Option<DateTime<Utc>>`), just constructed directly rather than via a JSON
-/// string so the test can reach genuinely extreme `DateTime<Utc>` values that
-/// RFC3339 string parsing (4-digit year) could not spell.
+/// `trust_task_verify::accept` after `serde_json::from_value`: the same pub
+/// fields, here `Option<Rfc3339Timestamp>`. A time the format cannot write
+/// (outside the four-digit years) cannot arrive in a document, so it is
+/// dropped to `None` — the caller filters those cases out first.
 fn doc(
-    issued_at: Option<DateTime<Utc>>,
-    expires_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
+    expires_at: Option<SystemTime>,
 ) -> TrustTask<serde_json::Value> {
     let mut d = TrustTask::new(
         "urn:uuid:00000000-0000-4000-8000-000000000000",
         TypeUri::canonical("messaging/account/update", 0, 1).expect("canonical type uri"),
         json!({"did": "did:example:abc", "accountType": "standard"}),
     );
-    d.issued_at = issued_at;
-    d.expires_at = expires_at;
+    d.issued_at = issued_at.map(stamp);
+    d.expires_at = expires_at.map(stamp);
     d
+}
+
+fn stamp(t: SystemTime) -> Rfc3339Timestamp {
+    Rfc3339Timestamp::from_system_time(t).expect("a four-digit-year instant")
 }
 
 /// The two policies `freshness_for` ever produces — verbatim constructors,
@@ -94,30 +111,36 @@ fn default_policy() -> FreshnessPolicy {
     FreshnessPolicy::default()
 }
 
-/// Boundary-value-injected candidate timestamps (adapted to
-/// `DateTime<Utc>`): the representable-range extremes and points near them,
-/// the Unix epoch, and points near "now".
-fn boundary_timestamps(now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+/// The clock, to whole seconds (as the mediator's own `now` is).
+fn now() -> SystemTime {
+    at(secs(affinidi_time::now()))
+}
+
+/// Boundary-value-injected candidate timestamps: the extremes a document can
+/// spell and points near them, the Unix epoch, and points near "now".
+fn boundary_timestamps(now: SystemTime) -> Vec<SystemTime> {
+    let one = Duration::from_secs(1);
+    let day = Duration::from_secs(86_400);
     let mut v = vec![
-        DateTime::<Utc>::MIN_UTC,
-        DateTime::<Utc>::MIN_UTC + TimeDelta::seconds(1),
-        DateTime::<Utc>::MAX_UTC,
-        DateTime::<Utc>::MAX_UTC - TimeDelta::seconds(1),
-        DateTime::<Utc>::MAX_UTC - TimeDelta::days(30),
-        DateTime::<Utc>::MAX_UTC - TimeDelta::days(30) - TimeDelta::seconds(61),
-        DateTime::<Utc>::MAX_UTC - TimeDelta::days(30) - TimeDelta::seconds(59),
-        DateTime::<Utc>::UNIX_EPOCH,
-        DateTime::<Utc>::UNIX_EPOCH - TimeDelta::seconds(1),
+        at(MIN_TS),
+        at(MIN_TS) + one,
+        at(MAX_TS),
+        at(MAX_TS) - one,
+        at(MAX_TS) - day * 30,
+        at(MAX_TS) - day * 30 - Duration::from_secs(61),
+        at(MAX_TS) - day * 30 - Duration::from_secs(59),
+        UNIX_EPOCH,
+        UNIX_EPOCH - one,
         now,
-        now - TimeDelta::seconds(1),
-        now + TimeDelta::seconds(1),
+        now - one,
+        now + one,
         now - DEFAULT_MAX_AGE,
-        now - DEFAULT_MAX_AGE - TimeDelta::seconds(1),
-        now - DEFAULT_MAX_AGE + TimeDelta::seconds(1),
+        now - DEFAULT_MAX_AGE - one,
+        now - DEFAULT_MAX_AGE + one,
         now - DEFAULT_EXPIRY_HORIZON,
         now + DEFAULT_EXPIRY_HORIZON,
         now + DEFAULT_SKEW,
-        now + DEFAULT_SKEW + TimeDelta::seconds(1),
+        now + DEFAULT_SKEW + one,
     ];
     v.dedup();
     v
@@ -129,7 +152,7 @@ fn boundary_timestamps(now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
 /// by the time `claim()`/`retention_end()`/`record_expiry()` run, because
 /// `check()` calls `validate_freshness` first and `?`-short-circuits on
 /// `Err`. Mirrors check (A) in `trust-tasks-rs`'s `validate_freshness`.
-fn realistically_reachable(issued_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+fn realistically_reachable(issued_at: Option<SystemTime>, now: SystemTime) -> bool {
     match issued_at {
         Some(i) => i <= now + DEFAULT_SKEW,
         None => true,
@@ -143,7 +166,7 @@ fn realistically_reachable(issued_at: Option<DateTime<Utc>>, now: DateTime<Utc>)
 
 #[test]
 fn realistic_boundary_matrix_through_the_guarded_order_never_panics() {
-    let now = Utc::now();
+    let now = now();
     let stamps = boundary_timestamps(now);
     let policies = [
         ("default", default_policy()),
@@ -187,13 +210,13 @@ fn realistic_boundary_matrix_through_the_guarded_order_never_panics() {
                     if let (Some(i), Some(e)) = (issued, expires) {
                         assert!(
                             e > i,
-                            "accepted expiresAt <= issuedAt: issued={i} expires={e}"
+                            "accepted expiresAt <= issuedAt: issued={i:?} expires={e:?}"
                         );
                     }
                     if let Some(i) = issued {
                         assert!(
                             i <= now + policy.skew,
-                            "accepted a future-dated issuedAt beyond skew: {i} vs now={now}"
+                            "accepted a future-dated issuedAt beyond skew: {i:?} vs now={now:?}"
                         );
                     }
                     let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -224,7 +247,7 @@ fn realistic_boundary_matrix_through_the_guarded_order_never_panics() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(4000))]
 
-    /// Property fuzz over randomized (bounded-to-constructible,
+    /// Property fuzz over randomized (bounded-to-representable,
     /// boundary-biased) timestamps, both policies, real `now`, restricted to
     /// `issued_at` values `validate_freshness`'s own future-dating guard
     /// would actually let through in production — i.e. the realistic,
@@ -242,7 +265,7 @@ proptest! {
             1 => Just(-300i64),            // DEFAULT_MAX_AGE
             1 => Just(-301i64),
             1 => Just(-2_592_000i64),      // DEFAULT_EXPIRY_HORIZON (30d)
-            10 => -400_000_000_000i64..=60i64, // random past, up to +60s (skew) future
+            10 => -100_000_000_000i64..=60i64, // random past, up to +60s (skew) future
         ],
         expires_present in any::<bool>(),
         expires_secs in prop_oneof![
@@ -255,23 +278,15 @@ proptest! {
         ],
         use_consequential in any::<bool>(),
     ) {
-        let now = Utc::now();
+        let now = now();
         let policy = if use_consequential { consequential() } else { default_policy() };
 
-        let issued = if issued_present {
-            // Clamp into chrono's representable range rather than reject —
-            // keeps every generated case usable instead of burning the
-            // proptest global-reject budget on out-of-range raw seconds.
-            let secs = (now.timestamp() + issued_offset_secs).clamp(MIN_TS, MAX_TS);
-            DateTime::<Utc>::from_timestamp(secs, 0)
-        } else {
-            None
-        };
-        let expires = if expires_present {
-            DateTime::<Utc>::from_timestamp(expires_secs.clamp(MIN_TS, MAX_TS), 0)
-        } else {
-            None
-        };
+        // Clamp into the representable range rather than reject — keeps every
+        // generated case usable instead of burning the proptest global-reject
+        // budget on out-of-range raw seconds.
+        let issued = issued_present
+            .then(|| at((secs(now) + issued_offset_secs).clamp(MIN_TS, MAX_TS)));
+        let expires = expires_present.then(|| at(expires_secs.clamp(MIN_TS, MAX_TS)));
 
         prop_assume!(realistically_reachable(issued, now));
 
@@ -309,6 +324,48 @@ proptest! {
             }
         }
     }
+
+    /// The same instant written in another offset is the same instant: the
+    /// generated type keeps each text (so `==` tells them apart), and the
+    /// verdict must not.
+    #[test]
+    fn an_offset_does_not_change_the_verdict(
+        issued_offset_secs in -400i64..=60i64,
+        expires_after in prop_oneof![Just(None), (1i64..=3_000_000).prop_map(Some)],
+        offset_minutes in prop_oneof![Just(330i32), Just(-480i32), Just(0i32), -1_439i32..=1_439],
+        use_consequential in any::<bool>(),
+    ) {
+        let now = now();
+        let policy = if use_consequential { consequential() } else { default_policy() };
+        let issued = at(secs(now) + issued_offset_secs);
+        let expires = expires_after.map(|d| at(secs(issued) + d));
+        let utc = doc(Some(issued), expires);
+        let mut shifted = utc.clone();
+        shifted.issued_at = Some(in_offset(issued, offset_minutes));
+        shifted.expires_at = expires.map(|e| in_offset(e, offset_minutes));
+        prop_assert_eq!(
+            utc.validate_freshness(now, &policy).is_ok(),
+            shifted.validate_freshness(now, &policy).is_ok()
+        );
+        prop_assert_eq!(policy.record_expiry(&utc, now), policy.record_expiry(&shifted, now));
+    }
+}
+
+/// `t` written as RFC 3339 at `offset_minutes` east of UTC.
+fn in_offset(t: SystemTime, offset_minutes: i32) -> Rfc3339Timestamp {
+    let local = secs(t) + i64::from(offset_minutes) * 60;
+    let base = affinidi_time::format_rfc3339_secs(at(local)).unwrap();
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let m = offset_minutes.unsigned_abs();
+    let text = format!(
+        "{}{sign}{:02}:{:02}",
+        base.trim_end_matches('Z'),
+        m / 60,
+        m % 60
+    );
+    let parsed = Rfc3339Timestamp::parse(text).unwrap();
+    assert_eq!(parsed.system_time(), t);
+    parsed
 }
 
 // ============================================================================
@@ -323,30 +380,30 @@ proptest! {
 /// including by panicking where this does not.
 fn reference_record_expiry(
     policy: &FreshnessPolicy,
-    issued_at: Option<DateTime<Utc>>,
-    expires_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    issued_at: Option<SystemTime>,
+    expires_at: Option<SystemTime>,
+    now: SystemTime,
+) -> Option<SystemTime> {
     if let Some(expires_at) = expires_at {
         let horizon_end = policy
             .expiry_horizon
             .zip(issued_at)
-            .and_then(|(h, i)| i.checked_add_signed(h));
+            .and_then(|(h, i)| i.checked_add(h));
         return Some(match horizon_end {
-            Some(he) if expires_at > he => return he.checked_add_signed(policy.skew),
+            Some(he) if expires_at > he => return he.checked_add(policy.skew),
             _ => expires_at,
         });
     }
     let max_age = policy.max_age?;
     issued_at
         .unwrap_or(now)
-        .checked_add_signed(max_age)?
-        .checked_add_signed(policy.skew)
+        .checked_add(max_age)?
+        .checked_add(policy.skew)
 }
 
 #[test]
 fn record_expiry_matches_its_documented_formula() {
-    let now = Utc::now();
+    let now = now();
     let stamps = boundary_timestamps(now);
     let mut matched = 0usize;
     let mut unexpected_divergence = Vec::new();
@@ -386,13 +443,10 @@ fn record_expiry_matches_its_documented_formula() {
                         }
                     }
                     Err(_) => {
-                        // The live implementation uses unchecked arithmetic
-                        // and panics on genuine `DateTime<Utc>` overflow.
                         // Acceptable only where there is no representable
                         // answer, i.e. the checked reference is `None` too
-                        // (asserted below). Unreachable in production: the
-                        // guard-first order (Part 1) never gets this far
-                        // with such a timestamp.
+                        // (asserted below). 0.46 uses checked arithmetic, so
+                        // this should not happen at all.
                         if expected.is_some() {
                             unexpected_divergence.push(format!(
                                 "record_expiry panicked where a representable answer exists: \
@@ -424,43 +478,37 @@ fn record_expiry_matches_its_documented_formula() {
 }
 
 // ============================================================================
-// Part 3 — why `retention_end`'s fallback formula
-// (`doc.issued_at.unwrap_or(now) + DEFAULT_MAX_AGE + freshness.skew`, unchecked
-// arithmetic) cannot overflow in production.
+// Part 3 — why `retention_end`'s fallback formula cannot be reached with an
+// overflowing instant in production.
 // ============================================================================
 
 /// First reason: the guard that runs first in production (`now` is the real
-/// wall clock, nowhere near `MAX_UTC`) rejects a document stamped close
-/// enough to `DateTime::<Utc>::MAX_UTC` to overflow the fallback formula, as
-/// future-dated, before any retention arithmetic runs.
+/// wall clock, nowhere near the year 9999) rejects a document stamped at the
+/// end of the representable range as future-dated, before any retention
+/// arithmetic runs.
 #[test]
-fn freshness_guard_rejects_an_issued_at_that_would_overflow_retention() {
-    let near_max = DateTime::<Utc>::MAX_UTC - TimeDelta::seconds(30);
-    assert!(
-        near_max
-            .checked_add_signed(DEFAULT_MAX_AGE + DEFAULT_SKEW)
-            .is_none(),
-        "test premise: this issuedAt overflows the fallback formula"
-    );
-    let now = Utc::now();
+fn freshness_guard_rejects_an_issued_at_at_the_end_of_the_range() {
+    let near_max = at(MAX_TS) - Duration::from_secs(30);
+    let now = now();
     for policy in [default_policy(), consequential()] {
         let d = doc(Some(near_max), None);
         assert!(
             d.validate_freshness(now, &policy).is_err(),
-            "a document stamped near DateTime::<Utc>::MAX_UTC must be rejected as \
+            "a document stamped near 9999-12-31T23:59:59Z must be rejected as \
              future-dated before any retention arithmetic runs"
         );
     }
 }
 
 /// Second, independent reason: the fallback formula is dead code for a
-/// recorded (consequential) task: `record_expiry` never returns `None` for `consequential()`,
-/// because `consequential()` always sets `max_age`. Exhaustive over the
+/// recorded (consequential) task: `record_expiry` never returns `None` for
+/// `consequential()`, because `consequential()` always sets `max_age` and
+/// every instant a document can spell has room for it. Exhaustive over the
 /// boundary matrix, standing in for the infinite-domain claim ("for every
 /// `doc`").
 #[test]
 fn consequential_record_expiry_never_returns_none() {
-    let now = Utc::now();
+    let now = now();
     let stamps = boundary_timestamps(now);
     let policy = consequential();
     for issued in stamps
@@ -476,19 +524,16 @@ fn consequential_record_expiry_never_returns_none() {
             .chain(std::iter::once(None))
         {
             let d = doc(issued, expires);
-            if let Ok(end) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 policy.record_expiry(&d, now)
-            })) {
-                assert!(
-                    end.is_some(),
-                    "record_expiry returned None for consequential() — the max_age \
-                     invariant that keeps retention_end's fallback formula dead \
-                     code just broke (issued={issued:?}, expires={expires:?})"
-                );
-            }
-            // A panic here is the out-of-order overflow covered by
-            // `record_expiry_matches_its_documented_formula`, not re-asserted
-            // in this invariant-only test.
+            }))
+            .expect("record_expiry uses checked arithmetic and must not panic");
+            assert!(
+                end.is_some(),
+                "record_expiry returned None for consequential() — the max_age \
+                 invariant that keeps retention_end's fallback formula dead \
+                 code just broke (issued={issued:?}, expires={expires:?})"
+            );
         }
     }
 }

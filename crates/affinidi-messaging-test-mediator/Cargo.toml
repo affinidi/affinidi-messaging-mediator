@@ -121,6 +121,8 @@ trust-tasks-rs.workspace = true
 ## Verifies the mediator's signed Trust Task responses.
 trust-tasks-proof = { workspace = true, features = ["affinidi"] }
 affinidi-data-integrity.workspace = true
+## Reads the generated `Rfc3339Timestamp`s in the Trust Tasks tests as instants.
+affinidi-time.workspace = true
 ## Tracing subscriber for test diagnostics.
 tracing-subscriber = { workspace = true, features = ["default", "env-filter", "fmt"] }
 ## WebSocket handshake test.
@@ -138,7 +140,7 @@ axum.workspace = true
 ## (`soft_restart_websocket`, `tsp_*`). They lived in that crate's own tests
 ## until the mediator moved out of affinidi-tdk-rs; a dev-dependency there on
 ## this crate would make a cross-repository cycle, so they run here instead.
-affinidi-messaging-didcomm-service = { version = "0.42.0", features = ["tsp"] }
+affinidi-messaging-didcomm-service = { version = "0.43.0", features = ["tsp"] }
 ## `affinidi_tdk::messaging::ATM` for the TSP transport-adapter test.
 affinidi-tdk = { workspace = true, features = ["did-peer", "messaging"] }
 affinidi-tdk-common.workspace = true

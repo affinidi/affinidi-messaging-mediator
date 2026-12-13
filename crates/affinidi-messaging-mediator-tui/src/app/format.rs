@@ -2,6 +2,7 @@
 //! widths. Pure functions, shared by every screen.
 
 use affinidi_messaging_mediator_admin::AddressBook;
+use affinidi_time::Rfc3339Timestamp;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -34,22 +35,29 @@ pub(crate) fn short_did(s: &str) -> String {
 }
 
 /// A time of day, local: `HH:MM:SS`.
-pub(crate) fn time_of(at: &DateTime<Utc>) -> String {
-    at.with_timezone(&chrono::Local)
+/// The instant a mediator timestamp names, whatever offset it was written in.
+pub(crate) fn utc(at: &Rfc3339Timestamp) -> DateTime<Utc> {
+    DateTime::<Utc>::from(at.system_time())
+}
+
+pub(crate) fn time_of(at: &Rfc3339Timestamp) -> String {
+    utc(at)
+        .with_timezone(&chrono::Local)
         .format("%H:%M:%S")
         .to_string()
 }
 
 /// An audit time, local: `MM-DD HH:MM:SS`.
-pub(crate) fn when_of(at: &DateTime<Utc>) -> String {
-    at.with_timezone(&chrono::Local)
+pub(crate) fn when_of(at: &Rfc3339Timestamp) -> String {
+    utc(at)
+        .with_timezone(&chrono::Local)
         .format("%m-%d %H:%M:%S")
         .to_string()
 }
 
 /// An instant as a column shows it: `YYYY-MM-DD HH:MM:SS`, UTC.
-pub(crate) fn stamp(at: &DateTime<Utc>) -> String {
-    at.format("%Y-%m-%d %H:%M:%S").to_string()
+pub(crate) fn stamp(at: &Rfc3339Timestamp) -> String {
+    utc(at).format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 pub(crate) fn human_secs(s: Option<u64>) -> String {
@@ -65,13 +73,13 @@ pub(crate) fn human_secs(s: Option<u64>) -> String {
 /// How long ago `at` was, for the activity columns. A mediator that doesn't
 /// serve the times, or has none for the account, gives `None` — shown the
 /// same as any other unknown ("–").
-pub(crate) fn ago(at: Option<DateTime<Utc>>) -> String {
+pub(crate) fn ago(at: Option<&Rfc3339Timestamp>) -> String {
     let Some(at) = at else {
         return "–".into();
     };
     // A time slightly in the future (clock skew between mediator and console)
     // reads as "now" rather than as a negative age.
-    let secs = (Utc::now() - at).num_seconds().max(0) as u64;
+    let secs = (Utc::now() - utc(at)).num_seconds().max(0) as u64;
     human_secs(Some(secs))
 }
 
@@ -212,8 +220,25 @@ mod tests {
     #[test]
     fn an_age_is_never_negative_and_unknown_is_a_dash() {
         assert_eq!(ago(None), "–");
-        assert_eq!(ago(Some(Utc::now() + chrono::Duration::seconds(30))), "0s");
-        assert_eq!(ago(Some(Utc::now() - chrono::Duration::minutes(5))), "5m");
+        let at = |t: std::time::SystemTime| Rfc3339Timestamp::from_system_time(t).unwrap();
+        let now = affinidi_time::now();
+        assert_eq!(
+            ago(Some(&at(now + std::time::Duration::from_secs(30)))),
+            "0s"
+        );
+        assert_eq!(
+            ago(Some(&at(now - std::time::Duration::from_secs(300)))),
+            "5m"
+        );
+        // Read as an instant: five minutes ago written at +05:30 is five
+        // minutes ago.
+        let ist = Rfc3339Timestamp::parse(
+            utc(&at(now - std::time::Duration::from_secs(300)))
+                .with_timezone(&chrono::FixedOffset::east_opt(19_800).unwrap())
+                .to_rfc3339(),
+        )
+        .unwrap();
+        assert_eq!(ago(Some(&ist)), "5m");
     }
 
     #[test]

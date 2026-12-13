@@ -45,25 +45,33 @@ rust-version = "1.95.0"
 # affinidi-data-integrity 0.8.7 / did-common 0.4.7 moved their public
 # `KeyType` to affinidi-crypto 0.3; every member must be on it too.
 affinidi-crypto = "0.5.2"
-affinidi-data-integrity = "0.10.2"
+affinidi-data-integrity = "0.11.0"
 affinidi-did-common = "0.6.3"
-affinidi-did-resolver-cache-sdk = "0.10.4"
+affinidi-did-resolver-cache-sdk = "0.11.0"
 affinidi-messaging-core = "0.1.15"
 affinidi-messaging-didcomm = "0.17.2"
 affinidi-messaging-didcomm-v1 = "0.4.0"
 affinidi-messaging-mediator-types = "0.2.0"
-affinidi-messaging-sdk = "0.54.5"
+affinidi-messaging-sdk = "0.55.0"
 affinidi-secrets-resolver = "0.7.2"
-affinidi-tdk = { version = "0.53.0", default-features = false }
-affinidi-tdk-common = "0.9"
-affinidi-tsp = "0.6.1"
-didwebvh-rs = "0.8.3"
-trust-tasks-proof = { version = "0.46", default-features = false }
-trust-tasks-rs = { version = "0.45", default-features = false }
-# affinidi-messaging-sdk 0.54 and this workspace are on the affinidi-tdk 0.53
-# generation. The mediator's task types come from the SDK, so trust-tasks must
-# move in step with it: SDK 0.54.4 accepts trust-tasks-rs 0.44 or 0.45, and
-# vta-sdk 0.107 is the first VTI release that does too.
+affinidi-tdk = { version = "0.55.0", default-features = false }
+affinidi-tdk-common = "0.10"
+# RFC 3339 timestamps over std time types: the date-time type trust-tasks-rs
+# 0.46 generates (`Rfc3339Timestamp`) and the clock it is read against.
+affinidi-time = "0.1.1"
+affinidi-tsp = "0.7.0"
+didwebvh-rs = "0.10"
+trust-tasks-proof = { version = "0.47.0", default-features = false }
+trust-tasks-rs = { version = "0.46.0", default-features = false }
+# affinidi-messaging-sdk 0.55 and this workspace are on the affinidi-tdk 0.55
+# generation, the chrono-free one. The mediator's task types come from the SDK,
+# so trust-tasks must move in step with it: SDK 0.55 is on trust-tasks-rs 0.46,
+# trust-tasks-proof 0.47 and trust-tasks-build 0.4.
+#
+# vta-sdk 0.107 is still on the 0.53 / trust-tasks-rs 0.45 generation, and no
+# vta-sdk release is on 0.55 yet, so the `vta` feature brings that generation
+# in alongside this one (listed in scripts/version-duplicates-allow.txt). Move
+# it once VTI publishes a vta-sdk on SDK 0.55.
 vta-sdk = "0.107"
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────

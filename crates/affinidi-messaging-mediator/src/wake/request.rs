@@ -96,7 +96,7 @@ pub(crate) async fn handle(
         raw,
         SpecPolicy::of::<wake_request::Payload>(),
         &sender,
-        now,
+        now.into(),
         state,
         session,
     )

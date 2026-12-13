@@ -332,7 +332,7 @@ async fn consume_task(
             // Accepted under the rules of the version that was sent.
             newer.map_or_else(|| task.spec_policy(), NewerVersion::spec_policy),
             &sender_did,
-            now,
+            now.into(),
             state,
             session,
         )
@@ -755,8 +755,8 @@ fn downcast<P: serde::de::DeserializeOwned>(
         type_uri: doc.type_uri.clone(),
         issuer: doc.issuer.clone(),
         recipient: doc.recipient.clone(),
-        issued_at: doc.issued_at,
-        expires_at: doc.expires_at,
+        issued_at: doc.issued_at.clone(),
+        expires_at: doc.expires_at.clone(),
         payload,
         context: doc.context.clone(),
         proof: doc.proof.clone(),
@@ -854,18 +854,22 @@ pub(crate) fn validate_tt_basic<P>(
     mediator_did: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), MediatorError> {
-    typed.validate_basic(now, mediator_did).map_err(|reason| {
-        // `expired` or `wrongRecipient`, as the framework names them.
-        tt_problem(
-            session,
-            reason.code().as_str(),
-            format!(
-                "Trust Task failed basic validation: {}",
-                reason.wire_message()
-            ),
-            StatusCode::FORBIDDEN,
-        )
-    })
+    // Read as an instant, never as text: the framework compares `expiresAt`'s
+    // `system_time()` with this.
+    typed
+        .validate_basic(now.into(), mediator_did)
+        .map_err(|reason| {
+            // `expired` or `wrongRecipient`, as the framework names them.
+            tt_problem(
+                session,
+                reason.code().as_str(),
+                format!(
+                    "Trust Task failed basic validation: {}",
+                    reason.wire_message()
+                ),
+                StatusCode::FORBIDDEN,
+            )
+        })
 }
 
 /// Finish a generated document builder.
@@ -957,7 +961,7 @@ async fn consume_ping(
         ConsumeChecks::not_consequential(),
         doc,
         mediator_did,
-        now,
+        now.into(),
         || Uuid::new_v4().to_string(),
         |req, _parties| async move {
             // `expect`, not `?`: this closure answers with a
@@ -967,7 +971,12 @@ async fn consume_ping(
             let response: ping::v0_1::Response = ping::v0_1::Response::builder()
                 .nonce(req.payload.nonce.clone())
                 .protocols(served_protocols())
-                .server_time(now)
+                // Whole seconds, as `now` (and so `serverTime` on the wire)
+                // always has been.
+                .server_time(
+                    affinidi_time::Rfc3339Timestamp::from_system_time_secs(now.into())
+                        .expect("the request's clock reading is a representable instant"),
+                )
                 .status(ping::v0_1::ResponseStatus::Ok)
                 .try_into()
                 .expect("every required member of the ping response is set above");

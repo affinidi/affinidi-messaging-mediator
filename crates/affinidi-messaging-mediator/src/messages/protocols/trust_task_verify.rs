@@ -31,13 +31,13 @@
 #![allow(deprecated)]
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_data_integrity::VerifyOptions;
 use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_mediator_common::store::TrustTaskClaim;
-use chrono::{DateTime, Utc};
 use http::StatusCode;
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{CachedDidResolver, Verifier};
@@ -152,7 +152,7 @@ pub(crate) async fn accept(
     raw: &Value,
     policy: SpecPolicy,
     sender_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     state: &SharedData,
     session: &Session,
 ) -> Result<(), MediatorError> {
@@ -215,7 +215,7 @@ pub(crate) async fn accept_strict(
     raw: &Value,
     policy: SpecPolicy,
     sender_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     state: &SharedData,
     session: &Session,
 ) -> Result<(), MediatorError> {
@@ -250,7 +250,7 @@ pub(crate) async fn check(
     raw: &Value,
     policy: SpecPolicy,
     sender_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     verifier: &Verifier,
 ) -> Result<(), Rejection> {
     // 1. Freshness. A type whose spec requires a proof or `issuedAt` is
@@ -319,13 +319,20 @@ async fn claim(
     doc: &TrustTask<Value>,
     policy: SpecPolicy,
     sender_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     state: &SharedData,
 ) -> Result<(), Rejection> {
     if !is_consequential(policy) {
         return Ok(());
     }
-    let retain_until = retention_end(doc, policy, now);
+    // No representable end (an instant past what the clock can hold) means
+    // no window to keep the record for: refuse rather than run the task
+    // unrecorded.
+    let retain_until = retention_end(doc, policy, now).ok_or_else(|| {
+        Rejection::PolicyViolation(
+            "the document's acceptance window has no representable end".into(),
+        )
+    })?;
 
     let digest = document_digest(doc)
         .map_err(|e| Rejection::PolicyViolation(format!("document digest: {e}")))?;
@@ -338,8 +345,8 @@ async fn claim(
         .trust_task_claim(
             &key,
             digest.as_str(),
-            retain_until.timestamp().max(0) as u64,
-            now.timestamp().max(0) as u64,
+            affinidi_time::unix_seconds(retain_until).max(0) as u64,
+            affinidi_time::unix_seconds(now).max(0) as u64,
         )
         .await
         .map_err(|e| Rejection::RecordUnavailable(e.to_string()))?;
@@ -359,12 +366,24 @@ async fn claim(
 /// record capped at `issuedAt` + max age would be dropped while the document
 /// is still acceptable, and a replay after that would run twice. The horizon
 /// is what stops a producer making the mediator hold a record for longer.
-fn retention_end(doc: &TrustTask<Value>, policy: SpecPolicy, now: DateTime<Utc>) -> DateTime<Utc> {
+///
+/// Instants are compared as instants (`system_time()`), never as the text the
+/// producer wrote. `None` when the end lies past what this platform's clock
+/// can hold; the caller refuses the task then.
+fn retention_end(
+    doc: &TrustTask<Value>,
+    policy: SpecPolicy,
+    now: SystemTime,
+) -> Option<SystemTime> {
     let freshness = freshness_for(policy);
-    freshness.record_expiry(doc, now).unwrap_or_else(|| {
+    freshness.record_expiry(doc, now).or_else(|| {
         // No `expiresAt` and no maximum age: the framework default. Only a
         // consequential task is recorded, and its policy sets both bounds.
-        doc.issued_at.unwrap_or(now) + DEFAULT_MAX_AGE + freshness.skew
+        doc.issued_at
+            .as_ref()
+            .map_or(now, |at| at.system_time())
+            .checked_add(DEFAULT_MAX_AGE)?
+            .checked_add(freshness.skew)
     })
 }
 
@@ -438,7 +457,7 @@ mod tests {
     use affinidi_did_common::DocumentExt;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use affinidi_secrets_resolver::secrets::Secret;
-    use chrono::TimeDelta;
+    use std::time::Duration;
     use trust_tasks_proof::affinidi::{
         ProofPurpose, ProofPurposeResolver, SignOptions, sign_trust_task,
     };
@@ -460,7 +479,7 @@ mod tests {
         (did, secret)
     }
 
-    fn doc_json(type_uri: &str, issuer: &str, issued_at: Option<DateTime<Utc>>) -> Value {
+    fn doc_json(type_uri: &str, issuer: &str, issued_at: Option<SystemTime>) -> Value {
         let mut doc = serde_json::json!({
             "id": "urn:uuid:5b1e0a1e-0000-4000-8000-000000000001",
             "type": type_uri,
@@ -469,7 +488,7 @@ mod tests {
             "payload": { "did": "abc", "accountType": "admin" },
         });
         if let Some(at) = issued_at {
-            doc["issuedAt"] = Value::String(at.to_rfc3339());
+            doc["issuedAt"] = Value::String(affinidi_time::format_rfc3339(at).unwrap());
         }
         doc
     }
@@ -499,7 +518,7 @@ mod tests {
             &doc,
             policy_of(&doc),
             sender,
-            Utc::now(),
+            affinidi_time::now(),
             &proof_verifier(resolver),
         )
         .await
@@ -514,16 +533,22 @@ mod tests {
         // A producer's `expiresAt` a year out must not make the mediator keep
         // the record a year: the document is acceptable only to the horizon.
         let (did, _) = did_key();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut doc = doc_json(ACCOUNT_UPDATE, &did, Some(now));
-        doc["expiresAt"] = Value::String((now + TimeDelta::days(365)).to_rfc3339());
+        doc["expiresAt"] = Value::String(
+            affinidi_time::format_rfc3339(now + Duration::from_secs(365 * 86_400)).unwrap(),
+        );
         let doc: TrustTask<Value> = serde_json::from_value(doc).unwrap();
-        let end = retention_end(&doc, account_update_policy(), now);
-        let horizon = doc.issued_at.unwrap() + trust_tasks_rs::DEFAULT_EXPIRY_HORIZON;
-        assert!(end >= horizon, "the record must outlast the horizon: {end}");
+        let end = retention_end(&doc, account_update_policy(), now).unwrap();
+        let horizon =
+            doc.issued_at.as_ref().unwrap().system_time() + trust_tasks_rs::DEFAULT_EXPIRY_HORIZON;
         assert!(
-            end <= horizon + TimeDelta::minutes(5),
-            "retained until {end}"
+            end >= horizon,
+            "the record must outlast the horizon: {end:?}"
+        );
+        assert!(
+            end <= horizon + Duration::from_secs(5 * 60),
+            "retained until {end:?}"
         );
     }
 
@@ -533,37 +558,47 @@ mod tests {
         // maximum age, so the record must last the day: a record dropped at
         // five minutes would let a replay at an hour run twice.
         let (did, _) = did_key();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut doc = doc_json(ACCOUNT_UPDATE, &did, Some(now));
-        let tomorrow = now + TimeDelta::days(1);
-        doc["expiresAt"] = Value::String(tomorrow.to_rfc3339());
+        let tomorrow = now + Duration::from_secs(86_400);
+        doc["expiresAt"] = Value::String(affinidi_time::format_rfc3339(tomorrow).unwrap());
         let doc: TrustTask<Value> = serde_json::from_value(doc).unwrap();
-        let later = now + TimeDelta::hours(1);
+        let later = now + Duration::from_secs(3_600);
         assert!(
             doc.validate_freshness(later, &freshness_for(account_update_policy()))
                 .is_ok(),
             "an hour on, the document is still acceptable"
         );
-        let end = retention_end(&doc, account_update_policy(), now);
-        assert_eq!(end.timestamp(), tomorrow.timestamp());
+        let end = retention_end(&doc, account_update_policy(), now).unwrap();
+        assert_eq!(
+            affinidi_time::unix_seconds(end),
+            affinidi_time::unix_seconds(tomorrow)
+        );
     }
 
     #[test]
     fn a_near_expires_at_shortens_the_replay_record() {
         let (did, _) = did_key();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut doc = doc_json(ACCOUNT_UPDATE, &did, Some(now));
-        let soon = now + TimeDelta::seconds(30);
-        doc["expiresAt"] = Value::String(soon.to_rfc3339());
+        let soon = now + Duration::from_secs(30);
+        doc["expiresAt"] = Value::String(affinidi_time::format_rfc3339(soon).unwrap());
         let doc: TrustTask<Value> = serde_json::from_value(doc).unwrap();
-        let end = retention_end(&doc, account_update_policy(), now);
-        assert_eq!(end.timestamp(), soon.timestamp());
+        let end = retention_end(&doc, account_update_policy(), now).unwrap();
+        assert_eq!(
+            affinidi_time::unix_seconds(end),
+            affinidi_time::unix_seconds(soon)
+        );
     }
 
     #[tokio::test]
     async fn a_signed_fresh_task_from_its_issuer_is_accepted() {
         let (did, secret) = did_key();
-        let doc = signed(doc_json(ACCOUNT_UPDATE, &did, Some(Utc::now())), &secret).await;
+        let doc = signed(
+            doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &secret,
+        )
+        .await;
         let result = run(doc, &did).await;
         assert!(result.is_ok(), "{result:?}");
     }
@@ -574,8 +609,11 @@ mod tests {
         // checks the re-serialised document would fail this genuine proof.
         let (did, secret) = did_key();
         let mut doc = doc_json(ACCOUNT_UPDATE, &did, None);
-        doc["issuedAt"] =
-            Value::String(Utc::now().format("%Y-%m-%dT%H:%M:%S%.3f+00:00").to_string());
+        doc["issuedAt"] = Value::String(
+            affinidi_time::format_rfc3339_secs(affinidi_time::now())
+                .unwrap()
+                .replace('Z', ".000+00:00"),
+        );
         let doc = signed(doc, &secret).await;
         let result = run(doc, &did).await;
         assert!(result.is_ok(), "{result:?}");
@@ -584,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn an_unsigned_proof_required_task_is_proof_required() {
         let (did, _) = did_key();
-        let doc = doc_json(ACCOUNT_UPDATE, &did, Some(Utc::now()));
+        let doc = doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now()));
         assert!(matches!(
             run(doc, &did).await,
             Err(Rejection::ProofRequired)
@@ -609,7 +647,7 @@ mod tests {
     #[tokio::test]
     async fn an_old_consequential_task_is_stale() {
         let (did, secret) = did_key();
-        let an_hour_ago = Utc::now() - TimeDelta::hours(1);
+        let an_hour_ago = affinidi_time::now() - Duration::from_secs(3_600);
         let doc = signed(doc_json(ACCOUNT_UPDATE, &did, Some(an_hour_ago)), &secret).await;
         assert!(matches!(run(doc, &did).await, Err(Rejection::Stale(_))));
     }
@@ -619,7 +657,11 @@ mod tests {
         // A validly signed document relayed by someone else is still refused:
         // authority is the sender's, not whoever's proof is attached.
         let (did, secret) = did_key();
-        let doc = signed(doc_json(ACCOUNT_UPDATE, &did, Some(Utc::now())), &secret).await;
+        let doc = signed(
+            doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &secret,
+        )
+        .await;
         assert!(matches!(
             run(doc, "did:web:someone-else.example").await,
             Err(Rejection::IdentityMismatch { .. })
@@ -629,7 +671,11 @@ mod tests {
     #[tokio::test]
     async fn a_tampered_payload_is_proof_invalid() {
         let (did, secret) = did_key();
-        let mut doc = signed(doc_json(ACCOUNT_UPDATE, &did, Some(Utc::now())), &secret).await;
+        let mut doc = signed(
+            doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &secret,
+        )
+        .await;
         doc["payload"]["accountType"] = Value::String("rootAdmin".into());
         assert!(matches!(
             run(doc, &did).await,

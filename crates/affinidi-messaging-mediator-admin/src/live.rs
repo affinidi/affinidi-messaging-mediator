@@ -28,7 +28,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use affinidi_messaging_core::ConnState;
 use affinidi_messaging_didcomm::message::Message;
@@ -39,7 +39,6 @@ use affinidi_messaging_sdk::protocols::trust_tasks::{
 };
 use affinidi_messaging_sdk::tasks::messaging::monitor;
 use affinidi_messaging_sdk::{ATM, profiles::ATMProfile};
-use chrono::{DateTime, Utc};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -150,7 +149,9 @@ enum SubscribeVersion {
 /// What the mediator granted, at either version.
 struct Granted {
     id: String,
-    expires_at: DateTime<Utc>,
+    /// The lease's end, as an instant: the generated type keeps the text the
+    /// mediator sent, whose `==` compares text, not time.
+    expires_at: SystemTime,
     filter: MonitorFilter,
     membership: Option<MembershipFilter>,
 }
@@ -181,7 +182,7 @@ async fn subscribe(
                 .await?;
             Ok(Granted {
                 id: granted.subscription_id.to_string(),
-                expires_at: granted.expires_at,
+                expires_at: granted.expires_at.system_time(),
                 filter: granted.filter,
                 membership: granted.membership,
             })
@@ -213,7 +214,7 @@ async fn subscribe_v0_1(
         .await?;
     Ok(Granted {
         id: granted.subscription_id.to_string(),
-        expires_at: granted.expires_at,
+        expires_at: granted.expires_at.system_time(),
         filter: convert(&granted.filter)?,
         membership: None,
     })
@@ -401,17 +402,19 @@ impl LiveStream {
                         // The renewal runs a minute ahead of expiry, so a
                         // connection that drops and comes back inside that
                         // minute keeps the subscription.
-                        Err(e) => match retry_renewal(&e, failures, expires_at, Utc::now()) {
-                            Some(after) => {
-                                tracing::debug!("monitor lease renewal failed, retrying: {e}");
-                                wait = after;
-                                failures += 1;
+                        Err(e) => {
+                            match retry_renewal(&e, failures, expires_at, affinidi_time::now()) {
+                                Some(after) => {
+                                    tracing::debug!("monitor lease renewal failed, retrying: {e}");
+                                    wait = after;
+                                    failures += 1;
+                                }
+                                None => {
+                                    let _ = end_tx.send(format!("lease renewal failed: {e}")).await;
+                                    return;
+                                }
                             }
-                            None => {
-                                let _ = end_tx.send(format!("lease renewal failed: {e}")).await;
-                                return;
-                            }
-                        },
+                        }
                     }
                 }
             }
@@ -469,8 +472,12 @@ fn hand_on(
 }
 
 /// How long to sleep before renewing a lease that ends at `expires_at`.
-fn until_renewal(expires_at: DateTime<Utc>) -> Duration {
-    let left = (expires_at - Utc::now()).to_std().unwrap_or_default();
+fn until_renewal(expires_at: SystemTime) -> Duration {
+    // A lease already past (an error from `duration_since`) renews at once,
+    // after the floor below.
+    let left = expires_at
+        .duration_since(affinidi_time::now())
+        .unwrap_or_default();
     left.saturating_sub(RENEW_MARGIN)
         .max(Duration::from_secs(5))
 }
@@ -483,8 +490,8 @@ fn until_renewal(expires_at: DateTime<Utc>) -> Duration {
 fn retry_renewal(
     error: &ConsoleError,
     failures: u32,
-    expires_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    expires_at: SystemTime,
+    now: SystemTime,
 ) -> Option<Duration> {
     if !error.is_transient() {
         return None;
@@ -492,7 +499,8 @@ fn retry_renewal(
     let after = RENEW_RETRY
         .saturating_mul(2u32.saturating_pow(failures.min(8)))
         .min(RENEW_RETRY_MAX);
-    let left = (expires_at - now).to_std().ok()?;
+    // Past expiry (an error) means the lease has lapsed: no retry.
+    let left = expires_at.duration_since(now).ok()?;
     (after < left).then_some(after)
 }
 
@@ -817,9 +825,9 @@ mod tests {
 
     #[test]
     fn a_renewal_lost_in_transit_is_retried_until_the_lease_lapses() {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let transit = ConsoleError::from_call(ATMError::TransportError("socket closed".into()));
-        let lease = now + chrono::Duration::seconds(60);
+        let lease = now + Duration::from_secs(60);
         let waits: Vec<_> = (0..5)
             .map(|n| retry_renewal(&transit, n, lease, now))
             .collect();
@@ -828,21 +836,21 @@ mod tests {
             [2, 4, 8, 15, 15].map(|s| Some(Duration::from_secs(s)))
         );
         // Too close to expiry to be worth it, or already past it.
-        let closing = now + chrono::Duration::seconds(10);
+        let closing = now + Duration::from_secs(10);
         assert_eq!(retry_renewal(&transit, 3, closing, now), None);
-        let lapsed = now - chrono::Duration::seconds(1);
+        let lapsed = now - Duration::from_secs(1);
         assert_eq!(retry_renewal(&transit, 0, lapsed, now), None);
     }
 
     #[test]
     fn a_refused_renewal_is_not_retried() {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let refused = ConsoleError::Refused {
             code: "e.p.req.not-found".into(),
             comment: "no such subscription".into(),
             current_epoch: None,
         };
-        let lease = now + chrono::Duration::seconds(60);
+        let lease = now + Duration::from_secs(60);
         assert_eq!(retry_renewal(&refused, 0, lease, now), None);
         // Nor is a failure that would recur: a malformed request, say.
         let local = ConsoleError::from_call(ATMError::MsgSendError("bad filter".into()));
@@ -857,9 +865,9 @@ mod tests {
 
     #[test]
     fn renewal_is_ahead_of_expiry_but_never_immediate() {
-        let soon = Utc::now() + chrono::Duration::seconds(30);
+        let soon = affinidi_time::now() + Duration::from_secs(30);
         assert_eq!(until_renewal(soon), Duration::from_secs(5));
-        let later = Utc::now() + chrono::Duration::seconds(300);
+        let later = affinidi_time::now() + Duration::from_secs(300);
         let wait = until_renewal(later);
         assert!(wait <= Duration::from_secs(240) && wait >= Duration::from_secs(230));
     }
