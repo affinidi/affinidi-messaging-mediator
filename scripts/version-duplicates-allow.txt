@@ -8,14 +8,3 @@
 # fails once an entry's review-by date has passed: clear the duplicate, or
 # re-date the entry with what changed. It prints entries that match nothing as
 # stale; delete those.
-affinidi-data-integrity 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-affinidi-did-authentication 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-affinidi-did-resolver-cache-sdk 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-affinidi-messaging-sdk 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-affinidi-task-utils 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-affinidi-tdk 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-affinidi-tdk-common 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-didwebvh-rs 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-trust-tasks-build 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-trust-tasks-proof 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
-trust-tasks-rs 2026-12-31 vta-sdk 0.107 (the vta feature, and mediator-setup's dev-dependency) is on the affinidi-tdk 0.53 / SDK 0.54 / trust-tasks-rs 0.45 generation; cleared by a vta-sdk release on SDK 0.55 and trust-tasks-rs 0.46
