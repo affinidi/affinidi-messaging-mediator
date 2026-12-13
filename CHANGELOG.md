@@ -10,6 +10,115 @@ mediator-tui 0.11.0); they are no longer updated.
 
 Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
 
+## 0.62.0 (release/0.62)
+
+### Breaking — chrono-free Trust Tasks: trust-tasks-rs 0.46, SDK 0.55, affinidi-tdk 0.55
+
+- The workspace moves to the chrono-free TDK generation:
+  `affinidi-messaging-sdk` 0.55.1, `affinidi-tdk` 0.55, `affinidi-tdk-common`
+  0.10, `affinidi-data-integrity` 0.11, `affinidi-did-resolver-cache-sdk`
+  0.11, `affinidi-tsp` 0.7, `didwebvh-rs` 0.10.1, `affinidi-task-utils` 0.2,
+  `affinidi-messaging-didcomm-service` 0.43 (test-mediator dev-dependency),
+  `trust-tasks-rs` 0.46, `trust-tasks-proof` 0.48 and `trust-tasks-build` 0.4.
+- Breaking for anyone who uses the Trust Task types the admin client, the
+  console or the test mediator hand out: date-time members such as
+  `expiresAt`, `recordedAt`, `receivedAt` or `snapshotAt` are now
+  `affinidi_time::Rfc3339Timestamp`, not `chrono::DateTime<Utc>`. A received
+  timestamp keeps the text it arrived as, so its `==` compares text; compare
+  instants through `.system_time()`.
+- No change on the wire: the timestamps the mediator writes (`serverTime`,
+  `recordedAt`, a wake's `issuedAt`) are still whole-second UTC (`…Z`).
+- The mediator reads every received timestamp as an instant: the freshness
+  window and duplicate-execution record (`issuedAt` / `expiresAt`), the
+  purge bound (`storedBefore`) and the audit filter (`from` / `to`). A time
+  written in another offset (`+05:30`) selects exactly what its UTC form
+  does. A consequential task whose acceptance window ends past what the
+  clock can represent is refused rather than run unrecorded.
+- `vta-sdk` stays at 0.107, which is still on the previous generation; with
+  the default `vta` feature its copies of the SDK and the Trust Task crates
+  build alongside the new ones (listed in
+  `scripts/version-duplicates-allow.txt`) until a `vta-sdk` release on SDK
+  0.55 lands. Builds without `vta` (the test mediator's) hold one copy.
+
+### Added — `--version` / `-V` on `mediator` and `mediator-setup`
+
+- Both binaries now print their crate version (`mediator 0.x.y`) and exit 0
+  with `--version` or `-V`. Nothing else about their arguments changes.
+
+### Added — ML-DSA signed DIDComm messages from client DIDs
+
+- A signed (JWS) DIDComm message, top-level or inside an encrypted envelope,
+  now verifies when its signer's DID document holds an ML-DSA-44, ML-DSA-65 or
+  ML-DSA-87 key: a Multikey (`0x1210`, `0x1211`, `0x1212`) or an RFC 9964 `AKP`
+  JWK, under the RFC 9964 `alg` `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87`. Behind
+  the `post-quantum` feature, which is on by default.
+- The resolved key fixes the parameter set. A header `alg` naming another
+  parameter set, or a classical `alg` over an ML-DSA key, is refused, and so is
+  an ML-DSA `alg` over a classical key. Any `alg` the mediator does not verify,
+  `none` included, is refused before the signer's DID is resolved.
+- The mediator's own keys are unchanged (Ed25519 signing, X25519 key
+  agreement).
+- Not yet: Trust Task and `messaging/mux/*` statement proofs
+  (`mldsa*-2024` Data Integrity suites) need a `trust-tasks-proof` release
+  whose resolver maps the ML-DSA multicodecs and whose proof bounds accept the
+  base64url `proofValue` of `mldsa65-*`; TSP needs an `affinidi-tsp` release
+  whose resolved VIDs carry an ML-DSA-65 key. Both still verify classical keys
+  only.
+- The signer's DID may be hosted, or a `did:key` / `did:peer` holding the
+  ML-DSA key (see "ML-DSA `did:key` and `did:peer` signers resolve").
+- An ML-DSA-87 signed message is up to about 23 KiB before its body (30 KiB
+  inside an encrypted envelope), far inside the default 1 MiB `message_size`.
+- Dependency floors: `affinidi-messaging-didcomm` 0.17.2,
+  `affinidi-messaging-sdk` 0.54.5, `affinidi-crypto` 0.5.2,
+  `affinidi-secrets-resolver` 0.7.2, `affinidi-did-common` 0.6.2,
+  `affinidi-data-integrity` 0.10.1.
+
+### Added — ML-DSA `did:key` and `did:peer` signers resolve
+
+- A signed (JWS) DIDComm message now verifies when its signer is a `did:key`
+  (or `did:peer:0`) of an ML-DSA-44, -65 or -87 key, or a `did:peer:2` holding
+  one under purpose `V`. Such a DID resolves locally, from the DID itself.
+  Behind the `post-quantum` feature, which is on by default and now turns on
+  `affinidi-did-resolver-cache-sdk`'s `ml-dsa` feature.
+- An ML-DSA `did:key` is 1804, 2678 or 3552 characters. The resolver's
+  `max_did_size_in_bytes` (default 1000) does not count **one** ML-DSA key the
+  DID carries (a `did:key`'s multikey, or the first ML-DSA key under `V` of a
+  `did:peer:2`) and still counts every other byte, so a `did:peer:2` with two
+  ML-DSA keys, or with one under `A`, `I` or `D`, is refused as oversized
+  before it is parsed. The limit is unchanged for every other DID.
+- Security: `affinidi-did-resolver-cache-sdk` 0.10.4 fixes a denial of service
+  in 0.10.3's `ml-dsa` feature (no mediator release turned it on). 0.10.3
+  left up to `max_did_parts` ML-DSA keys of a `did:peer:2` uncounted, and any
+  2592 bytes are a valid ML-DSA-87 key, so an unauthenticated sender could
+  make the mediator decode and cache an 11-key DID of about 39 KB (a document
+  of about 1.8 MB, about 50 ms of decoding) for every distinct DID it sent,
+  before any signature was checked. 0.10.4 also bounds the DID document cache
+  in bytes (32 MiB by default) as well as entries; see
+  `docs/memory-tuning.md`.
+- Dependency floors: `affinidi-did-resolver-cache-sdk` 0.10.4,
+  `affinidi-did-common` 0.6.3, `affinidi-data-integrity` 0.10.2,
+  `affinidi-tsp` 0.6.1.
+
+### Added — A live socket can ask for its stored inbox again
+
+- A Message Pickup 3.0 `live-delivery-change` may now carry
+  `"redeliver": true` (with `"live_delivery": true`). On a socket whose live
+  delivery is already on, the mediator pushes that session's stored inbox to
+  the socket again, the same drain it runs when live delivery turns on
+  (at-least-once, fetched without deleting, at most 1000 messages). It is how a
+  client answers the resync `status` the mediator sends after a live push it
+  could not queue, without turning live delivery off and on.
+- Only the asking session's own inbox, to its own socket. Refused, silently,
+  within 5 s of the socket's last redelivery (its activation included) and
+  while a redelivery for the DID is still running; the `status` reply is sent
+  either way. New counter `ws_redelivery_requests_total{outcome}`.
+- Not breaking: the field is opt-in and defaults to `false`. A plain
+  `live_delivery: true` on a live socket still redelivers nothing (the SDK's
+  receive-leg probe repeats it), and older mediators ignore the field, so a
+  client may send it unconditionally and fall back to its periodic catch-up.
+  A message the client already had but had not deleted arrives again with the
+  same id, as it does on any redelivery.
+
 ## 0.61.0 (release/0.61)
 
 ### Breaking — A forward to an internal endpoint is refused on arrival
