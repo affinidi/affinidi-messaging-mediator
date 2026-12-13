@@ -63,8 +63,8 @@ pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
                 Cell::from(n(a.receive_queue_count)),
                 Cell::from(n(a.send_queue_count)),
                 Cell::from(human_bytes(Some(bytes))),
-                Cell::from(ago(a.last_received_at)),
-                Cell::from(ago(a.last_authenticated_at)),
+                Cell::from(ago(a.last_received_at.as_ref())),
+                Cell::from(ago(a.last_authenticated_at.as_ref())),
                 Cell::from(n(a.access_list_count)),
             ])
         })

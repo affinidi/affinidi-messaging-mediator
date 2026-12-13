@@ -378,7 +378,7 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
                         format!(
                             "{}  {}  {} bytes  from {}",
                             m.msg_id.as_str(),
-                            m.received_at.to_rfc3339(),
+                            rfc3339(&m.received_at),
                             m.size,
                             m.from.as_deref().map_or("-", String::as_str)
                         )
@@ -397,7 +397,7 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
                     .map(|e| {
                         format!(
                             "{}  {}  {}  actor {}  target {}",
-                            e.recorded_at.to_rfc3339(),
+                            rfc3339(&e.recorded_at),
                             e.action.as_str(),
                             e.outcome.as_deref().unwrap_or("-"),
                             e.actor.as_ref().and_then(|v| v.as_deref()).unwrap_or("-"),
@@ -455,7 +455,7 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
                         g.did.as_str(),
                         g.principal.as_str(),
                         g.state,
-                        g.expires_at.to_rfc3339()
+                        rfc3339(&g.expires_at)
                     )
                 }));
                 lines.extend(more(r.next_cursor.as_deref().map(String::as_str)));
@@ -522,6 +522,13 @@ struct PurgeAnswer {
     /// What went (`--yes`); absent for a dry run.
     #[serde(skip_serializing_if = "Option::is_none")]
     purged: Option<u64>,
+}
+
+/// A mediator timestamp in the form this output has always used (chrono's
+/// `to_rfc3339`, UTC as `+00:00`), from the instant rather than the text the
+/// mediator wrote.
+fn rfc3339(at: &affinidi_time::Rfc3339Timestamp) -> String {
+    chrono::DateTime::<chrono::Utc>::from(at.system_time()).to_rfc3339()
 }
 
 #[cfg(test)]

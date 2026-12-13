@@ -703,7 +703,7 @@ fn report_lua_integrity(
                     }
                     crate::common::lua_integrity::LuaIntegrity::Match => unreachable!(),
                 }),
-                since: chrono::Utc::now(),
+                since: affinidi_time::now(),
             },
         );
     }

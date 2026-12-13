@@ -16,6 +16,8 @@ name = "mediator-console"
 path = "src/bin/mediator-console/main.rs"
 
 [dependencies]
+## Mediator timestamps (`Rfc3339Timestamp`), read as instants for display.
+affinidi-time.workspace = true
 affinidi-messaging-mediator-admin = { version = "0.62.0", path = "../affinidi-messaging-mediator-admin" }
 ratatui.workspace = true
 # Crossterm must match the version ratatui uses.

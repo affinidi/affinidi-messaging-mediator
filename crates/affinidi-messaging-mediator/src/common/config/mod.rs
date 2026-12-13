@@ -1920,8 +1920,8 @@ mod self_hosted_did_tests {
 
         // Entries a day apart: each versionTime must be later than the last.
         let at = |day: usize| {
-            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap()
-                + chrono::Duration::days(day as i64)
+            affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").unwrap()
+                + std::time::Duration::from_secs(86_400 * day as u64)
         };
         let (_did, key) = generate_did_key(KeyType::Ed25519).unwrap();
         let pk = key.get_public_keymultibase().unwrap();

@@ -63,8 +63,9 @@ async fn an_admin_reads_mediator_stats() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    assert!(started.timestamp() <= now);
-    assert!(stats.uptime_seconds as i64 <= now - started.timestamp() + 1);
+    let started = affinidi_time::unix_seconds(started.system_time());
+    assert!(started <= now);
+    assert!(stats.uptime_seconds as i64 <= now - started + 1);
 }
 
 #[tokio::test]
@@ -95,7 +96,7 @@ async fn an_admin_ranks_queues_from_the_survey() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    assert!(page.snapshot_at.timestamp() <= now);
+    assert!(affinidi_time::unix_seconds(page.snapshot_at.system_time()) <= now);
     assert!(page.queues.len() <= 10);
 }
 

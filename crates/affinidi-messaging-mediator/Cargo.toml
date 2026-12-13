@@ -157,7 +157,7 @@ aws = ["dep:aws-config", "dep:aws-sdk-ssm", "dep:aws-sdk-s3"]
 
 [build-dependencies]
 # Generates `crate::task_specs` from trust-tasks.lock and the bundles in trust-tasks/.
-trust-tasks-build = "0.3.2"
+trust-tasks-build = "0.4.0"
 
 [dependencies]
 # ── Affinidi Crates ──────────────────────────────────────────────────────
@@ -180,6 +180,9 @@ trust-tasks-rs = { workspace = true, optional = true }
 # Verifies Trust Task proofs (eddsa-jcs-2022) before any handler runs.
 trust-tasks-proof = { workspace = true, optional = true, features = ["affinidi"] }
 affinidi-data-integrity = { workspace = true, optional = true }
+## The std-time view of the generated `Rfc3339Timestamp` date-times, and
+## the stamps the mediator writes into Trust Task responses.
+affinidi-time.workspace = true
 ## Optional: JOSE key-agreement types for the didcomm compat layer (affinidi-tdk-rs#327)
 affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
 ## Optional: Trust Spanning Protocol (activated by `tsp` feature)
@@ -218,7 +221,7 @@ affinidi-did-resolver-cache-sdk = { workspace = true, features = ["network", "di
 affinidi-did-common.workspace = true
 affinidi-secrets-resolver.workspace = true
 ## Shared background-task supervision (restart-on-failure + health registry)
-affinidi-task-utils = "0.1"
+affinidi-task-utils = "0.2"
 ## VTA SDK for centralized DID/key management via Verifiable Trust Agent.
 ## Optional, behind the default-on `vta` feature — see that feature's comment
 ## for why the optionality matters more than the version range does.

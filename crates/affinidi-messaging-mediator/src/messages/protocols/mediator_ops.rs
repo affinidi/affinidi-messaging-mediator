@@ -18,6 +18,7 @@ use crate::error_codes;
 use affinidi_messaging_mediator_common::store::MediatorStoreExt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::task_specs::messaging::{message, monitor, queue, stats};
 use affinidi_messaging_mediator_common::errors::MediatorError;
@@ -1282,24 +1283,40 @@ pub(crate) async fn consume_message_delete(
 fn purge_bound_ms(
     selected_at_ms: u64,
     older_than_seconds: Option<u64>,
-    stored_before: Option<DateTime<Utc>>,
+    stored_before: Option<SystemTime>,
 ) -> u64 {
     let mut bound = selected_at_ms;
     if let Some(secs) = older_than_seconds {
         bound = bound.min(selected_at_ms.saturating_sub(secs.saturating_mul(1_000)));
     }
     if let Some(at) = stored_before {
-        bound = bound.min(u64::try_from(at.timestamp_millis()).unwrap_or(0));
+        // Before the epoch (an error) selects nothing; whole milliseconds
+        // since it floor, as the store's stamps do.
+        let ms = at
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        bound = bound.min(ms);
     }
     bound
 }
 
 /// `storedBefore` for an audit entry.
-fn stored_before_label(stored_before: Option<DateTime<Utc>>) -> String {
-    stored_before.map_or_else(
-        || "any".to_string(),
-        |at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    )
+///
+/// UTC to the millisecond (`2026-12-13T10:30:00.500Z`), the store's precision.
+fn stored_before_label(stored_before: Option<SystemTime>) -> String {
+    let Some(at) = stored_before else {
+        return "any".to_string();
+    };
+    let millis = at
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_millis())
+        .ok();
+    match (affinidi_time::format_rfc3339_secs(at), millis) {
+        (Ok(secs), Some(ms)) => format!("{}.{ms:03}Z", secs.trim_end_matches('Z')),
+        // Before the epoch: full precision; it selects nothing anyway.
+        (Ok(_), None) => affinidi_time::format_rfc3339(at).unwrap_or_default(),
+        (Err(_), _) => "unrepresentable".to_string(),
+    }
 }
 
 /// Handle `messaging/queue/purge`: remove every message in one account queue,
@@ -1366,7 +1383,9 @@ pub(crate) async fn consume_queue_purge(
     let dry_run = payload.dry_run.unwrap_or(false);
     let peer = payload.peer.as_ref().map(|p| p.to_string());
     let older_than = payload.older_than_seconds;
-    let stored_before = payload.stored_before;
+    // The instant, not the text: the generated timestamp keeps the text the
+    // client sent, and the bound below must compare times.
+    let stored_before = payload.stored_before.as_ref().map(|at| at.system_time());
 
     // Purging your own queue is your own removal (collected / withdrawn);
     // purging someone else's is the mediator's (discarded), so its senders
@@ -1905,7 +1924,14 @@ mod tests {
     #[test]
     fn a_purge_selection_is_bounded_by_its_instant_age_and_stored_before() {
         let at = 1_700_000_000_500u64;
-        let instant = |ms: i64| DateTime::<Utc>::from_timestamp_millis(ms).unwrap();
+        let instant = |ms: i64| {
+            let magnitude = std::time::Duration::from_millis(ms.unsigned_abs());
+            if ms >= 0 {
+                UNIX_EPOCH + magnitude
+            } else {
+                UNIX_EPOCH - magnitude
+            }
+        };
         // No narrowing: the selection instant itself.
         assert_eq!(purge_bound_ms(at, None, None), at);
         // An age is measured back from the instant.
@@ -1929,15 +1955,39 @@ mod tests {
             at - 10_000
         );
         // Sub-millisecond precision floors to the store's millisecond.
-        let fine = DateTime::parse_from_rfc3339("2023-11-14T22:13:20.123999Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let fine = affinidi_time::parse_rfc3339("2023-11-14T22:13:20.123999Z").unwrap();
         assert_eq!(
             purge_bound_ms(u64::MAX, None, Some(fine)),
-            fine.timestamp_millis() as u64
+            1_700_000_000_123
         );
         // Before the epoch: nothing.
         assert_eq!(purge_bound_ms(at, None, Some(instant(-1))), 0);
+    }
+
+    #[test]
+    fn stored_before_is_read_as_an_instant_whatever_its_offset() {
+        // The same instant written with two offsets: the generated type keeps
+        // each text, so only the instant may decide the bound.
+        let utc = affinidi_time::Rfc3339Timestamp::parse("2023-11-14T22:13:20.123Z").unwrap();
+        let ist = affinidi_time::Rfc3339Timestamp::parse("2023-11-15T03:43:20.123+05:30").unwrap();
+        assert_ne!(utc, ist);
+        let bound = |t: &affinidi_time::Rfc3339Timestamp| {
+            purge_bound_ms(u64::MAX, None, Some(t.system_time()))
+        };
+        assert_eq!(bound(&utc), 1_700_000_000_123);
+        assert_eq!(bound(&ist), 1_700_000_000_123);
+        // The audit label is UTC to the millisecond either way.
+        assert_eq!(
+            stored_before_label(Some(ist.system_time())),
+            "2023-11-14T22:13:20.123Z"
+        );
+        assert_eq!(
+            stored_before_label(Some(
+                affinidi_time::parse_rfc3339("2023-11-14T22:13:20Z").unwrap()
+            )),
+            "2023-11-14T22:13:20.000Z"
+        );
+        assert_eq!(stored_before_label(None), "any");
     }
 
     fn account(did: &str, recv: u32, recv_limit: i32, oldest: Option<u64>) -> AccountQueues {

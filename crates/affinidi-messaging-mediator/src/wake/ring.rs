@@ -63,7 +63,8 @@ pub(crate) async fn push_wake_document(
     let mut task = TrustTask::for_payload(format!("urn:uuid:{}", Uuid::new_v4()), payload);
     task.issuer = Some(mediator_did.clone());
     task.recipient = Some(record.gateway.clone());
-    task.issued_at = chrono::DateTime::from_timestamp(state.clock.unix_secs() as i64, 0);
+    task.issued_at = affinidi_time::from_unix_seconds(state.clock.unix_secs() as i64)
+        .and_then(|at| affinidi_time::Rfc3339Timestamp::from_system_time_secs(at).ok());
     let mut doc = serde_json::to_value(&task).map_err(|e| internal(format!("push/wake: {e}")))?;
     // Ask for a refusal as a `trust-task-error` document, the only form
     // [`verdict`] reads: a gateway that follows the same convention as this

@@ -97,17 +97,17 @@ async fn authenticating_and_receiving_are_recorded() {
     // times are checked against a window that ends now.
     let after_wire = unix_secs();
     // Over the wire (0.2) the times are RFC 3339 timestamps.
-    let within_at = |t: Option<chrono::DateTime<chrono::Utc>>| {
-        t.and_then(|t| u64::try_from(t.timestamp()).ok())
+    let within_at = |t: Option<affinidi_time::Rfc3339Timestamp>| {
+        t.and_then(|t| u64::try_from(affinidi_time::unix_seconds(t.system_time())).ok())
             .is_some_and(|t| (before..=after_wire).contains(&t))
     };
     assert!(
-        within_at(asked.last_received_at),
+        within_at(asked.last_received_at.clone()),
         "the message alice sent: {:?}",
         asked.last_received_at
     );
     assert!(
-        within_at(asked.last_authenticated_at),
+        within_at(asked.last_authenticated_at.clone()),
         "bob authenticated: {:?}",
         asked.last_authenticated_at
     );

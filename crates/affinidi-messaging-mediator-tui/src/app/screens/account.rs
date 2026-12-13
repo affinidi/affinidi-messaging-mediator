@@ -224,8 +224,8 @@ pub(crate) fn settings_lines(a: &AccountInfo) -> Vec<Line<'static>> {
         )),
         Line::raw(format!(
             "last message {} ago  last login {} ago",
-            ago(a.last_received_at),
-            ago(a.last_authenticated_at)
+            ago(a.last_received_at.as_ref()),
+            ago(a.last_authenticated_at.as_ref())
         )),
         Line::raw(a.stats.as_ref().map(lifetime_totals).unwrap_or_default()),
         Line::from(flags),

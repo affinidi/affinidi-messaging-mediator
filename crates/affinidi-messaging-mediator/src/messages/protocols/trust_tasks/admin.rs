@@ -74,13 +74,15 @@ pub(super) fn audit_filters_match(payload: &audit::list::v0_1::Payload, e: &Audi
         return false;
     }
     let recorded = e.timestamp as i64;
+    // Instants, not the text the client sent: `from`/`to` in another offset
+    // name the same second.
     if let Some(from) = &payload.from
-        && recorded < from.timestamp()
+        && recorded < affinidi_time::unix_seconds(from.system_time())
     {
         return false;
     }
     if let Some(to) = &payload.to
-        && recorded >= to.timestamp()
+        && recorded >= affinidi_time::unix_seconds(to.system_time())
     {
         return false;
     }
@@ -120,8 +122,11 @@ pub(super) fn map_audit_envelope(
                     .map_err(|err| serialize_err_msg(format!("audit event id: {err}")))?,
             )
             .recorded_at(
-                chrono::DateTime::from_timestamp(e.timestamp as i64, 0)
-                    .unwrap_or_else(chrono::Utc::now),
+                affinidi_time::Rfc3339Timestamp::from_system_time_secs(
+                    affinidi_time::from_unix_seconds(e.timestamp as i64)
+                        .unwrap_or_else(affinidi_time::now),
+                )
+                .map_err(|err| serialize_err_msg(format!("audit recordedAt: {err}")))?,
             )
             .target(Some(e.target_did_hash.clone())),
     )

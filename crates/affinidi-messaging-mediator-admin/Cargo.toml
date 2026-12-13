@@ -23,6 +23,8 @@ affinidi-messaging-didcomm.workspace = true
 affinidi-tdk-common.workspace = true
 affinidi-secrets-resolver.workspace = true
 trust-tasks-rs.workspace = true
+## The clock, and the std-time view of the generated `Rfc3339Timestamp`s.
+affinidi-time.workspace = true
 async-trait.workspace = true
 chrono = { workspace = true, features = ["clock", "serde"] }
 serde = { workspace = true, features = ["derive"] }

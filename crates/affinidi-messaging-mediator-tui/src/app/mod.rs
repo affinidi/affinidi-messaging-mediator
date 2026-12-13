@@ -686,7 +686,8 @@ impl App {
             Update::Queues { more, result } => match result {
                 Ok(page) => {
                     if !more {
-                        s.queues_snapshot = Some(page.snapshot_at);
+                        // The instant, for the age arithmetic in `survey_due`.
+                        s.queues_snapshot = Some(format::utc(&page.snapshot_at));
                     }
                     let next = page.next_cursor.map(String::from);
                     s.queues.take(page.queues, next, more, |_| {});
