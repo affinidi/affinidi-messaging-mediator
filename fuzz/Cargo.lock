@@ -511,9 +511,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.55.0"
+version = "0.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7b34dc0cd4b8f899e39c58a63b7c5a7dfc376443904f2216d97a2102e404a11"
+checksum = "0ed1d22e4d0eb3699d21d6123ae5168151c3b19e32036c99318a19473d6c6a6a"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -1837,9 +1837,9 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cac726e974dbef532a1f53a356498f678b6a8ddb0a1d6d9613ce26ab8fd99910"
+checksum = "ad68a8197466f79faed7937349ee9f42894f17a5c4d77c00560e5fe39e519b1e"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -5181,9 +5181,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-proof"
-version = "0.47.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f8a30b545bc450dcb0834e1b43b2f5995cc05ccad6d6f605edbe342c985a8a3"
+checksum = "78a5e6f6eaa75a6f8ce2124142be55a3ebb8de0101fd688a747025fdda7a0650"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",

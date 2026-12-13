@@ -116,7 +116,7 @@ bench = false
 affinidi-messaging-test-mediator = { path = "../crates/affinidi-messaging-test-mediator" }
 affinidi-secrets-resolver = "0.7"
 affinidi-tdk = { version = "0.55", default-features = false, features = ["did-peer"] }
-affinidi-messaging-sdk = "0.55"
+affinidi-messaging-sdk = "0.55.1"
 affinidi-messaging-didcomm = "0.17"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 ring = { version = "0.17", features = ["std"] }

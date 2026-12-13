@@ -52,7 +52,7 @@ affinidi-messaging-core = "0.1.15"
 affinidi-messaging-didcomm = "0.17.2"
 affinidi-messaging-didcomm-v1 = "0.4.0"
 affinidi-messaging-mediator-types = "0.2.0"
-affinidi-messaging-sdk = "0.55.0"
+affinidi-messaging-sdk = "0.55.1"
 affinidi-secrets-resolver = "0.7.2"
 affinidi-tdk = { version = "0.55.0", default-features = false }
 affinidi-tdk-common = "0.10"
@@ -60,13 +60,16 @@ affinidi-tdk-common = "0.10"
 # 0.46 generates (`Rfc3339Timestamp`) and the clock it is read against.
 affinidi-time = "0.1.1"
 affinidi-tsp = "0.7.0"
-didwebvh-rs = "0.10"
-trust-tasks-proof = { version = "0.47.0", default-features = false }
+didwebvh-rs = "0.10.1"
+trust-tasks-proof = { version = "0.48.0", default-features = false }
 trust-tasks-rs = { version = "0.46.0", default-features = false }
 # affinidi-messaging-sdk 0.55 and this workspace are on the affinidi-tdk 0.55
 # generation, the chrono-free one. The mediator's task types come from the SDK,
-# so trust-tasks must move in step with it: SDK 0.55 is on trust-tasks-rs 0.46,
-# trust-tasks-proof 0.47 and trust-tasks-build 0.4.
+# so trust-tasks must move in step with it: SDK 0.55.1 is on trust-tasks-rs 0.46,
+# trust-tasks-proof 0.48 and trust-tasks-build 0.4. trust-tasks-proof 0.48 and
+# didwebvh-rs 0.10.1 require data-integrity and resolver-cache 0.11 only; their
+# 0.47 / 0.10.0 releases accepted 0.10 as well, so with vta-sdk's 0.10 copies in
+# the graph cargo could put them on the old line and SDK 0.55.0 stopped compiling.
 #
 # vta-sdk 0.107 is still on the 0.53 / trust-tasks-rs 0.45 generation, and no
 # vta-sdk release is on 0.55 yet, so the `vta` feature brings that generation

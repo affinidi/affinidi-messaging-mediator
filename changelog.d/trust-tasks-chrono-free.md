@@ -1,11 +1,11 @@
 ### Breaking — chrono-free Trust Tasks: trust-tasks-rs 0.46, SDK 0.55, affinidi-tdk 0.55
 
 - The workspace moves to the chrono-free TDK generation:
-  `affinidi-messaging-sdk` 0.55, `affinidi-tdk` 0.55, `affinidi-tdk-common`
+  `affinidi-messaging-sdk` 0.55.1, `affinidi-tdk` 0.55, `affinidi-tdk-common`
   0.10, `affinidi-data-integrity` 0.11, `affinidi-did-resolver-cache-sdk`
-  0.11, `affinidi-tsp` 0.7, `didwebvh-rs` 0.10, `affinidi-task-utils` 0.2,
+  0.11, `affinidi-tsp` 0.7, `didwebvh-rs` 0.10.1, `affinidi-task-utils` 0.2,
   `affinidi-messaging-didcomm-service` 0.43 (test-mediator dev-dependency),
-  `trust-tasks-rs` 0.46, `trust-tasks-proof` 0.47 and `trust-tasks-build` 0.4.
+  `trust-tasks-rs` 0.46, `trust-tasks-proof` 0.48 and `trust-tasks-build` 0.4.
 - Breaking for anyone who uses the Trust Task types the admin client, the
   console or the test mediator hand out: date-time members such as
   `expiresAt`, `recordedAt`, `receivedAt` or `snapshotAt` are now
