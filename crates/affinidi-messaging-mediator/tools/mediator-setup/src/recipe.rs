@@ -171,8 +171,9 @@ fn parse_extra_key_suites(raw: &[String]) -> anyhow::Result<Vec<crate::cli::KeyS
         .map(|s| match s.trim().to_ascii_lowercase().as_str() {
             "p256" | "p-256" | "es256" => Ok(crate::cli::KeySuite::P256),
             "secp256k1" | "k256" | "es256k" => Ok(crate::cli::KeySuite::Secp256k1),
+            "ml-kem-768" | "mlkem768" => Ok(crate::cli::KeySuite::MlKem768),
             other => anyhow::bail!(
-                "Invalid identity.extra_key_suites entry '{other}': supported suites are 'p256', 'secp256k1'"
+                "Invalid identity.extra_key_suites entry '{other}': supported suites are 'p256', 'secp256k1', 'ml-kem-768'"
             ),
         })
         .collect()
@@ -638,6 +639,9 @@ pub fn to_wizard_config(recipe: &BuildRecipe) -> anyhow::Result<WizardConfig> {
         );
     }
     config.key_suite = parse_extra_key_suites(&recipe.identity.extra_key_suites)?;
+    // Here as well as at generation: a headless run must refuse the suite
+    // before it contacts the VTA or consumes a sealed bundle.
+    config.check_key_suites()?;
 
     // Secrets — accept either the bare scheme or a fully-formed URL. A full
     // URL gets parsed into per-backend fields so re-running the wizard from
@@ -1496,6 +1500,19 @@ ssl = "none"
         recipe.identity.did_method = "did:webvh".into();
         recipe.identity.public_url = Some("https://example.com".into());
         recipe
+    }
+
+    #[test]
+    fn ml_kem_suite_is_refused_before_anything_is_contacted() {
+        let mut recipe = webvh_recipe();
+        recipe.identity.extra_key_suites = vec!["ml-kem-768".into()];
+        assert!(to_wizard_config(&recipe).is_ok());
+
+        // VTA-managed DID: refused at recipe conversion, so a sealed handoff
+        // is never started for a suite that would be dropped.
+        let mut recipe = minimal_recipe();
+        recipe.identity.extra_key_suites = vec!["ml-kem-768".into()];
+        assert!(to_wizard_config(&recipe).is_err());
     }
 
     #[test]

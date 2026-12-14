@@ -151,6 +151,7 @@ pub(crate) async fn generate_and_write_with(
     vta_session: Option<&vta::VtaSession>,
     options: &GenerateOptions,
 ) -> anyhow::Result<Completed> {
+    config.check_key_suites()?;
     let store = open_guarded_backend(config, vta_session, options).await?;
     let artefacts = mint_artefacts(config, vta_session).await?;
     provision_secret_backend(&store, config, &artefacts, vta_session).await?;
@@ -1027,5 +1028,28 @@ mod generate_and_write_tests {
         assert!(err.to_string().contains("Setup complete"), "{err}");
         // Everything local was written first.
         assert!(dir.join("conf").join("mediator.toml").exists());
+    }
+
+    #[test]
+    fn ml_kem_suite_needs_a_didcomm_did_webvh_mediator() {
+        for (method, didcomm, accepted) in [
+            (DidMethod::Webvh, true, true),
+            (DidMethod::Webvh, false, false),
+            (DidMethod::Peer, true, false),
+            (DidMethod::Vta, true, false),
+        ] {
+            let config = app::WizardConfig {
+                did_method: Some(method),
+                didcomm_enabled: didcomm,
+                tsp_enabled: !didcomm,
+                key_suite: vec![crate::cli::KeySuite::MlKem768],
+                ..app::WizardConfig::default()
+            };
+            assert_eq!(
+                config.check_key_suites().is_ok(),
+                accepted,
+                "{method:?}, didcomm={didcomm}"
+            );
+        }
     }
 }

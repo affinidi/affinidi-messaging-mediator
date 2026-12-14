@@ -97,7 +97,8 @@ public_url = "https://mediator.example.com"
 # scid_also_known_as = true
 
 # did:peer / did:webvh only: key suites minted alongside Ed25519 + X25519.
-# extra_key_suites = ["p256", "secp256k1"]
+# "ml-kem-768" (did:webvh only) opts in to hybrid post-quantum DIDComm.
+# extra_key_suites = ["p256", "secp256k1", "ml-kem-768"]
 
 
 # ── Secrets ─────────────────────────────────────────────────────────────────

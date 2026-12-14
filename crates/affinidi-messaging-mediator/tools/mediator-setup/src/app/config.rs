@@ -409,6 +409,20 @@ pub struct WizardConfig {
 }
 
 impl WizardConfig {
+    /// Refuse `ml-kem-768` where it would be dropped or unusable: only a
+    /// locally generated did:webvh carries the key, and only a DIDComm build
+    /// has the `post-quantum` feature to load it.
+    pub fn check_key_suites(&self) -> anyhow::Result<()> {
+        if self.key_suite.contains(&crate::cli::KeySuite::MlKem768)
+            && !(self.didcomm_enabled && self.did_method == Some(DidMethod::Webvh))
+        {
+            anyhow::bail!(
+                "the ml-kem-768 key suite needs did_method = 'did:webvh' with DIDComm enabled"
+            );
+        }
+        Ok(())
+    }
+
     /// Return a display string for the selected protocols.
     pub fn protocol_display(&self) -> String {
         match (self.didcomm_enabled, self.tsp_enabled) {
