@@ -60,6 +60,12 @@ pub(crate) fn looks_like_tsp_bytes(bytes: &[u8]) -> bool {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RecipientHeader {
     pub kid: String,
+    /// Hybrid post-quantum envelopes only. Dropping either leaves an envelope
+    /// nobody can open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ek: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -372,6 +378,8 @@ mod tests {
             recipients: vec![Recipient {
                 header: RecipientHeader {
                     kid: "did:example:bob#key-1".to_string(),
+                    pq_kid: None,
+                    ek: None,
                 },
                 encrypted_key: "encrypted-key-value".to_string(),
             }],

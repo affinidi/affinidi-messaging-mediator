@@ -2255,6 +2255,40 @@ mod tests {
             assert!(!meta.post_quantum);
         }
 
+        /// REST `/inbound` and `/authenticate` store the envelope re-serialised
+        /// through `InboundMessage`; it must still open, hybrid or not.
+        #[tokio::test]
+        async fn envelope_opens_after_rest_inbound_reserialisation() {
+            use crate::handlers::message_inbound::InboundMessage;
+
+            for opt_in in [true, false] {
+                let mediator = pq_party("mediator", true);
+                let client = pq_party("client", opt_in);
+                let resolver = example_resolver(&[mediator.doc.clone(), client.doc.clone()]).await;
+                let cli_secrets =
+                    SimpleSecretsResolver::new(&[client.x.clone(), client.pq.clone()]).await;
+                let med_secrets =
+                    SimpleSecretsResolver::new(&[mediator.x.clone(), mediator.pq.clone()]).await;
+
+                let msg = status_message(&client.did, &mediator.did, "rest-inbound");
+                let (packed, _) = pack_encrypted(
+                    &msg,
+                    &mediator.did,
+                    Some(&client.did),
+                    &resolver,
+                    &cli_secrets,
+                )
+                .await
+                .unwrap();
+                let parsed: InboundMessage = serde_json::from_str(&packed).unwrap();
+                let stored = serde_json::to_string(&parsed).unwrap();
+
+                let (received, meta) = unpack(&stored, &resolver, &med_secrets).await.unwrap();
+                assert_eq!(received.id, "rest-inbound");
+                assert_eq!(meta.post_quantum, opt_in);
+            }
+        }
+
         #[tokio::test]
         async fn mediator_opens_nested_hybrid_layers_addressed_to_it() {
             // anoncrypt(authcrypt(plaintext)), both layers hybrid, to the mediator.
