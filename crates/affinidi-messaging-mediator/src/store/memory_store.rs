@@ -1537,7 +1537,6 @@ impl AccountStore for MemoryStore {
         state.stats.remove(did_hash);
         state.scid_sources.remove(did_hash);
         state.wake_handles.remove(did_hash);
-        state.did_records.remove(did_hash);
         state.access_lists.remove(did_hash);
         state.admins.remove(did_hash);
         state.known_dids.retain(|d| d != did_hash);

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 const ACCOUNT_GET: &str = "https://trusttasks.org/spec/messaging/account/get/0.1";
 const ACCOUNT_GET_V0_2: &str = "https://trusttasks.org/spec/messaging/account/get/0.2";
+const ACCOUNT_REMOVE: &str = "https://trusttasks.org/spec/messaging/account/remove/0.1";
 const ACCOUNT_LIST: &str = "https://trusttasks.org/spec/messaging/account/list/0.1";
 const ACCESS_LIST_UPDATE: &str = "https://trusttasks.org/spec/messaging/access-list/update/0.1";
 const ACCESS_LIST_LIST: &str = "https://trusttasks.org/spec/messaging/access-list/list/0.1";
@@ -222,6 +223,41 @@ async fn a_permissive_mediator_carries_dids_and_says_so() {
     assert_eq!(updated["payload"]["added"], json!([BOB]), "{updated:#}");
     let listed = task(&env, &alice, ACCESS_LIST_LIST, json!({ "did": alice.did })).await;
     assert_eq!(listed["payload"]["entries"], json!([BOB]), "{listed:#}");
+
+    // An entry that is also an account keeps its DID when the account goes.
+    let carol = online(&env, "carol", None).await;
+    task(
+        &env,
+        &alice,
+        ACCESS_LIST_UPDATE,
+        json!({ "did": alice.did, "add": [carol.did] }),
+    )
+    .await;
+    let removed = task(&env, &admin, ACCOUNT_REMOVE, json!({ "did": carol.did })).await;
+    assert_eq!(removed["payload"]["did"], carol.did, "{removed:#}");
+    let listed = task(&env, &alice, ACCESS_LIST_LIST, json!({ "did": alice.did })).await;
+    let mut entries: Vec<&str> = listed["payload"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no entries: {listed:#}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    entries.sort_unstable();
+    let mut expected = vec![BOB, carol.did.as_str()];
+    expected.sort_unstable();
+    assert_eq!(entries, expected, "{listed:#}");
+    let dropped = task(
+        &env,
+        &alice,
+        ACCESS_LIST_UPDATE,
+        json!({ "did": alice.did, "remove": [carol.did] }),
+    )
+    .await;
+    assert_eq!(
+        dropped["payload"]["removed"],
+        json!([carol.did]),
+        "{dropped:#}"
+    );
 
     // Every account is listed by its DID, the root admin and the mediator
     // included: their DIDs come from the configuration.

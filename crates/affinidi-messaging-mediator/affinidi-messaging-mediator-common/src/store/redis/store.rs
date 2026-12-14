@@ -1622,14 +1622,6 @@ impl AccountStore for RedisStore {
             {
                 warn!("account {did_hash} removed, but not its wake handle: {e}");
             }
-            if let Err(e) = redis::cmd("HDEL")
-                .arg(DID_RECORDS_KEY)
-                .arg(did_hash)
-                .exec_async(&mut conn)
-                .await
-            {
-                warn!("account {did_hash} removed, but not its DID record: {e}");
-            }
         }
         Ok(removed)
     }

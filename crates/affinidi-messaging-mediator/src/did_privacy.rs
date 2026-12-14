@@ -186,11 +186,10 @@ async fn reset_accounts(
                 .account_set_role(&did_hash, &AccountType::Standard)
                 .await?;
         }
-        if store.account_remove(&system, &did_hash).await? {
-            report.accounts_removed += 1;
-        }
         // As `messaging/account/remove` does: a grant names both DIDs, and
         // one left behind would come back to life if the DID registered again.
+        // Before the account goes, so a change that stops between the two
+        // finds the account, and its grants, again when it resumes.
         if store.supports_mux() {
             affinidi_messaging_mediator_common::store::mux::remove_account(
                 store,
@@ -206,6 +205,9 @@ async fn reset_accounts(
                     format!("removing the DID multiplexing grants of {did_hash}: {e}"),
                 )
             })?;
+        }
+        if store.account_remove(&system, &did_hash).await? {
+            report.accounts_removed += 1;
         }
     }
     for did_hash in privileged {

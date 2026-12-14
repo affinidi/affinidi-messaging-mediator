@@ -284,7 +284,8 @@ fn wake_key(did_hash: &str) -> String {
 /// access-list hash (`security.did_privacy_mode = "permissive"`).
 const DID_RECORD_PREFIX: &str = "DIDREC:";
 
-/// `globals` key holding the DID behind `did_hash`. Removed with the account.
+/// `globals` key holding the DID behind `did_hash`. Kept when the account is
+/// removed (access lists may still name the hash); cleared by a mode change.
 fn did_record_key(did_hash: &str) -> String {
     format!("{DID_RECORD_PREFIX}{did_hash}")
 }
@@ -2779,7 +2780,6 @@ impl AccountStore for FjallStore {
         batch.remove(&self.globals, stats_key(did_hash).as_bytes());
         batch.remove(&self.scid_sources, did_hash.as_bytes());
         batch.remove(&self.globals, wake_key(did_hash).as_bytes());
-        batch.remove(&self.globals, did_record_key(did_hash).as_bytes());
         // Delete all access-list entries for this DID.
         let prefix = did_hash.as_bytes();
         for guard in self.access_lists.prefix(prefix) {
@@ -4514,8 +4514,7 @@ impl AuxiliaryStore for FjallStore {
     }
 
     async fn did_record_set(&self, did_hash: &str, did: &str) -> Result<(), MediatorError> {
-        // Under the write lock, as `account_remove` is, so a record never
-        // outlives an account removed at the same time.
+        // Under the write lock, as the other `globals` batches are.
         let _guard = self.write_lock.lock().await;
         self.globals
             .insert(did_record_key(did_hash).as_bytes(), did.as_bytes())

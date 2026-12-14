@@ -121,7 +121,10 @@ pub trait AuxiliaryStore: Send + Sync + std::fmt::Debug {
     /// Record `did` as the DID behind `did_hash`, replacing any earlier
     /// record. Written only by a mediator in `security.did_privacy_mode =
     /// "permissive"`, for an account or access-list entry it holds; a strict
-    /// mediator never calls it. Removing the account removes its record.
+    /// mediator never calls it. One record per hash, shared by the account
+    /// and every access-list entry naming it, so removing the account keeps
+    /// it: other lists may still hold the hash. A mode change removes all of
+    /// them ([`Self::did_records_clear`]).
     async fn did_record_set(&self, did_hash: &str, did: &str) -> Result<(), MediatorError>;
 
     /// The DIDs [`Self::did_record_set`] recorded for `did_hashes`, as

@@ -74,9 +74,11 @@ Every account and access-list entry holds its DID, from:
 A DID is recorded only for what the task created. A DID that a read
 (`account/get`, `acl/get`, `access-list/list`) only asks about is not stored.
 
-A DID record goes with its account (`messaging/account/remove`). The record of
-an access-list entry with no account stays until the next mode change, as it
-cannot be told apart from the same DID's entry in another list.
+A DID is recorded once per hash, shared by the account and every access-list
+entry that names it. So **removing an account keeps its DID record**: other
+accounts' access lists may still name it, and must still answer with the DID.
+Every DID record a permissive mediator has made stays until the next mode
+change, which removes them all.
 
 The operator of a permissive mediator holds the DID of every account and every
 access-list entry it serves. That can be personal data. Before you choose it,
@@ -171,7 +173,10 @@ Every other client's session stops working, and its queued messages are gone.
    the old mode is the only way back.
 3. **Stop every mediator instance on the store.** An instance still running in
    the old mode keeps serving the old accounts while they are removed, and
-   refuses to start again afterwards.
+   refuses to start again afterwards. **Never set the confirmation on a
+   deployment with several replicas**: two instances changing the mode at the
+   same time can remove accounts that clients created through the first one
+   to finish.
 4. **Start one instance** with the new mode and the confirmation:
 
    ```bash
@@ -193,7 +198,11 @@ Every other client's session stops working, and its queued messages are gone.
 
 The store records the new mode only once everything is removed. A start that
 fails during a change leaves the old mode recorded: start it again with the
-same setting and confirmation, and it carries on.
+same setting and confirmation, and it carries on with the accounts still
+listed. On Redis, a failure to delete an account's did:scid record, wake
+record or counters is logged as a warning (`account … removed, but not its
+…`) rather than stopping the change; check the log for these and remove
+those records by hand.
 
 ## 5. Refused starts
 
@@ -215,4 +224,4 @@ same setting and confirmation, and it carries on.
 - Store: `AuxiliaryStore::did_record_set` / `did_records_get` /
   `did_records_clear` and `did_privacy_mode_get` / `did_privacy_mode_set`,
   on Redis (`DID_RECORDS`, `DID_PRIVACY_MODE`), Fjall (`globals`) and memory.
-  An account's record goes in the same step as the account.
+  `account_remove` leaves the record; `did_records_clear` empties them all.
