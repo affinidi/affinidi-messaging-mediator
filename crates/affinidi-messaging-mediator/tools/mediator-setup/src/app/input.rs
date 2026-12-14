@@ -7,9 +7,9 @@ use crate::app::{AdminMode, DidMethod, SecretScheme, SslMode, VtaMode};
 use crate::consts::*;
 use crate::vta::{VtaIntent, VtaTransport};
 
-/// Shown on the Vta step when `--key-suite ml-kem-768` meets an intent whose
+/// Shown on the Vta step when an ML-KEM `--key-suite` meets an intent whose
 /// mediator DID the VTA holds.
-const ML_KEM_VTA_DID_NOTICE: &str = "--key-suite ml-kem-768 needs a mediator DID this wizard \
+const ML_KEM_VTA_DID_NOTICE: &str = "An ML-KEM --key-suite (ml-kem-768, ml-kem-1024) needs a mediator DID this wizard \
      generates (did:webvh). A VTA-held DID takes its keys from the VTA, so the ML-KEM key would \
      be dropped. Pick \"Admin credential only\" or \"No VTA\", or re-run without the flag.";
 
@@ -50,7 +50,7 @@ impl WizardApp {
                         };
                         self.vta_stub_notice = None;
                         // A VTA-held mediator DID takes its keys from the
-                        // VTA, so `ml-kem-768` would be dropped. Refuse here,
+                        // VTA, so an ML-KEM suite would be dropped. Refuse here,
                         // before any VTA contact.
                         if self.config.wants_ml_kem()
                             && matches!(

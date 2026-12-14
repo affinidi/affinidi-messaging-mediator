@@ -27,9 +27,9 @@ pub(crate) async fn run_tui(args: &Args) -> anyhow::Result<()> {
         ));
     }
 
-    // `--key-suite ml-kem-768` with a DID method that cannot carry it: refuse
+    // An ML-KEM `--key-suite` with a DID method that cannot carry it: refuse
     // before the operator spends time in the wizard.
-    if args.key_suite.contains(&cli::KeySuite::MlKem768)
+    if args.key_suite.iter().any(|s| s.is_ml_kem())
         && args
             .did_method
             .is_some_and(|m| crate::app::DidMethod::from(m) != crate::app::DidMethod::Webvh)

@@ -3072,51 +3072,87 @@ fn cargo_features_tsp_only_leaves_post_quantum_out() {
     assert!(!features.contains(&"didcomm"), "{features:?}");
 }
 
-/// `--key-suite ml-kem-768`: the wizard offers only what keeps the key, so the
-/// conflict surfaces at the choice instead of after the TUI.
+/// An ML-KEM `--key-suite` (`ml-kem-768`, `ml-kem-1024`): the wizard offers
+/// only what keeps the key, so the conflict surfaces at the choice instead of
+/// after the TUI.
 #[test]
-fn ml_kem_suite_keeps_didcomm_and_offers_only_did_webvh() {
-    let mut app = WizardApp::new("test.toml".into());
-    app.config.key_suite = vec![crate::cli::KeySuite::MlKem768];
-    app.config.deployment_type = Some(Deployment::Local);
-    advance_to(&mut app, WizardStep::Protocol);
+fn ml_kem_suites_keep_didcomm_and_offer_only_did_webvh() {
+    for suite in [
+        crate::cli::KeySuite::MlKem768,
+        crate::cli::KeySuite::MlKem1024,
+    ] {
+        let mut app = WizardApp::new("test.toml".into());
+        app.config.key_suite = vec![suite];
+        app.config.deployment_type = Some(Deployment::Local);
+        advance_to(&mut app, WizardStep::Protocol);
 
-    // DIDComm cannot be turned off, even with TSP still on.
-    assert!(app.config.didcomm_enabled && app.config.tsp_enabled);
-    app.selection_index = 0;
-    app.toggle_current_multi_select();
-    assert!(app.config.didcomm_enabled);
+        // DIDComm cannot be turned off, even with TSP still on.
+        assert!(app.config.didcomm_enabled && app.config.tsp_enabled);
+        app.selection_index = 0;
+        app.toggle_current_multi_select();
+        assert!(app.config.didcomm_enabled, "{suite}");
 
-    app.config.use_vta = false;
-    app.config.did_method = Some(DidMethod::Peer);
-    let choices = app.did_choices();
-    assert_eq!(choices.len(), 1);
-    assert_eq!(choices[0].value, DidMethod::Webvh);
-    app.current_step = WizardStep::Did;
-    app.selection_index = app.default_selection_index();
-    app.select_current();
-    assert_eq!(app.config.did_method, Some(DidMethod::Webvh));
+        app.config.use_vta = false;
+        app.config.did_method = Some(DidMethod::Peer);
+        let choices = app.did_choices();
+        assert_eq!(choices.len(), 1, "{suite}");
+        assert_eq!(choices[0].value, DidMethod::Webvh);
+        app.current_step = WizardStep::Did;
+        app.selection_index = app.default_selection_index();
+        app.select_current();
+        assert_eq!(app.config.did_method, Some(DidMethod::Webvh), "{suite}");
+    }
 }
 
 #[cfg(feature = "vta")]
 #[test]
-fn ml_kem_suite_refuses_vta_minted_did_intents_before_any_vta_contact() {
-    for (i, choice) in VTA_INTENT_CHOICES.iter().enumerate() {
-        let mut app = WizardApp::new("test.toml".into());
-        app.config.key_suite = vec![crate::cli::KeySuite::MlKem768];
-        app.current_step = WizardStep::Vta;
-        app.on_enter_step();
-        app.selection_index = i;
-        app.select_current();
-        let refused = matches!(
-            choice.value,
-            Some(VtaIntent::FullSetup | VtaIntent::OfflineExport)
-        );
-        assert_eq!(app.vta_stub_notice.is_some(), refused, "{}", choice.label);
-        if refused {
-            assert_eq!(app.vta_step_phase, VtaStepPhase::SelectIntent);
-            assert!(!app.in_sealed_handoff_subflow());
-            assert_eq!(app.vta_intent_choice, None);
+fn ml_kem_suites_refuse_vta_minted_did_intents_before_any_vta_contact() {
+    for suite in [
+        crate::cli::KeySuite::MlKem768,
+        crate::cli::KeySuite::MlKem1024,
+    ] {
+        for (i, choice) in VTA_INTENT_CHOICES.iter().enumerate() {
+            let mut app = WizardApp::new("test.toml".into());
+            app.config.key_suite = vec![suite];
+            app.current_step = WizardStep::Vta;
+            app.on_enter_step();
+            app.selection_index = i;
+            app.select_current();
+            let refused = matches!(
+                choice.value,
+                Some(VtaIntent::FullSetup | VtaIntent::OfflineExport)
+            );
+            assert_eq!(
+                app.vta_stub_notice.is_some(),
+                refused,
+                "{suite}: {}",
+                choice.label
+            );
+            if refused {
+                assert_eq!(app.vta_step_phase, VtaStepPhase::SelectIntent);
+                assert!(!app.in_sealed_handoff_subflow());
+                assert_eq!(app.vta_intent_choice, None);
+            }
         }
+    }
+}
+
+#[test]
+fn ml_kem_suites_are_refused_outside_a_didcomm_webvh_mediator() {
+    for suite in [
+        crate::cli::KeySuite::MlKem768,
+        crate::cli::KeySuite::MlKem1024,
+    ] {
+        let mut app = WizardApp::new("test.toml".into());
+        app.config.key_suite = vec![suite];
+        app.config.didcomm_enabled = true;
+        app.config.did_method = Some(DidMethod::Peer);
+        let err = app.config.check_key_suites().unwrap_err();
+        assert_eq!(err.to_string(), ML_KEM_NEEDS_DIDCOMM_WEBVH, "{suite}");
+        app.config.did_method = Some(DidMethod::Webvh);
+        app.config.didcomm_enabled = false;
+        assert!(app.config.check_key_suites().is_err(), "{suite}");
+        app.config.didcomm_enabled = true;
+        assert!(app.config.check_key_suites().is_ok(), "{suite}");
     }
 }
