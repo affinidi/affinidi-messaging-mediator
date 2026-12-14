@@ -639,6 +639,9 @@ pub fn to_wizard_config(recipe: &BuildRecipe) -> anyhow::Result<WizardConfig> {
         );
     }
     config.key_suite = parse_extra_key_suites(&recipe.identity.extra_key_suites)?;
+    // Here as well as at generation: a headless run must refuse the suite
+    // before it contacts the VTA or consumes a sealed bundle.
+    config.check_key_suites()?;
 
     // Secrets — accept either the bare scheme or a fully-formed URL. A full
     // URL gets parsed into per-backend fields so re-running the wizard from
@@ -1497,6 +1500,19 @@ ssl = "none"
         recipe.identity.did_method = "did:webvh".into();
         recipe.identity.public_url = Some("https://example.com".into());
         recipe
+    }
+
+    #[test]
+    fn ml_kem_suite_is_refused_before_anything_is_contacted() {
+        let mut recipe = webvh_recipe();
+        recipe.identity.extra_key_suites = vec!["ml-kem-768".into()];
+        assert!(to_wizard_config(&recipe).is_ok());
+
+        // VTA-managed DID: refused at recipe conversion, so a sealed handoff
+        // is never started for a suite that would be dropped.
+        let mut recipe = minimal_recipe();
+        recipe.identity.extra_key_suites = vec!["ml-kem-768".into()];
+        assert!(to_wizard_config(&recipe).is_err());
     }
 
     #[test]
