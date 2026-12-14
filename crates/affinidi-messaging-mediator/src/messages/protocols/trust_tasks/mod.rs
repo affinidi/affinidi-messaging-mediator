@@ -281,7 +281,7 @@ async fn consume_task(
     let mediator_did = state.config.mediator_did.clone();
     let sender_kid = sender_kid.to_string();
     let sender_did = vid_of(&sender_kid);
-    let now = chrono::DateTime::from_timestamp(now_secs as i64, 0).unwrap_or_else(chrono::Utc::now);
+    let now = crate::common::time::from_unix_secs(now_secs);
 
     // One identity for the whole request: the authenticated session, which
     // must be the DID that sent the task. Handlers authorise on the session,
@@ -332,7 +332,7 @@ async fn consume_task(
             // Accepted under the rules of the version that was sent.
             newer.map_or_else(|| task.spec_policy(), NewerVersion::spec_policy),
             &sender_did,
-            now.into(),
+            now,
             state,
             session,
         )
@@ -852,24 +852,22 @@ pub(crate) fn validate_tt_basic<P>(
     typed: &TrustTask<P>,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<(), MediatorError> {
     // Read as an instant, never as text: the framework compares `expiresAt`'s
     // `system_time()` with this.
-    typed
-        .validate_basic(now.into(), mediator_did)
-        .map_err(|reason| {
-            // `expired` or `wrongRecipient`, as the framework names them.
-            tt_problem(
-                session,
-                reason.code().as_str(),
-                format!(
-                    "Trust Task failed basic validation: {}",
-                    reason.wire_message()
-                ),
-                StatusCode::FORBIDDEN,
-            )
-        })
+    typed.validate_basic(now, mediator_did).map_err(|reason| {
+        // `expired` or `wrongRecipient`, as the framework names them.
+        tt_problem(
+            session,
+            reason.code().as_str(),
+            format!(
+                "Trust Task failed basic validation: {}",
+                reason.wire_message()
+            ),
+            StatusCode::FORBIDDEN,
+        )
+    })
 }
 
 /// Finish a generated document builder.
@@ -917,7 +915,7 @@ async fn consume_ping(
     doc: TrustTask<ping::v0_1::Payload>,
     mediator_did: &str,
     sender_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Option<Value>, MediatorError> {
     let transport = MediatorTransport {
         mediator_did: mediator_did.to_string(),
@@ -961,7 +959,7 @@ async fn consume_ping(
         ConsumeChecks::not_consequential(),
         doc,
         mediator_did,
-        now.into(),
+        now,
         || Uuid::new_v4().to_string(),
         |req, _parties| async move {
             // `expect`, not `?`: this closure answers with a
@@ -974,7 +972,7 @@ async fn consume_ping(
                 // Whole seconds, as `now` (and so `serverTime` on the wire)
                 // always has been.
                 .server_time(
-                    affinidi_time::Rfc3339Timestamp::from_system_time_secs(now.into())
+                    affinidi_time::Rfc3339Timestamp::from_system_time_secs(now)
                         .expect("the request's clock reading is a representable instant"),
                 )
                 .status(ping::v0_1::ResponseStatus::Ok)
@@ -1235,7 +1233,7 @@ mod tests {
             doc,
             "did:example:mediator",
             "did:example:alice",
-            chrono::Utc::now(),
+            affinidi_time::now(),
         )
         .await
         .expect("consume ok")

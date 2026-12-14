@@ -68,13 +68,13 @@ async fn request(
     payload: Value,
     ask: bool,
 ) -> Value {
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let mut doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
         "issuer": from.did,
         "recipient": env.mediator.did(),
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
     if ask {
@@ -93,7 +93,7 @@ async fn request(
 /// What came back over DIDComm: the reply message, or the SDK's error.
 async fn send(env: &TestEnvironment, from: &TestUser, doc: Value) -> Result<Message, String> {
     let mediator_did = env.mediator.did().to_string();
-    let secs = chrono::Utc::now().timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(affinidi_time::now()) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),
@@ -255,7 +255,7 @@ async fn over_rest_the_refusal_is_named_in_the_posts_answer() {
     )
     .await;
     let mediator_did = env.mediator.did().to_string();
-    let secs = chrono::Utc::now().timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(affinidi_time::now()) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),

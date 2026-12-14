@@ -18,7 +18,6 @@ use affinidi_did_common::DocumentExt;
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_secrets_resolver::SecretsResolver;
 use affinidi_secrets_resolver::secrets::{KeyType, Secret};
-use chrono::{SecondsFormat, Utc};
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{SignOptions, Verifier, sign_trust_task};
 
@@ -75,7 +74,7 @@ pub(crate) async fn sign_response(
         obj.entry("issuer")
             .or_insert_with(|| Value::String(mediator_did.clone()));
         obj.entry("issuedAt").or_insert_with(|| {
-            Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true))
+            Value::String(crate::common::time::rfc3339_secs(affinidi_time::now()))
         });
     }
 

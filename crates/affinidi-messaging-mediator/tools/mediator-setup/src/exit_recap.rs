@@ -29,8 +29,18 @@ use crate::vta::VtaSession;
 /// after the TUI has restored the terminal (alt-screen left, raw
 /// mode disabled), and only on the interactive success path.
 pub fn print_exit_recap(config: &WizardConfig, session: Option<&VtaSession>) {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = recap_timestamp(affinidi_time::now());
     out_inline!("{}", build_recap(config, session, &now));
+}
+
+/// The header's timestamp: RFC 3339 in UTC written as `+00:00`, with as many
+/// fractional digits as it needs (the form the recap has always printed).
+fn recap_timestamp(at: std::time::SystemTime) -> String {
+    let text = affinidi_time::format_rfc3339(at).unwrap_or_default();
+    match text.strip_suffix('Z') {
+        Some(stem) => format!("{stem}+00:00"),
+        None => text,
+    }
 }
 
 /// Build the recap string. Pure — separated from the IO so tests
@@ -204,6 +214,20 @@ mod tests {
     use crate::vta::VtaSession;
 
     const TS: &str = "2026-04-26T12:00:00+00:00";
+
+    /// The header's timestamp keeps the form chrono's `to_rfc3339` printed.
+    #[test]
+    fn the_timestamp_keeps_its_form() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(
+            recap_timestamp(UNIX_EPOCH + Duration::from_secs(1_777_204_800)),
+            TS
+        );
+        assert_eq!(
+            recap_timestamp(UNIX_EPOCH + Duration::new(1_777_204_800, 250_000_000)),
+            "2026-04-26T12:00:00.250+00:00"
+        );
+    }
 
     fn config_minimal() -> WizardConfig {
         WizardConfig {

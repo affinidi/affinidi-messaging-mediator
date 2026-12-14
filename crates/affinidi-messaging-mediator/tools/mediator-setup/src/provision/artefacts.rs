@@ -124,13 +124,20 @@ pub(crate) async fn publish_minted(
     })
 }
 
+/// A backup's UTC timestamp, `YYYYMMDDTHHMMSSZ` (`20260115T080000Z`).
+fn backup_stamp(at: std::time::SystemTime) -> String {
+    affinidi_time::format_rfc3339_secs(at)
+        .unwrap_or_default()
+        .replace(['-', ':'], "")
+}
+
 /// Copy `path` aside as `<name>.bak.<UTC timestamp>` before it is replaced.
 /// Returns the backup's path, or `None` when there was nothing to back up.
 pub(crate) fn backup_existing(path: &Path) -> anyhow::Result<Option<PathBuf>> {
     if !path.exists() {
         return Ok(None);
     }
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let stamp = backup_stamp(affinidi_time::now());
     let mut name = path
         .file_name()
         .map(|n| n.to_os_string())
@@ -310,4 +317,19 @@ pub(crate) fn write_config_artefacts(
 
     reprovision::write_manifest(config_path, &written)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Backups keep the name form `%Y%m%dT%H%M%SZ` chrono wrote.
+    #[test]
+    fn a_backup_stamp_is_compact_utc() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(
+            backup_stamp(UNIX_EPOCH + Duration::new(1_800_000_000, 999_000_000)),
+            "20270115T080000Z"
+        );
+    }
 }

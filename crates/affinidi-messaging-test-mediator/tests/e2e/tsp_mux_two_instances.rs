@@ -271,7 +271,7 @@ async fn a_tsp_mux_socket_on_one_instance_follows_a_member_on_another() {
         "type": "https://trusttasks.org/spec/messaging/mux/ack/0.1",
         "issuer": principal.did,
         "recipient": env.mediator.did(),
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": { "messageIds": ids },
     });
     let ack = env

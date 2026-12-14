@@ -31,7 +31,6 @@
 
 use std::str::FromStr;
 
-use chrono::{DateTime, SecondsFormat};
 use serde_json::{Map, Value};
 use trust_tasks_rs::{Payload, SpecPolicy, TrustTask, TypeUri};
 
@@ -213,9 +212,9 @@ fn activity_instants_to_rfc3339(account: &mut Map<String, Value>) -> Result<(), 
                 let secs = n
                     .as_i64()
                     .ok_or_else(|| format!("{key} is not a whole number of seconds"))?;
-                DateTime::from_timestamp(secs, 0)
+                affinidi_time::from_unix_seconds(secs)
+                    .and_then(|at| affinidi_time::format_rfc3339_secs(at).ok())
                     .ok_or_else(|| format!("{key} is out of range"))?
-                    .to_rfc3339_opts(SecondsFormat::Secs, true)
             }
             Value::Null => {
                 account.remove(key);

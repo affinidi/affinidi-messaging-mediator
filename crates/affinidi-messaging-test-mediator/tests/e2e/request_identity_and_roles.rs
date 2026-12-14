@@ -52,7 +52,7 @@ fn trust_ping(from: &str, to: &str) -> Message {
 
 /// A `messaging/account/get` Trust Task for `from`'s own account.
 fn account_get_task(from: &TestUser, mediator_did: &str) -> Message {
-    let issued = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let issued = affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap();
     let task = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/messaging/account/get/0.1",

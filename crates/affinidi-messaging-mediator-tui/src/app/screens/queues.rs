@@ -5,7 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::widgets::{Block, Borders, Cell, Row, Table};
 
-use super::super::format::{count_shown, fit_width, human_secs, label, limit_of};
+use super::super::format::{count_shown, fit_width, human_secs, label, limit_of, stamp};
 use super::super::state::{SORTS, State};
 use super::{header_style, selected_style};
 use crate::quota::quota_line;
@@ -39,7 +39,8 @@ pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State, title: &str) {
         .collect();
     let snapshot = s
         .queues_snapshot
-        .map(|at| format!(" survey {} ", at.format("%Y-%m-%d %H:%M:%SZ")))
+        .as_ref()
+        .map(|at| format!(" survey {}Z ", stamp(at)))
         .unwrap_or_default();
     let title = format!(
         "{title}— {} by {} of {} queue{snapshot}",

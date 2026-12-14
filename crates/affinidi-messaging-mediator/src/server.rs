@@ -395,7 +395,7 @@ pub async fn serve_internal(
     let shared_state = SharedData {
         live_limits,
         config: Arc::new(config.clone()),
-        service_start_timestamp: chrono::Utc::now(),
+        service_start_timestamp: affinidi_time::now(),
         did_resolver,
         database: store,
         mux: Default::default(),
@@ -811,7 +811,7 @@ fn spawn_background(
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+                    let now_secs = crate::common::time::unix_secs(affinidi_time::now());
                     // Each message's metadata is read only while someone watches.
                     let on_expired = monitor.is_active().then_some(
                         &observe as affinidi_messaging_mediator_common::store::OnExpired<'_>,
@@ -856,7 +856,7 @@ fn spawn_background(
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+                    let now_secs = crate::common::time::unix_secs(affinidi_time::now());
                     match store.sweep_expired_sessions(now_secs).await {
                         Ok(report) if report.expired > 0 => {
                             info!(

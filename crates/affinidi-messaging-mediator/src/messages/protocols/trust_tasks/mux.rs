@@ -13,7 +13,7 @@ pub(super) async fn consume_mux_connections(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::mux::admin;
     use crate::task_specs::messaging::mux::connections::v0_1 as connections;
@@ -37,7 +37,7 @@ pub(super) async fn consume_mux_connections(
     let binding = admin::Binding {
         requester: &session.did_hash,
         instance: &state.config.streaming_uuid,
-        now: now.timestamp().max(0) as u64,
+        now: crate::common::time::unix_secs(now),
     };
     let page = admin::page(views, &query, &binding, !state.database.spans_processes()).map_err(
         |admin::PageError::CursorInvalid| {
@@ -92,7 +92,7 @@ pub(super) async fn consume_mux(
     session: &Session,
     sender_did: &str,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::mux::{grants::Ctx, proof::StatementVerifier, tasks};
     use crate::task_specs::messaging::mux;
@@ -114,7 +114,7 @@ pub(super) async fn consume_mux(
         mediator_did,
         limits: state.config.limits.mux.store_limits(),
         default_acl: &state.config.security.global_acl_default,
-        now: now.timestamp().max(0) as u64,
+        now: crate::common::time::unix_secs(now),
     };
     let payload = &doc.payload;
     let refused = |e: tasks::TaskError| task_refusal(session, e);
@@ -357,7 +357,7 @@ pub(super) async fn consume_mux_admin(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::mux::{admin_grants, grants::Ctx, proof::StatementVerifier, tasks};
     use crate::task_specs::messaging::mux;
@@ -396,7 +396,7 @@ pub(super) async fn consume_mux_admin(
         mediator_did,
         limits: state.config.limits.mux.store_limits(),
         default_acl: &state.config.security.global_acl_default,
-        now: now.timestamp().max(0) as u64,
+        now: crate::common::time::unix_secs(now),
     };
     let root_admin_hash =
         affinidi_messaging_mediator_common::did_identity::did_hash(&state.config.admin_did);

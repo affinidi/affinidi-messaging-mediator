@@ -327,7 +327,6 @@ ahash = { workspace = true, features = ["serde"] }
 ## guard (no poison-on-panic, unlike std::sync::Mutex). Already compiled in
 ## the tree via `governor`.
 dashmap = "6.2"
-chrono = { workspace = true, features = ["default", "serde"] }
 hostname = "0.4"
 rand.workspace = true
 regex = "1"

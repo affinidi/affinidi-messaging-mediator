@@ -90,7 +90,7 @@ pub async fn signed_task(
         "type": type_uri,
         "issuer": user.did,
         "recipient": recipient,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": payload,
     });
     let key = user

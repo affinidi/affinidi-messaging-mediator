@@ -520,7 +520,7 @@ impl App {
             return false;
         }
         match self.s.queues_snapshot {
-            Some(at) => survey_due(at, chrono::Utc::now(), fetched.elapsed()),
+            Some(ref at) => survey_due(at.system_time(), affinidi_time::now(), fetched.elapsed()),
             None => fetched.elapsed() >= REFRESH,
         }
     }
@@ -686,8 +686,8 @@ impl App {
             Update::Queues { more, result } => match result {
                 Ok(page) => {
                     if !more {
-                        // The instant, for the age arithmetic in `survey_due`.
-                        s.queues_snapshot = Some(format::utc(&page.snapshot_at));
+                        // When it was surveyed, for the age arithmetic in `survey_due`.
+                        s.queues_snapshot = Some(page.snapshot_at.clone());
                     }
                     let next = page.next_cursor.map(String::from);
                     s.queues.take(page.queues, next, more, |_| {});
@@ -1034,12 +1034,8 @@ fn patch_summary(v: &config_specs::patch::v0_1::Response) -> (String, bool) {
 /// Whether the mediator has probably surveyed its queues again since the
 /// one taken `at` (fetched `since` ago): a survey is due a minute after the
 /// last. A survey that runs late is not chased every few seconds.
-fn survey_due(
-    at: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-    since: Duration,
-) -> bool {
-    let age = (now - at).to_std().unwrap_or_default();
+fn survey_due(at: std::time::SystemTime, now: std::time::SystemTime, since: Duration) -> bool {
+    let age = now.duration_since(at).unwrap_or_default();
     if age < SURVEY_EVERY {
         false
     } else if age < SURVEY_EVERY * 2 {
@@ -1055,8 +1051,8 @@ mod tests {
 
     #[test]
     fn the_queue_ranking_is_asked_for_again_once_resurveyed() {
-        let at = chrono::Utc::now();
-        let secs = chrono::Duration::seconds;
+        let at = affinidi_time::now();
+        let secs = Duration::from_secs;
         // The survey shown is still the latest.
         assert!(!survey_due(at, at + secs(30), Duration::from_secs(30)));
         // A minute on, a new one is due.

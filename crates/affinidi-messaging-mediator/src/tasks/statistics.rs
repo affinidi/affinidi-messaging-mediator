@@ -222,8 +222,7 @@ async fn publish_queue_metrics(
 
     log_survey(&survey, tags);
 
-    let taken_at = chrono::DateTime::from_timestamp(clock.unix_secs() as i64, 0)
-        .unwrap_or_else(chrono::Utc::now);
+    let taken_at = crate::common::time::from_unix_secs(clock.unix_secs());
     snapshot.publish(QueueSnapshot { taken_at, survey });
 }
 

@@ -44,9 +44,7 @@ pub struct Notice {
 }
 
 fn rfc3339(secs: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::common::time::rfc3339_at_unix_secs(secs)
 }
 
 /// Which list notice: `grantsSuspended` or `grantsRevoked`.

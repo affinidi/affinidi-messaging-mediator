@@ -26,7 +26,8 @@ futures-util = { workspace = true, features = ["default"] }
 serde = { workspace = true, features = ["derive"] }
 sha256.workspace = true
 serde_json.workspace = true
-chrono = { workspace = true, features = ["clock"] }
+## Local time for the on-screen clock columns (the system time zone).
+jiff = { workspace = true, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 clap = { workspace = true, features = ["derive"] }
 tracing.workspace = true

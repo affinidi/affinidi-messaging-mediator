@@ -23,11 +23,12 @@ version = 2
 ignore = [
   # Accepted 2026-11-17: a status-only "unmaintained" advisory with no fixed
   # release and no reported vulnerability.
-  # chrono is used across this workspace and arrives again through the
-  # affinidi-tdk stack (affinidi-data-integrity, …), so it cannot leave the
-  # graph from here alone. (Its companion RUSTSEC-2026-0542, humantime, is
-  # gone: config durations and timestamps are parsed with jiff, #298.)
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Used directly and through the affinidi-tdk stack; humantime, the other crate this advisory reached, has been replaced by jiff here. Remove when this workspace and affinidi-tdk-rs have migrated to `jiff` or `time`." },
+  # No crate in this workspace depends on chrono any more. It stays in the
+  # graph ONLY transitively, through vta-sdk 0.109 and the affinidi-vc 0.3.4 it
+  # pulls in (`cargo tree -i chrono -e normal`); this ignore is for
+  # that path alone. (Its companion RUSTSEC-2026-0542, humantime, is gone:
+  # config durations and timestamps are parsed with jiff, #298.)
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Only reached transitively through vta-sdk 0.109 (and the affinidi-vc 0.3 it pulls in); this workspace uses no chrono itself. Remove when a VTI release drops it." },
 ]
 
 [bans]
