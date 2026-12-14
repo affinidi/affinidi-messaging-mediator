@@ -33,7 +33,6 @@ use tracing::{info, warn};
 use vta_sdk::credentials::CredentialBundle;
 use zeroize::Zeroize;
 
-use vta_sdk::provision_client::ask::DEFAULT_VALIDITY;
 use vta_sdk::provision_integration::{
     ProvisionRequestBuilder, http::ProvisionSummary, payload::TemplateBootstrapPayload,
 };
@@ -51,11 +50,7 @@ use crate::vta::{ProvisionResultV2, VtaIntent, VtaSession};
 /// freshness window has to absorb realistic operator latency.
 /// 7 days mirrors the VTA-team v1 CLI convention for `vta bootstrap
 /// provision-integration` requests.
-///
-/// The builder takes vta-sdk's own duration type; this crate names no
-/// third-party time type, so the window is written as a multiple of the
-/// SDK's 15-minute [`DEFAULT_VALIDITY`]: 672 x 15 min = 7 days.
-const OFFLINE_VALIDITY_PERIODS: i32 = 7 * 24 * 4;
+const OFFLINE_VALIDITY: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3_600);
 
 /// Template variable the VTA's `didcomm-mediator` template reads to
 /// pin the webvh hosting server for the minted DID's did.jsonl log.
@@ -378,7 +373,7 @@ impl SealedHandoffState {
                 let mut builder = ProvisionRequestBuilder::new(DEFAULT_MEDIATOR_TEMPLATE)
                     .vars(vars)
                     .context_hint(self.context_id.clone())
-                    .validity(DEFAULT_VALIDITY * OFFLINE_VALIDITY_PERIODS)
+                    .validity(OFFLINE_VALIDITY)
                     .admin_template(DEFAULT_VTA_ADMIN_TEMPLATE);
                 if let Some(ref label) = self.run_label {
                     builder = builder.label(label.clone()).note(label.clone());
@@ -1255,10 +1250,7 @@ mod tests {
     /// The offline request's freshness window is still exactly 7 days.
     #[test]
     fn the_offline_validity_is_seven_days() {
-        assert_eq!(
-            (DEFAULT_VALIDITY * OFFLINE_VALIDITY_PERIODS).num_seconds(),
-            7 * 24 * 3_600
-        );
+        assert_eq!(OFFLINE_VALIDITY.as_secs(), 7 * 24 * 3_600);
     }
 
     /// `finalize_request` writes the request JSON to the current directory.

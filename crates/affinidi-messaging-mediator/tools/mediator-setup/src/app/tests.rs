@@ -2251,17 +2251,14 @@ fn vta_step_re_entry_resets_picker_phase() {
 #[cfg(feature = "vta")]
 // Helpers for the webvh-picker tests below.
 fn sample_webvh_server(id: &str, label: Option<&str>) -> vta_sdk::webvh::WebvhServerRecord {
-    // Built from its wire form: its timestamps are a vta-sdk type this crate
-    // does not name.
-    let now = affinidi_time::format_rfc3339(affinidi_time::now()).unwrap();
-    serde_json::from_value(serde_json::json!({
-        "id": id,
-        "did": format!("did:webvh:{id}.example.com"),
-        "label": label,
-        "createdAt": now,
-        "updatedAt": now,
-    }))
-    .expect("a WebvhServerRecord")
+    let now = affinidi_time::now();
+    vta_sdk::webvh::WebvhServerRecord {
+        id: id.to_string(),
+        did: format!("did:webvh:{id}.example.com"),
+        label: label.map(str::to_string),
+        created_at: now,
+        updated_at: now,
+    }
 }
 
 #[cfg(feature = "vta")]

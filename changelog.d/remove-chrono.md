@@ -26,7 +26,5 @@ crosses a public API: instants are `std::time::SystemTime`, spans
   now naming the rejected value.
 - The mediator console's local-time columns read the system time zone through
   `jiff` (already in the graph), not chrono.
-- chrono is still in the dependency graph, transitively only, through
-  `vta-sdk` 0.109 and the `affinidi-vc` 0.3.4 it pulls in; the
-  RUSTSEC-2026-0543 ignore stays for that path alone until a VTI release drops
-  it.
+- The last transitive path to chrono (`vta-sdk` 0.109 and its `affinidi-vc`
+  0.3.4) is gone with vta-sdk 0.110; see the vta-sdk 0.110 entry.
