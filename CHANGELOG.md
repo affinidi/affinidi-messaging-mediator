@@ -6,9 +6,104 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.63.0 (2026-12-14)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Breaking — chrono removed from the public APIs and from every crate
+
+Part of the coordinated chrono removal across the Affinidi crates
+(affinidi/affinidi-tdk-rs#1176; chrono is unmaintained, RUSTSEC-2026-0543).
+No crate in this workspace depends on chrono any more, and no chrono type
+crosses a public API: instants are `std::time::SystemTime`, spans
+`std::time::Duration`, and the clock is read with `affinidi_time::now()`.
+
+- `affinidi-messaging-mediator`: `SharedData::service_start_timestamp` is a
+  `SystemTime` (was `chrono::DateTime<Utc>`). In the internal, doc-hidden
+  `monitor` module, `TrafficEvent::at` and `MembershipEvent::at` are
+  `SystemTime` too.
+- `affinidi-messaging-mediator-admin`: `PurgePlan::previewed_at` is a
+  `SystemTime`.
+- Nothing on the wire, in the store or in logs changes form. Every timestamp
+  is written exactly as chrono wrote it: serialized fields (`startedAt`,
+  `surveyedAt`, `snapshotAt`, `receivedAt`, `deliveredAt`, monitor
+  `occurredAt` / `expiresAt`) in UTC with `Z` and 0, 3, 6 or 9 fractional
+  digits; whole-second stamps (`issuedAt`, mux `expiresAt`, `lastReceivedAt`
+  when converted from Unix seconds) as `…:SSZ`; the health check's `Started: UTC
+  YYYY-MM-DD HH:MM:SS`; the console's script output and the setup tool's recap
+  with a `+00:00` offset. Membership events published across instances still
+  read in both directions during a rolling upgrade.
+- One difference in an error text: a `messaging/mux` request whose
+  `expiresAt` is not RFC 3339 is refused as before, with the parser's message
+  now naming the rejected value.
+- The mediator console's local-time columns read the system time zone through
+  `jiff` (already in the graph), not chrono.
+- The last transitive path to chrono (`vta-sdk` 0.109 and its `affinidi-vc`
+  0.3.4) is gone with vta-sdk 0.110; see the vta-sdk 0.110 entry.
+
+### Changed — vta-sdk 0.109: one TDK generation in the graph
+
+- The `vta` feature (default-on) and mediator-setup now use `vta-sdk` 0.109
+  (`vti-specs` 0.29, `vti-specs-vtn` 0.6.2), which is on the same chrono-free
+  generation as the rest of the workspace: SDK 0.55.1, `trust-tasks-rs` 0.46,
+  `affinidi-data-integrity` 0.11 and `affinidi-did-resolver-cache-sdk` 0.11.
+  vta-sdk 0.107 brought a second copy of the affinidi-tdk 0.53 / SDK 0.54 /
+  trust-tasks-rs 0.45 line in; that copy, and its eleven entries in
+  `scripts/version-duplicates-allow.txt`, are gone.
+- The lockfile takes `affinidi-did-resolver-cache-sdk` 0.11.1, which brings
+  `affinidi-did-webs` 0.17, `affinidi-keri-core` / `affinidi-keri-crypto` 0.11
+  and `did-scid` 0.8, each at one version. `affinidi-tdk` stays on 0.55.
+
+### Changed — vta-sdk 0.110: chrono out of the build graph
+
+- The `vta` feature (default-on) and mediator-setup now use `vta-sdk` 0.110
+  (`vti-specs` 0.30, `affinidi-vc` 0.4). It stays on the same generation as
+  the rest of the workspace: `affinidi-tdk` 0.55, SDK 0.55.1,
+  `trust-tasks-rs` 0.46, `affinidi-did-webs` 0.17 and `affinidi-keri-core`
+  0.11, each still at one version in the lockfile.
+- chrono is no longer built with any feature set: vta-sdk 0.110 and
+  `affinidi-vc` 0.4 dropped it, and they were the last path to it.
+  `deny.toml` no longer ignores RUSTSEC-2026-0543. Cargo.lock still lists an
+  unbuilt chrono entry, because of serde_with's weak optional feature.
+  cargo-audit reads the lockfile, so the `auditIgnore` in CI keeps the
+  advisory ID for that entry alone.
+- mediator-setup's offline bootstrap request validity is a plain
+  `std::time::Duration` of 7 days. vta-sdk 0.110's `validity` takes std types,
+  so the `DEFAULT_VALIDITY` multiple workaround is gone. The window is
+  unchanged.
+
+### Fixed — a hybrid post-quantum envelope POSTed to `/inbound` is no longer refused
+
+- The REST inbound handler parses the envelope and stores its re-serialised
+  form. That form dropped the per-recipient `pq_kid` and `ek` of a hybrid
+  envelope (`ECDH-ES+MLKEM768+A256KW`, `ECDH-1PU+MLKEM768+A256KW`), so the
+  mediator could not open it and answered 403. The same envelope over
+  WebSocket worked. Both fields are now kept. `/authenticate` and
+  `/authenticate/refresh` parse the same struct and are fixed too.
+- A classical envelope is stored byte for byte as before, so its message id
+  does not change.
+
+### Fixed — the interactive wizard refuses an `ml-kem-768` conflict when the choice is made
+
+- With `--key-suite ml-kem-768`, the wizard now offers only the choices that
+  keep the key: the DID step lists did:webvh only, DIDComm cannot be turned
+  off, and the VTA step refuses "Full setup" and "Offline export" (whose DID
+  the VTA holds) with a notice, before any VTA contact. Before, the conflict
+  surfaced only after the wizard, at generation.
+- An explicit `--did-method peer` or `--did-method vta` with the suite is
+  refused before the wizard opens.
+
+### Added — `mediator-setup` can opt a mediator in to hybrid post-quantum DIDComm
+
+- New key suite `ml-kem-768`: `--key-suite ml-kem-768`, or
+  `extra_key_suites = ["ml-kem-768"]` under `[identity]` in a recipe. For a
+  locally generated did:webvh it mints an ML-KEM-768 key, lists it under
+  `keyAgreement` as `#key-6`, and adds `didcomm/v2;env=pq-hybrid` to the
+  `accept` list of every `DIDCommMessaging` endpoint. Those are the two things
+  a sender checks before it uses the hybrid envelope.
+- Without the suite the generated document is unchanged.
+- Setup refuses the suite, before touching the secret backend, unless the
+  mediator is a did:webvh with DIDComm: did:peer cannot carry an ML-KEM key,
+  a VTA-managed DID takes its keys from the VTA's template, and a TSP-only
+  build lacks the `post-quantum` feature that loads the key.
 
 ## 0.62.0 (release/0.62)
 
