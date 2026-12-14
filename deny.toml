@@ -42,8 +42,7 @@ multiple-versions = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# TEMPORARY: the unreleased ML-KEM-1024 pin in Cargo.toml [patch.crates-io].
-allow-git = ["https://github.com/affinidi/affinidi-tdk-rs"]
+allow-git = []
 
 [licenses]
 # We want really high confidence when inferring licenses from text
