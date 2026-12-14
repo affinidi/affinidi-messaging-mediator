@@ -32,7 +32,10 @@ mod vta_flow_unavailable;
 pub use choices::{
     Choice, DEPLOYMENT_CHOICES, KEY_STORAGE_CHOICES, SSL_CHOICES, VTA_INTENT_CHOICES, index_of,
 };
-pub use config::{AdminMode, Deployment, DidMethod, SecretScheme, SslMode, VtaMode, WizardConfig};
+pub use config::{
+    AdminMode, Deployment, DidMethod, ML_KEM_NEEDS_DIDCOMM_WEBVH, SecretScheme, SslMode, VtaMode,
+    WizardConfig,
+};
 pub use step::{
     DatabasePhase, DidPhase, FILE_GATE_PHRASE, FocusPanel, InputMode, KeyStoragePhase,
     SecurityPhase, StepData, VtaStepPhase, WizardStep,
