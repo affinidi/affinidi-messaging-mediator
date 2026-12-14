@@ -287,8 +287,7 @@ pub enum KeySuite {
     Secp256k1,
     /// ML-KEM-768 — opts the mediator in to hybrid post-quantum DIDComm: an
     /// ML-KEM-768 key-agreement key plus the `didcomm/v2;env=pq-hybrid`
-    /// accept profile. did:webvh only; the mediator must be built with its
-    /// `post-quantum` feature (the default).
+    /// accept profile. did:webvh with DIDComm only.
     #[value(name = "ml-kem-768")]
     MlKem768,
 }

@@ -589,7 +589,7 @@ fn service_type_is(svc: &serde_json::Value, want: &str) -> bool {
 
 /// Opt a rendered (pre-SCID) mediator DID document in to hybrid post-quantum
 /// DIDComm: an ML-KEM-768 key (`#key-6`) under `keyAgreement`, and the
-/// `didcomm/v2;env=pq-hybrid` profile first in every `DIDCommMessaging`
+/// `didcomm/v2;env=pq-hybrid` profile added to every `DIDCommMessaging`
 /// endpoint's `accept`. Senders need both to use the hybrid envelope.
 fn opt_in_to_pq_hybrid(
     did_document: &mut serde_json::Value,
@@ -622,7 +622,7 @@ fn opt_in_to_pq_hybrid(
         );
     }
     for accept in accepts {
-        accept.insert(0, json!("didcomm/v2;env=pq-hybrid"));
+        accept.push(json!("didcomm/v2;env=pq-hybrid"));
     }
     Ok(())
 }
@@ -957,8 +957,6 @@ mod tests {
         // Locate services by `type` rather than position — the canonical
         // preference order is not this test's concern.
         let services = doc["service"].as_array().unwrap();
-        let service_type_is =
-            |svc: &Value, want: &str| svc["type"] == json!([want]) || svc["type"] == json!(want);
         // TSP was NOT enabled, so the template's unconditional `#tsp` service
         // must be stripped — a DIDComm-only mediator must not advertise TSP.
         assert!(
@@ -1263,8 +1261,6 @@ mod tests {
         let doc = &entry["state"];
         let services = doc["service"].as_array().unwrap();
 
-        let service_type_is =
-            |svc: &Value, want: &str| svc["type"] == json!([want]) || svc["type"] == json!(want);
         let tsp = services
             .iter()
             .find(|svc| service_type_is(svc, "TSPTransport"))
