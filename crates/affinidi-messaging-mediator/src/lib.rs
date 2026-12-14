@@ -115,6 +115,9 @@ pub mod commands;
 /// Mediator configuration ([`common::config`]); the other submodules are
 /// internal.
 pub mod common;
+/// `security.did_privacy_mode`: hashes or DIDs, and changing between them.
+#[doc(hidden)]
+pub mod did_privacy;
 #[cfg(feature = "didcomm")]
 #[doc(hidden)]
 pub mod didcomm_compat;

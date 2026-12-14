@@ -341,6 +341,106 @@ pub struct SecurityConfig {
     /// time at or after the deadline. A transition setting: it is logged at
     /// boot and on every login that uses it.
     pub tsp_auth_accept_unbound_until: Option<u64>,
+    /// What the VID-typed members of the account and access-list Trust Tasks
+    /// carry: DID hashes or DIDs. See [`DidPrivacyMode`].
+    pub did_privacy_mode: DidPrivacyMode,
+    /// The mode change this start is confirmed to make, if any. See
+    /// [`DidPrivacyModeChange`].
+    pub did_privacy_mode_change: Option<DidPrivacyModeChange>,
+}
+
+/// What the VID-typed members of the account, ACL and access-list Trust Tasks
+/// carry, and so what the mediator keeps (`security.did_privacy_mode`).
+///
+/// `Strict` (the default, and the behaviour before this setting existed): the
+/// lowercase-hex SHA-256 of each DID, which is all an account or access-list
+/// entry holds. A DID sent in one of those members is refused.
+///
+/// `Permissive`: the DIDs themselves. Every account and access-list entry
+/// also holds its DID, so the mediator can answer with it. A hash sent in one
+/// of those members is refused.
+///
+/// The hash stays the storage key in both modes. Discovery
+/// (`trust-task-discovery/0.5`) states the mode per task as `vidForm`. The
+/// store records the mode it was last started in, and a change removes every
+/// account but the mediator's and the root admin's: see `crate::did_privacy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DidPrivacyMode {
+    /// DID hashes only.
+    #[default]
+    Strict,
+    /// DIDs, kept beside their hashes.
+    Permissive,
+}
+
+impl DidPrivacyMode {
+    /// The value as the configuration and the store spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Permissive => "permissive",
+        }
+    }
+}
+
+impl std::fmt::Display for DidPrivacyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DidPrivacyMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "strict" => Ok(Self::Strict),
+            "permissive" => Ok(Self::Permissive),
+            other => Err(format!(
+                "security.did_privacy_mode must be \"strict\" or \"permissive\", not {other:?}"
+            )),
+        }
+    }
+}
+
+/// A confirmed change of [`DidPrivacyMode`]
+/// (`security.did_privacy_mode_change`): `strict-to-permissive` or
+/// `permissive-to-strict`. A start whose mode differs from the one the store
+/// records goes ahead, removing every account, only when this names that
+/// exact change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DidPrivacyModeChange {
+    /// The mode the store was in.
+    pub from: DidPrivacyMode,
+    /// The mode it is changing to.
+    pub to: DidPrivacyMode,
+}
+
+impl std::fmt::Display for DidPrivacyModeChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-to-{}", self.from, self.to)
+    }
+}
+
+/// Parse `security.did_privacy_mode_change`: empty is `None`.
+fn parse_mode_change(raw: &str) -> Result<Option<DidPrivacyModeChange>, String> {
+    use DidPrivacyMode::{Permissive, Strict};
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "strict-to-permissive" => Ok(Some(DidPrivacyModeChange {
+            from: Strict,
+            to: Permissive,
+        })),
+        "permissive-to-strict" => Ok(Some(DidPrivacyModeChange {
+            from: Permissive,
+            to: Strict,
+        })),
+        other => Err(format!(
+            "security.did_privacy_mode_change must be empty, \"strict-to-permissive\" or \
+             \"permissive-to-strict\", not {other:?}"
+        )),
+    }
 }
 
 /// What the mediator does with a Trust Task that fails its acceptance checks —
@@ -459,6 +559,8 @@ impl Debug for SecurityConfig {
                 "tsp_auth_accept_unbound_until",
                 &self.tsp_auth_accept_unbound_until,
             )
+            .field("did_privacy_mode", &self.did_privacy_mode)
+            .field("did_privacy_mode_change", &self.did_privacy_mode_change)
             .field(
                 "enable_inter_mediator_relay",
                 &self.enable_inter_mediator_relay,
@@ -554,6 +656,8 @@ impl SecurityConfig {
             trust_task_verification: TrustTaskVerification::Enforce,
             enable_inter_mediator_relay: defaults::ENABLE_INTER_MEDIATOR_RELAY,
             tsp_auth_accept_unbound_until: None,
+            did_privacy_mode: DidPrivacyMode::Strict,
+            did_privacy_mode_change: None,
         }
     }
 }
@@ -576,6 +680,8 @@ pub(crate) struct SecurityValues {
     pub enable_inter_mediator_relay: bool,
     pub trust_task_verification: TrustTaskVerification,
     pub tsp_auth_accept_unbound_until: Option<u64>,
+    pub did_privacy_mode: DidPrivacyMode,
+    pub did_privacy_mode_change: Option<DidPrivacyModeChange>,
 }
 
 /// The legal `security.mediator_acl_mode` values.
@@ -836,6 +942,11 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
             // quietly become "no deadline" or "accept for ever".
             tsp_auth_accept_unbound_until: parse_accept_until(&self.tsp_auth_accept_unbound_until)
                 .map_err(msg_err)?,
+            // Hard errors too: a typo must not pick a mode, or confirm a
+            // change nobody asked for.
+            did_privacy_mode: self.did_privacy_mode.parse().map_err(msg_err)?,
+            did_privacy_mode_change: parse_mode_change(&self.did_privacy_mode_change)
+                .map_err(msg_err)?,
         })
     }
 
@@ -880,6 +991,8 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
             enable_inter_mediator_relay: values.enable_inter_mediator_relay,
             trust_task_verification: values.trust_task_verification,
             tsp_auth_accept_unbound_until: values.tsp_auth_accept_unbound_until,
+            did_privacy_mode: values.did_privacy_mode,
+            did_privacy_mode_change: values.did_privacy_mode_change,
             ..SecurityConfig::default(secrets_resolver)
         };
 
@@ -1325,6 +1438,8 @@ mod tests {
             enable_inter_mediator_relay: String::new(),
             trust_task_verification: String::new(),
             tsp_auth_accept_unbound_until: String::new(),
+            did_privacy_mode: String::new(),
+            did_privacy_mode_change: String::new(),
         }
     }
 
@@ -1416,6 +1531,39 @@ mod tests {
                 err.contains("security.trust_task_verification"),
                 "{bad}: {err}"
             );
+        }
+    }
+
+    /// A mode or a mode change that doesn't parse is refused, never read as
+    /// a default: a typo must not pick a mode or confirm a change.
+    #[test]
+    fn did_privacy_mode_and_change_parse_strictly() {
+        use super::{DidPrivacyMode, DidPrivacyModeChange, parse_mode_change};
+        assert_eq!("".parse::<DidPrivacyMode>(), Ok(DidPrivacyMode::Strict));
+        assert_eq!(
+            " Strict ".parse::<DidPrivacyMode>(),
+            Ok(DidPrivacyMode::Strict)
+        );
+        assert_eq!(
+            "PERMISSIVE".parse::<DidPrivacyMode>(),
+            Ok(DidPrivacyMode::Permissive)
+        );
+        assert!("permisive".parse::<DidPrivacyMode>().is_err());
+
+        assert_eq!(parse_mode_change(""), Ok(None));
+        assert_eq!(
+            parse_mode_change("strict-to-permissive"),
+            Ok(Some(DidPrivacyModeChange {
+                from: DidPrivacyMode::Strict,
+                to: DidPrivacyMode::Permissive,
+            }))
+        );
+        let back = parse_mode_change(" Permissive-To-Strict ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.to_string(), "permissive-to-strict");
+        for bad in ["yes", "strict", "strict-to-strict", "permissive"] {
+            assert!(parse_mode_change(bad).is_err(), "{bad:?}");
         }
     }
 

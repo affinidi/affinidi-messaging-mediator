@@ -280,6 +280,18 @@ fn wake_key(did_hash: &str) -> String {
     format!("WAKE:{did_hash}")
 }
 
+/// Prefix of the `globals` keys holding the DID behind an account or
+/// access-list hash (`security.did_privacy_mode = "permissive"`).
+const DID_RECORD_PREFIX: &str = "DIDREC:";
+
+/// `globals` key holding the DID behind `did_hash`. Removed with the account.
+fn did_record_key(did_hash: &str) -> String {
+    format!("{DID_RECORD_PREFIX}{did_hash}")
+}
+
+/// `globals` key holding the `did_privacy_mode` the store was last started in.
+const DID_PRIVACY_MODE_KEY: &str = "DID_PRIVACY_MODE";
+
 /// `globals` key holding one of an account's activity times (a big-endian
 /// `u64` of Unix seconds). One key per [`ActivityKind`], so recording one
 /// never rewrites the other. `None` for a kind this store does not keep.
@@ -2767,6 +2779,7 @@ impl AccountStore for FjallStore {
         batch.remove(&self.globals, stats_key(did_hash).as_bytes());
         batch.remove(&self.scid_sources, did_hash.as_bytes());
         batch.remove(&self.globals, wake_key(did_hash).as_bytes());
+        batch.remove(&self.globals, did_record_key(did_hash).as_bytes());
         // Delete all access-list entries for this DID.
         let prefix = did_hash.as_bytes();
         for guard in self.access_lists.prefix(prefix) {
@@ -4498,6 +4511,63 @@ impl AuxiliaryStore for FjallStore {
         self.globals
             .insert(CONFIG_OVERRIDES_KEY, overrides.as_bytes())
             .map_err(|e| Self::db_err("config_overrides_set", e))
+    }
+
+    async fn did_record_set(&self, did_hash: &str, did: &str) -> Result<(), MediatorError> {
+        // Under the write lock, as `account_remove` is, so a record never
+        // outlives an account removed at the same time.
+        let _guard = self.write_lock.lock().await;
+        self.globals
+            .insert(did_record_key(did_hash).as_bytes(), did.as_bytes())
+            .map_err(|e| Self::db_err("did_record_set", e))
+    }
+
+    async fn did_records_get(
+        &self,
+        did_hashes: &[String],
+    ) -> Result<HashMap<String, String>, MediatorError> {
+        let mut dids = HashMap::new();
+        for hash in did_hashes {
+            if let Some(did) = self
+                .globals
+                .get(did_record_key(hash).as_bytes())
+                .map_err(|e| Self::db_err("did_records_get", e))?
+            {
+                dids.insert(hash.clone(), String::from_utf8_lossy(&did).into_owned());
+            }
+        }
+        Ok(dids)
+    }
+
+    async fn did_records_clear(&self) -> Result<usize, MediatorError> {
+        let _guard = self.write_lock.lock().await;
+        let mut batch = self.db.batch();
+        let mut count = 0usize;
+        for guard in self.globals.prefix(DID_RECORD_PREFIX.as_bytes()) {
+            let (key, _) = guard
+                .into_inner()
+                .map_err(|e| Self::db_err("did_records_clear:prefix", e))?;
+            batch.remove(&self.globals, key.as_ref());
+            count += 1;
+        }
+        batch
+            .commit()
+            .map_err(|e| Self::db_err("did_records_clear:commit", e))?;
+        Ok(count)
+    }
+
+    async fn did_privacy_mode_get(&self) -> Result<Option<String>, MediatorError> {
+        let value = self
+            .globals
+            .get(DID_PRIVACY_MODE_KEY)
+            .map_err(|e| Self::db_err("did_privacy_mode_get", e))?;
+        Ok(value.map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    async fn did_privacy_mode_set(&self, mode: &str) -> Result<(), MediatorError> {
+        self.globals
+            .insert(DID_PRIVACY_MODE_KEY, mode.as_bytes())
+            .map_err(|e| Self::db_err("did_privacy_mode_set", e))
     }
 }
 

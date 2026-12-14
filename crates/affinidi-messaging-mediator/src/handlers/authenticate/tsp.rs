@@ -420,6 +420,8 @@ pub async fn tsp_authentication_response(
         // The challenge is answered: give the VID its account (or refuse it
         // under `explicit_allow`) before any token exists for it.
         super::helpers::register_account_after_proof(&state, &session.did_hash).await?;
+        // In permissive DID privacy mode, the account holds its DID.
+        crate::did_privacy::remember(&state, &session.did).await?;
 
         // Mint the same JWT pair the DIDComm path issues, rotating the session id.
         let now = state.clock.unix_secs();

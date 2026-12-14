@@ -65,4 +65,21 @@ pub struct SecurityConfigRaw {
     /// without it.
     #[serde(default)]
     pub tsp_auth_accept_unbound_until: String,
+    /// `strict` or `permissive`: whether the VID-typed members of the
+    /// account and access-list Trust Tasks carry DID hashes (strict, the
+    /// default) or the DIDs themselves (permissive). Discovery states it per
+    /// task as `vidForm`. Changing it on a mediator that already has accounts
+    /// removes them at the next start; see `docs/did-privacy-mode.md`.
+    /// `#[serde(default)]` so configs that predate the setting deserialize
+    /// without it (empty → `strict`).
+    #[serde(default)]
+    pub did_privacy_mode: String,
+    /// Confirms a change of `did_privacy_mode` on a store that already has
+    /// accounts: `strict-to-permissive` or `permissive-to-strict`. Without
+    /// the one that matches, a mediator whose mode differs from the store's
+    /// refuses to start. Ignored when the mode is unchanged.
+    /// `#[serde(default)]` so configs that predate the setting deserialize
+    /// without it.
+    #[serde(default)]
+    pub did_privacy_mode_change: String,
 }

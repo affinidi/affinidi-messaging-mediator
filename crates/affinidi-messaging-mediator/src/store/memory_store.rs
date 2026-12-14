@@ -228,6 +228,10 @@ struct ConsumerGroupState {
 struct MemoryState {
     /// The `config/patch` overrides, a JSON object.
     config_overrides: Option<String>,
+    /// Account or access-list hash → DID (`did_privacy_mode = "permissive"`).
+    did_records: HashMap<String, String>,
+    /// The `did_privacy_mode` the store was last started in.
+    did_privacy_mode: Option<String>,
     /// Each account's recorded activity times.
     activity: HashMap<String, AccountActivity>,
     /// Each account's lifetime counters.
@@ -1533,6 +1537,7 @@ impl AccountStore for MemoryStore {
         state.stats.remove(did_hash);
         state.scid_sources.remove(did_hash);
         state.wake_handles.remove(did_hash);
+        state.did_records.remove(did_hash);
         state.access_lists.remove(did_hash);
         state.admins.remove(did_hash);
         state.known_dids.retain(|d| d != did_hash);
@@ -2697,6 +2702,42 @@ impl AuxiliaryStore for MemoryStore {
 
     async fn config_overrides_set(&self, overrides: &str) -> Result<(), MediatorError> {
         self.state.lock().await.config_overrides = Some(overrides.to_string());
+        Ok(())
+    }
+
+    async fn did_record_set(&self, did_hash: &str, did: &str) -> Result<(), MediatorError> {
+        self.state
+            .lock()
+            .await
+            .did_records
+            .insert(did_hash.to_string(), did.to_string());
+        Ok(())
+    }
+
+    async fn did_records_get(
+        &self,
+        did_hashes: &[String],
+    ) -> Result<HashMap<String, String>, MediatorError> {
+        let state = self.state.lock().await;
+        Ok(did_hashes
+            .iter()
+            .filter_map(|h| state.did_records.get(h).map(|d| (h.clone(), d.clone())))
+            .collect())
+    }
+
+    async fn did_records_clear(&self) -> Result<usize, MediatorError> {
+        let mut state = self.state.lock().await;
+        let count = state.did_records.len();
+        state.did_records.clear();
+        Ok(count)
+    }
+
+    async fn did_privacy_mode_get(&self) -> Result<Option<String>, MediatorError> {
+        Ok(self.state.lock().await.did_privacy_mode.clone())
+    }
+
+    async fn did_privacy_mode_set(&self, mode: &str) -> Result<(), MediatorError> {
+        self.state.lock().await.did_privacy_mode = Some(mode.to_string());
         Ok(())
     }
 }
