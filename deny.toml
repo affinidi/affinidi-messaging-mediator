@@ -20,16 +20,15 @@ version = 2
 # is configured separately; keep any suppression in step. advisories.yml runs
 # `cargo deny check advisories` daily, so a new RUSTSEC advisory against the
 # committed lockfile surfaces without waiting for a PR.
-ignore = [
-  # Accepted 2026-11-17: a status-only "unmaintained" advisory with no fixed
-  # release and no reported vulnerability.
-  # No crate in this workspace depends on chrono any more. It stays in the
-  # graph ONLY transitively, through vta-sdk 0.109 and the affinidi-vc 0.3.4 it
-  # pulls in (`cargo tree -i chrono -e normal`); this ignore is for
-  # that path alone. (Its companion RUSTSEC-2026-0542, humantime, is gone:
-  # config durations and timestamps are parsed with jiff, #298.)
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (chronotope/chrono#1768): status only, no vulnerability, no fixed release. Only reached transitively through vta-sdk 0.109 (and the affinidi-vc 0.3 it pulls in); this workspace uses no chrono itself. Remove when a VTI release drops it." },
-]
+#
+# RUSTSEC-2026-0543 (chrono, unmaintained) was ignored here until vta-sdk 0.110:
+# chrono is no longer in the build graph with any feature set (default,
+# --all-features, every CI combo), so cargo-deny matches nothing and the entry
+# went. Cargo.lock still LISTS chrono, unbuilt, because serde_with's weak
+# `chrono_0_4?/alloc` feature puts the optional dependency in the lockfile even
+# though nothing enables it. cargo-audit reads the lockfile, so ci.yml's
+# auditIgnore keeps 0543 for that entry alone; see the note there.
+ignore = []
 
 [bans]
 # Duplicate versions are policed where they matter, for the ecosystem crates
