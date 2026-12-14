@@ -45,8 +45,8 @@ rust-version = "1.95.0"
 # affinidi-data-integrity 0.8.7 / did-common 0.4.7 moved their public
 # `KeyType` to affinidi-crypto 0.3; every member must be on it too.
 affinidi-crypto = "0.5.4"
-affinidi-data-integrity = "0.11.0"
-affinidi-did-common = "0.6.4"
+affinidi-data-integrity = "0.11.1"
+affinidi-did-common = "0.6.5"
 affinidi-did-resolver-cache-sdk = "0.11.0"
 affinidi-messaging-core = "0.1.15"
 affinidi-messaging-didcomm = "0.17.3"
@@ -60,7 +60,7 @@ affinidi-tdk-common = "0.10"
 # 0.46 generates (`Rfc3339Timestamp`) and the clock it is read against.
 affinidi-time = "0.1.1"
 affinidi-tsp = "0.7.0"
-didwebvh-rs = "0.10.1"
+didwebvh-rs = "0.10.2"
 trust-tasks-proof = { version = "0.48.0", default-features = false }
 trust-tasks-rs = { version = "0.46.0", default-features = false }
 # affinidi-messaging-sdk 0.55 and this workspace are on the affinidi-tdk 0.55

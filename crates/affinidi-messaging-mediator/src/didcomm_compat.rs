@@ -2974,7 +2974,7 @@ mod tests {
                 .expect("local DID cache client")
         }
 
-        /// A `did:key` holding an ML-DSA key (1804 to 3552 characters) resolves
+        /// A `did:key` holding an ML-DSA key (1761 to 3468 characters) resolves
         /// under the default 1000-byte `max_did_size_in_bytes`, and a message
         /// it signed verifies, through `verify_inner_jws` and the whole `unpack`
         /// path. Needs the resolver cache's `ml-dsa` feature.
@@ -2984,10 +2984,12 @@ mod tests {
             let secrets = SimpleSecretsResolver::new(&[]).await;
             for (set, seed) in sets() {
                 let s = signer(set, seed);
-                let multikey = affinidi_encoding::encode_multikey(s.set.public_codec(), &s.public);
-                let did = format!("did:key:{multikey}");
+                // did:key:u…#vm, the did:key form for ML-DSA
+                // (w3c-ccg/did-key-spec#78).
+                let did = affinidi_encoding::did_key::encode(s.set.public_codec(), &s.public);
                 assert!(did.len() > 1000, "{set}: {}", did.len());
-                let kid = format!("{did}#{multikey}");
+                let kid = affinidi_encoding::did_key::vm_id(&did).unwrap();
+                assert!(kid.ends_with("#vm"), "{set}: {kid}");
 
                 let jws = sign_ml_dsa(PAYLOAD, &kid, set, &s.seed).unwrap();
                 let verified = verify_inner_jws(&jws, set.alg(), &did, &kid, &resolver)
