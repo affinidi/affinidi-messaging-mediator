@@ -251,6 +251,11 @@ impl WizardApp {
     /// the integration DID). Importing an existing DID is not offered — the
     /// wizard cannot provision one.
     pub fn did_choices(&self) -> Vec<Choice<DidMethod>> {
+        // `--key-suite ml-kem-768`: only a locally generated did:webvh
+        // carries the key.
+        if self.config.wants_ml_kem() {
+            return vec![DID_CHOICE_WEBVH];
+        }
         let mut choices = Vec::with_capacity(3);
         if self.config.use_vta && self.shows_vta_did_option() {
             choices.push(DID_CHOICE_VTA);
