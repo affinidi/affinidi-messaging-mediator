@@ -416,7 +416,7 @@ impl WizardApp {
             }
             // Never let the operator deselect everything — revert the
             // toggle if the result would leave zero protocols enabled.
-            // `ml-kem-768` is a DIDComm key, so DIDComm stays on with it.
+            // ML-KEM keys are DIDComm keys, so DIDComm stays on with them.
             if (!self.config.didcomm_enabled && !self.config.tsp_enabled)
                 || (!self.config.didcomm_enabled && self.config.wants_ml_kem())
             {

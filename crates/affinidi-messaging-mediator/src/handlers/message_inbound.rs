@@ -430,4 +430,50 @@ mod tests {
         let back: InboundMessage = serde_json::from_str(&s).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), s);
     }
+
+    /// A real ML-KEM-1024 envelope POSTed to `/inbound` survives the
+    /// `InboundMessage` round-trip and the mediator still opens it.
+    #[cfg(feature = "post-quantum")]
+    #[tokio::test]
+    async fn ml_kem_1024_envelope_opens_after_the_inbound_round_trip() {
+        use affinidi_crypto::jose::key_agreement::{Curve, PublicKeyAgreement};
+        use affinidi_crypto::ml_kem::MlKem1024PublicKey;
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq_for};
+        use affinidi_secrets_resolver::{SimpleSecretsResolver, secrets::Secret};
+
+        let did = "did:example:mediator";
+        let x = Secret::generate_x25519(Some(&format!("{did}#key-1")), None).unwrap();
+        let pq = Secret::generate_ml_kem_1024(Some(&format!("{did}#key-7")), None);
+        let plaintext = serde_json::json!({
+            "id": "rest-1024",
+            "type": "https://didcomm.org/messagepickup/3.0/status-request",
+            "body": {},
+            "to": [did],
+        });
+        let packed = anoncrypt_pq_for(
+            plaintext.to_string().as_bytes(),
+            &[PqRecipient {
+                kid: &x.id,
+                public: &PublicKeyAgreement::from_raw_bytes(Curve::X25519, x.get_public_bytes())
+                    .unwrap(),
+                pq_kid: &pq.id,
+                pq_public: &MlKem1024PublicKey::from_bytes(pq.get_public_bytes()).unwrap(),
+            }],
+        )
+        .unwrap();
+
+        let body: InboundMessage = serde_json::from_str(&packed).unwrap();
+        let stored = serde_json::to_string(&body).unwrap();
+
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let secrets = SimpleSecretsResolver::new(&[x, pq]).await;
+        let (msg, meta) = crate::didcomm_compat::unpack(&stored, &resolver, &secrets)
+            .await
+            .unwrap();
+        assert_eq!(msg.id, "rest-1024");
+        assert!(meta.post_quantum);
+    }
 }
