@@ -19,7 +19,6 @@ use affinidi_messaging_mediator_common::{
     types::accounts::AccountType,
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -77,9 +76,7 @@ fn store_failed(e: impl std::fmt::Display) -> TaskError {
 }
 
 fn rfc3339(secs: u64) -> String {
-    DateTime::<Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::common::time::rfc3339_at_unix_secs(secs)
 }
 
 // ─── Selecting grants ───────────────────────────────────────────────────────

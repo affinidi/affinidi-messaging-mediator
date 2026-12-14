@@ -102,9 +102,7 @@ impl From<EventFrame> for axum::extract::ws::Message {
 }
 
 fn rfc3339(secs: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::common::time::rfc3339_at_unix_secs(secs)
 }
 
 fn ctx<'a>(state: &'a SharedData, verifier: &'a StatementVerifier) -> Ctx<'a> {
@@ -192,7 +190,7 @@ fn watch<'a>(
         state
             .monitor
             .emit_membership(|| crate::monitor::MembershipEvent {
-                at: chrono::Utc::now(),
+                at: affinidi_time::now(),
                 change,
                 principal: principal_hash.to_string(),
                 member: m.member_hash.to_string(),

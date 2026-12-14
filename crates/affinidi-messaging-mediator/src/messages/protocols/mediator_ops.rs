@@ -29,7 +29,6 @@ use affinidi_messaging_mediator_common::store::{PurgeFilter, ops};
 use affinidi_messaging_mediator_common::types::accounts::AccountType;
 use affinidi_messaging_mediator_common::types::audit::AuditAction;
 use affinidi_messaging_mediator_common::types::messages::{Folder, MessageProtocol};
-use chrono::{DateTime, Utc};
 use http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -66,7 +65,7 @@ pub(crate) async fn consume_stats_show(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     require_admin(session, "messaging/stats/show")?;
@@ -77,8 +76,11 @@ pub(crate) async fn consume_stats_show(
 
     let mut response = json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "startedAt": state.service_start_timestamp,
-        "uptimeSeconds": non_negative(now.signed_duration_since(state.service_start_timestamp).num_seconds()),
+        "startedAt": crate::common::time::rfc3339(state.service_start_timestamp),
+        "uptimeSeconds": non_negative(crate::common::time::signed_secs_between(
+            now,
+            state.service_start_timestamp,
+        )),
         "connections": {
             "websocketActive": state
                 .active_websocket_count
@@ -131,7 +133,7 @@ pub(crate) async fn consume_stats_show(
     }
     if let Some(snapshot) = state.queue_snapshot.latest() {
         response["queues"] = json!({
-            "surveyedAt": snapshot.taken_at,
+            "surveyedAt": crate::common::time::rfc3339(snapshot.taken_at),
             "accounts": snapshot.survey.accounts_surveyed,
             "truncated": snapshot.survey.truncated,
             "receive": aggregate_depth(&snapshot.survey.inbox),
@@ -172,7 +174,7 @@ pub(crate) async fn consume_queue_list(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use queue::list::v0_1::{PayloadSort, Queue};
 
@@ -232,7 +234,7 @@ pub(crate) async fn consume_queue_status(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
 
@@ -458,7 +460,7 @@ pub(crate) async fn consume_message_list(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use message::list::v0_1::Queue;
 
@@ -579,7 +581,7 @@ pub(crate) async fn consume_message_list(
                 "msgId": m.msg_id,
                 "queue": queue_name,
                 "size": m.size,
-                "receivedAt": millis_to_datetime(m.timestamp),
+                "receivedAt": millis_to_rfc3339(m.timestamp),
             });
             if let Some(from) = &m.from_address {
                 meta["from"] = json!(from);
@@ -616,7 +618,7 @@ pub(crate) async fn consume_message_get(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let payload = &typed.payload;
@@ -680,7 +682,7 @@ pub(crate) async fn consume_message_get(
         "msgId": stored.msg_id,
         "queue": if receive { "receive" } else { "send" },
         "size": stored.size,
-        "receivedAt": millis_to_datetime(stored.timestamp),
+        "receivedAt": millis_to_rfc3339(stored.timestamp),
         "protocol": wire_protocol(&body),
     });
     if let Some(from) = &stored.from_address {
@@ -728,7 +730,7 @@ pub(crate) async fn consume_message_status(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     if authz::require_capability(&session.acls, Capability::Local).is_err() {
@@ -764,7 +766,7 @@ pub(crate) async fn consume_message_status(
             };
             let mut status = json!({ "msgId": id, "state": name });
             if let Some(at_ms) = at_ms {
-                status["at"] = json!(millis_to_datetime(at_ms));
+                status["at"] = json!(millis_to_rfc3339(at_ms));
             }
             status
         })
@@ -797,7 +799,7 @@ pub(crate) async fn consume_monitor_subscribe(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     transport: super::trust_tasks::TaskTransport,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -813,7 +815,7 @@ pub(crate) async fn consume_monitor_subscribe(
     .await?;
     let response: monitor::subscribe::v0_1::Response = from_json(json!({
         "subscriptionId": granted.subscription_id,
-        "expiresAt": granted.expires_at,
+        "expiresAt": crate::common::time::rfc3339(granted.expires_at),
         "filter": granted.tap.filter.to_json(),
         "maxEventsPerSecond": granted.max_eps,
     }))?;
@@ -832,7 +834,7 @@ pub(crate) async fn consume_monitor_subscribe_v0_2(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     transport: super::trust_tasks::TaskTransport,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -848,7 +850,7 @@ pub(crate) async fn consume_monitor_subscribe_v0_2(
     .await?;
     let mut response = json!({
         "subscriptionId": granted.subscription_id,
-        "expiresAt": granted.expires_at,
+        "expiresAt": crate::common::time::rfc3339(granted.expires_at),
         "filter": granted.tap.filter.to_json(),
         "maxEventsPerSecond": granted.max_eps,
     });
@@ -1071,7 +1073,7 @@ pub(crate) async fn consume_monitor_unsubscribe(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let subscription_id = typed.payload.subscription_id.to_string();
@@ -1139,7 +1141,7 @@ pub(crate) async fn consume_message_delete(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let payload = &typed.payload;
@@ -1348,7 +1350,7 @@ pub(crate) async fn consume_queue_purge(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use queue::purge::v0_1::Queue;
 
@@ -1522,7 +1524,7 @@ fn apply_delivery_state(meta: &mut Value, state: Option<DeliveryState>) {
     match state.first_delivered_at_ms {
         Some(ms) => {
             meta["deliveryState"] = json!("delivered");
-            meta["deliveredAt"] = json!(millis_to_datetime(ms));
+            meta["deliveredAt"] = json!(millis_to_rfc3339(ms));
         }
         None => meta["deliveryState"] = json!("queued"),
     }
@@ -1537,8 +1539,10 @@ fn wire_protocol(body: &str) -> &'static str {
     }
 }
 
-fn millis_to_datetime(ms: u64) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(ms as i64).unwrap_or_default()
+/// A store timestamp (Unix milliseconds) as the response writes it: UTC, `Z`,
+/// `.mmm` only when the milliseconds are not zero.
+fn millis_to_rfc3339(ms: u64) -> String {
+    crate::common::time::rfc3339_at_unix_millis(ms)
 }
 
 /// One page of the ranking, as a `queue/list` response body.
@@ -1574,11 +1578,14 @@ fn ranked_page(
 
     let mut response = json!({
         "queues": page,
-        "snapshotAt": snapshot.taken_at,
+        "snapshotAt": crate::common::time::rfc3339(snapshot.taken_at),
         "truncated": snapshot.survey.truncated,
     });
     if next < ranked.len() {
-        response["nextCursor"] = json!(format!("{}:{next}", snapshot.taken_at.timestamp()));
+        response["nextCursor"] = json!(format!(
+            "{}:{next}",
+            affinidi_time::unix_seconds(snapshot.taken_at)
+        ));
     }
     response
 }
@@ -1668,7 +1675,7 @@ fn account_type_name(role: &AccountType) -> Option<&'static str> {
 /// against the snapshot it was issued from.
 fn parse_cursor(cursor: &str, snapshot: &QueueSnapshot) -> Option<usize> {
     let (taken, offset) = cursor.split_once(':')?;
-    (taken.parse::<i64>().ok()? == snapshot.taken_at.timestamp()).then_some(())?;
+    (taken.parse::<i64>().ok()? == affinidi_time::unix_seconds(snapshot.taken_at)).then_some(())?;
     offset.parse().ok()
 }
 
@@ -1705,7 +1712,7 @@ pub(crate) async fn consume_config_patch(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::common::config::overrides::{
         KeyClass, PatchPlan, parse_stored, plan_patch, with_fields_from,
@@ -1828,7 +1835,7 @@ pub(crate) async fn consume_config_reload(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::common::config::limits::LimitsConfig;
     use crate::common::config::overrides::{config_path, parse_stored, reload_plan};
@@ -2007,7 +2014,7 @@ mod tests {
 
     fn snapshot(accounts: Vec<AccountQueues>) -> QueueSnapshot {
         QueueSnapshot {
-            taken_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            taken_at: crate::common::time::from_unix_secs(1_800_000_000),
             survey: QueueSurvey {
                 accounts,
                 ..QueueSurvey::default()
@@ -2034,6 +2041,10 @@ mod tests {
         let first = ranked_page(&snap, true, PayloadSort::Count, 1, 0, 2);
         assert_eq!(dids(&first), ["b", "c"]);
         let cursor = first["nextCursor"].as_str().unwrap();
+        // Wire forms unchanged from the chrono build: the instant as chrono
+        // serialized it, the cursor keyed by its Unix seconds.
+        assert_eq!(first["snapshotAt"], "2027-01-15T08:00:00Z");
+        assert_eq!(cursor, "1800000000:2");
         let offset = parse_cursor(cursor, &snap).expect("cursor is valid for its snapshot");
         let second = ranked_page(&snap, true, PayloadSort::Count, 1, offset, 2);
         assert_eq!(dids(&second), ["a"]);

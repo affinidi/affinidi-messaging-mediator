@@ -528,7 +528,11 @@ struct PurgeAnswer {
 /// `to_rfc3339`, UTC as `+00:00`), from the instant rather than the text the
 /// mediator wrote.
 fn rfc3339(at: &affinidi_time::Rfc3339Timestamp) -> String {
-    chrono::DateTime::<chrono::Utc>::from(at.system_time()).to_rfc3339()
+    let text = affinidi_time::format_rfc3339(at.system_time()).unwrap_or_default();
+    match text.strip_suffix('Z') {
+        Some(stem) => format!("{stem}+00:00"),
+        None => text,
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +540,26 @@ mod tests {
     use super::*;
     use affinidi_messaging_sdk::errors::ATMError;
     use std::time::Duration;
+
+    /// The script output's timestamps keep the form chrono's `to_rfc3339`
+    /// wrote: UTC as `+00:00`, fraction only when there is one, whatever
+    /// offset the mediator wrote.
+    #[test]
+    fn timestamps_keep_their_output_form() {
+        let ts = |s: &str| affinidi_time::Rfc3339Timestamp::parse(s).unwrap();
+        assert_eq!(
+            rfc3339(&ts("2027-01-15T08:00:00Z")),
+            "2027-01-15T08:00:00+00:00"
+        );
+        assert_eq!(
+            rfc3339(&ts("2027-01-15T08:00:00.123Z")),
+            "2027-01-15T08:00:00.123+00:00"
+        );
+        assert_eq!(
+            rfc3339(&ts("2027-01-15T13:30:00.5+05:30")),
+            "2027-01-15T08:00:00.500+00:00"
+        );
+    }
 
     #[test]
     fn each_failure_has_its_exit_code() {

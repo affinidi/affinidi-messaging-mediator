@@ -48,16 +48,16 @@ async fn send_raw_task(
     use affinidi_messaging_sdk::transports::SendMessageResponse;
 
     let mediator_did = env.mediator.did().to_string();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let task = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "issuer": user.did,
         "recipient": mediator_did,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
-    let secs = now.timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(now) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),

@@ -699,13 +699,13 @@ async fn raw_access_list_update(
         "type": "https://trusttasks.org/spec/messaging/access-list/update/0.1",
         "issuer": user.did,
         "recipient": mediator_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": { "did": sha256::digest(&user.did), "add": add, "remove": remove },
     });
     let doc = sign_trust_task(&doc, signing_key, SignOptions::new())
         .await
         .expect("sign");
-    let secs = chrono::Utc::now().timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(affinidi_time::now()) as u64;
     let msg = Message::build(Uuid::new_v4().to_string(), ENVELOPE_TYPE.to_string(), doc)
         .to(mediator_did.clone())
         .from(user.did.clone())
@@ -1109,16 +1109,16 @@ async fn send_raw_task(
     use affinidi_messaging_sdk::transports::SendMessageResponse;
 
     let mediator_did = env.mediator.did().to_string();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let task = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "issuer": alice.did,
         "recipient": mediator_did,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
-    let secs = now.timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(now) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),

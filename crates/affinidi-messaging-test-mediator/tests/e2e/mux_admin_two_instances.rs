@@ -90,13 +90,13 @@ async fn admin_task(
     payload: Value,
 ) -> Value {
     let mediator_did = env.mediator.did().to_string();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
         "issuer": admin.did,
         "recipient": mediator_did,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
     let key = admin
@@ -107,7 +107,7 @@ async fn admin_task(
     let doc = sign_trust_task(&doc, key, SignOptions::new())
         .await
         .unwrap();
-    let secs = now.timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(now) as u64;
     let msg = DidcommMessage::build(
         format!("urn:uuid:{}", Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),

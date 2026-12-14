@@ -12,7 +12,6 @@ use affinidi_messaging_mediator_admin::{
     AddressBook, BulkRevokeOutcome, ConnState, GrantKey, GrantRevokeResult, MediatorConsole, Mode,
     audit_specs, config_specs, specs,
 };
-use chrono::{DateTime, Utc};
 use ratatui::widgets::TableState;
 
 use super::Tab;
@@ -312,7 +311,7 @@ pub(crate) struct State {
     pub stats: Option<StatsReport>,
     pub queues: Paged<QueueRow>,
     /// When the ranking shown was surveyed.
-    pub queues_snapshot: Option<DateTime<Utc>>,
+    pub queues_snapshot: Option<affinidi_time::Rfc3339Timestamp>,
     pub queue_send: bool,
     /// Index into [`SORTS`].
     pub sort: usize,

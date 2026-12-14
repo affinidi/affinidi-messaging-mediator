@@ -71,7 +71,7 @@ pub(crate) async fn handle(
 ) -> Result<Value, MediatorError> {
     let sender = vid_of(sender_did);
     let now_secs = state.clock.unix_secs();
-    let now = chrono::DateTime::from_timestamp(now_secs as i64, 0).unwrap_or_else(chrono::Utc::now);
+    let now = crate::common::time::from_unix_secs(now_secs);
 
     if charge_rate
         && state
@@ -96,7 +96,7 @@ pub(crate) async fn handle(
         raw,
         SpecPolicy::of::<wake_request::Payload>(),
         &sender,
-        now.into(),
+        now,
         state,
         session,
     )

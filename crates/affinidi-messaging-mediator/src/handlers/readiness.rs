@@ -409,7 +409,10 @@ pub async fn readiness_handler(State(state): State<SharedData>) -> impl IntoResp
     let response = serde_json::json!({
         "status": status,
         "version": env!("CARGO_PKG_VERSION"),
-        "uptime_seconds": (chrono::Utc::now() - state.service_start_timestamp).num_seconds(),
+        "uptime_seconds": crate::common::time::signed_secs_between(
+            affinidi_time::now(),
+            state.service_start_timestamp,
+        ),
         "checks": checks,
         "components": components,
         // Top-level fields so dashboards need not parse `checks`. The secret

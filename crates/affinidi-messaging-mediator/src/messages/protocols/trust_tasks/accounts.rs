@@ -13,7 +13,7 @@ pub(super) async fn consume_account_get(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     // Framework basics: addressed to this mediator and not expired.
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -84,7 +84,7 @@ pub(super) async fn consume_account_list(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
 
@@ -189,7 +189,7 @@ pub(super) async fn consume_account_update(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use account::update::v0_1::AccountType as WireType;
 
@@ -545,7 +545,7 @@ pub(super) async fn consume_account_remove(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
 
@@ -700,7 +700,7 @@ pub(super) async fn consume_account_add(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use account::add::v0_1::AccountType as WireType;
 

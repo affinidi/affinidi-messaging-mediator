@@ -901,7 +901,7 @@ fn delete_summary(s: &super::state::State, m: &MessageRow) -> Vec<String> {
         format!("To       {}", who(&m.to)),
         format!(
             "Received {}  ({})",
-            super::format::utc(&m.received_at).to_rfc3339(),
+            super::format::rfc3339_numeric_utc(m.received_at.system_time()),
             human_bytes(Some(m.size))
         ),
     ]

@@ -64,11 +64,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "didcomm")]
 use affinidi_messaging_didcomm::message::Message;
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -213,7 +212,7 @@ impl Protocol {
 /// One observed step in one message's life. Metadata only.
 #[derive(Clone, Debug)]
 pub struct TrafficEvent {
-    pub at: DateTime<Utc>,
+    pub at: SystemTime,
     pub direction: Direction,
     pub stage: Stage,
     pub channel: Channel,
@@ -232,7 +231,7 @@ impl TrafficEvent {
     /// A bare event; set the optional members with struct update syntax.
     pub fn new(direction: Direction, stage: Stage, channel: Channel, protocol: Protocol) -> Self {
         Self {
-            at: Utc::now(),
+            at: affinidi_time::now(),
             direction,
             stage,
             channel,
@@ -249,7 +248,7 @@ impl TrafficEvent {
 
     fn to_json(&self) -> Value {
         let mut v = json!({
-            "occurredAt": self.at,
+            "occurredAt": crate::common::time::rfc3339(self.at),
             "direction": self.direction.as_str(),
             "stage": self.stage.as_str(),
             "channel": self.channel.as_str(),
@@ -306,7 +305,7 @@ impl MembershipChange {
 /// key material. Accounts are DID hashes, as in [`TrafficEvent`].
 #[derive(Clone, Debug)]
 pub struct MembershipEvent {
-    pub at: DateTime<Utc>,
+    pub at: SystemTime,
     pub change: MembershipChange,
     /// The connection's principal (DID hash).
     pub principal: String,
@@ -324,7 +323,7 @@ pub struct MembershipEvent {
 impl MembershipEvent {
     fn to_json(&self) -> Value {
         let mut v = json!({
-            "occurredAt": self.at,
+            "occurredAt": crate::common::time::rfc3339(self.at),
             "change": self.change.as_str(),
             "principal": self.principal,
             "member": self.member,
@@ -735,7 +734,7 @@ pub(crate) enum MonitorError {
 /// Mutable state of one subscription.
 struct Settings {
     tap: Tap,
-    expires_at: DateTime<Utc>,
+    expires_at: SystemTime,
     max_eps: u64,
     /// Set, under this lock, when the subscription ends because its owner's
     /// standing lapsed: a renewal that already holds this subscription is
@@ -888,7 +887,7 @@ impl std::fmt::Debug for TrafficMonitor {
 /// What a successful subscribe returns.
 pub(crate) struct Granted {
     pub subscription_id: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     pub tap: Tap,
     pub max_eps: u64,
 }
@@ -998,7 +997,7 @@ impl TrafficMonitor {
         max_eps: u64,
         delivery: Delivery,
     ) -> Result<Granted, MonitorError> {
-        let expires_at = Utc::now() + chrono::Duration::seconds(lease_seconds as i64);
+        let expires_at = affinidi_time::now() + Duration::from_secs(lease_seconds);
 
         if let Some(id) = renew {
             let sub = self
@@ -1297,7 +1296,7 @@ impl DeliveryTask {
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = flush.tick() => {
-                    let expired = self.settings.lock().await.expires_at <= Utc::now();
+                    let expired = self.settings.lock().await.expires_at <= affinidi_time::now();
                     if expired {
                         break;
                     }
@@ -1415,7 +1414,7 @@ impl DeliveryTask {
                 {
                     let mut s = self.settings.lock().await;
                     s.ended = true;
-                    s.expires_at = Utc::now();
+                    s.expires_at = affinidi_time::now();
                 }
                 self.subscriptions.remove(&self.subscription_id);
                 self.deliver(pending, seq).await;
@@ -1503,7 +1502,7 @@ impl DeliveryTask {
             "seq": next_seq,
             "events": pending.events,
             "dropped": pending.dropped,
-            "expiresAt": expires_at,
+            "expiresAt": crate::common::time::rfc3339(expires_at),
         });
         // `membership` and `membershipDropped` go on every batch of a
         // subscription that opted in, and on no other (event 0.3 rule 7).
@@ -1582,7 +1581,7 @@ impl DeliveryTask {
     /// Authcrypt a signed batch in the Trust Tasks DIDComm binding envelope.
     #[cfg(feature = "didcomm")]
     async fn pack_didcomm(&self, signed: Value) -> Result<String, String> {
-        let now = Utc::now().timestamp().max(0) as u64;
+        let now = crate::common::time::unix_secs(affinidi_time::now());
         let mediator_did = &self.state.config.mediator_did;
         let message = Message::build(
             Uuid::new_v4().to_string(),
@@ -1904,7 +1903,7 @@ mod tests {
 
     fn membership(change: MembershipChange, principal: &str, member: &str) -> MembershipEvent {
         MembershipEvent {
-            at: Utc::now(),
+            at: affinidi_time::now(),
             change,
             principal: principal.into(),
             member: member.into(),
@@ -1996,7 +1995,7 @@ mod tests {
             "dropped": 0,
             "membership": [attached, detached],
             "membershipDropped": 0,
-            "expiresAt": Utc::now(),
+            "expiresAt": crate::common::time::rfc3339(affinidi_time::now()),
         });
         serde_json::from_value::<Payload>(batch.clone())
             .unwrap_or_else(|e| panic!("not an event 0.3 batch: {e}\n{batch:#}"));

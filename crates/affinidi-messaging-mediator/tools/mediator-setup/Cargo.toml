@@ -146,10 +146,9 @@ zeroize.workspace = true
 anyhow = "1"
 
 # ── Date / Time ──────────────────────────────────────────────────────────
-## `chrono::Duration` is the freshness-window type on VP-signed
-## `provision-integration` bootstrap requests. `clock` adds
-## `Utc::now()` for the print-on-exit recap's ISO-8601 timestamp.
-chrono = { workspace = true, features = ["std", "clock"] }
+## The clock and RFC 3339 text for the print-on-exit recap's timestamp and
+## config backups' names.
+affinidi-time.workspace = true
 
 # ── Logging ──────────────────────────────────────────────────────────────
 tracing.workspace = true

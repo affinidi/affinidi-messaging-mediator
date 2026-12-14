@@ -1199,7 +1199,7 @@ async fn ack_on_socket(
         "type": ACK_TYPE,
         "issuer": principal.did,
         "recipient": env.mediator.did(),
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": { "messageIds": ids },
     });
     let frame = env
@@ -1380,7 +1380,7 @@ async fn an_ack_off_a_mux_connection_is_refused() {
             "type": ACK_TYPE,
             "issuer": principal.did,
             "recipient": env.mediator.did(),
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
             "payload": { "messageIds": [sha256::digest("x")] },
         });
         if ask {

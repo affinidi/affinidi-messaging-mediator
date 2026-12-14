@@ -572,11 +572,12 @@ mod tests {
 
     #[test]
     fn the_ask_is_withdrawn_once_0_51_support_ends() {
-        let until = chrono::NaiveDate::parse_from_str(ASK_REQUIRED_UNTIL, "%Y-%m-%d")
+        let until = affinidi_time::Rfc3339Date::parse(ASK_REQUIRED_UNTIL)
             .expect("ASK_REQUIRED_UNTIL is a YYYY-MM-DD date");
-        let today = chrono::Utc::now().date_naive();
+        // Today is on or before `until` while it is earlier than the next day.
+        let end_of_until = until.start_of_day_utc() + std::time::Duration::from_secs(86_400);
         assert!(
-            today <= until,
+            affinidi_time::now() < end_of_until,
             "0.51 support ended on {ASK_REQUIRED_UNTIL}: withdraw the x-errorFormat ask in \
              Refusing::document so every refusal is a trust-task-error document, or re-date \
              ASK_REQUIRED_UNTIL with a reason"

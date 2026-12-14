@@ -651,13 +651,13 @@ async fn purge_signed(
     use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
 
     let mediator_did = env.mediator.did().to_string();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/messaging/queue/purge/0.1",
         "issuer": from.did,
         "recipient": mediator_did,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
     let key = from
@@ -668,7 +668,7 @@ async fn purge_signed(
     let doc = sign_trust_task(&doc, key, SignOptions::new())
         .await
         .expect("sign the task");
-    let secs = now.timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(now) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),
@@ -734,9 +734,16 @@ async fn a_purge_bounded_by_stored_before_spares_what_arrived_after_it() {
         .await
         .expect("list");
     let bound_ms = listed.iter().map(|e| e.timestamp).max().expect("listed") as i64;
-    let stored_before = chrono::DateTime::from_timestamp_millis(bound_ms)
-        .expect("instant")
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // UTC to the millisecond, always three digits.
+    let whole = affinidi_time::format_rfc3339_secs(
+        affinidi_time::from_unix_seconds(bound_ms.div_euclid(1_000)).expect("instant"),
+    )
+    .expect("instant");
+    let stored_before = format!(
+        "{}.{:03}Z",
+        whole.trim_end_matches('Z'),
+        bound_ms.rem_euclid(1_000)
+    );
 
     // Arrives after the instant, from the same peer.
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1119,10 +1126,7 @@ async fn batch_until(
 
 /// A batch whose `expiresAt` has passed: the subscription's last.
 fn ended(p: &serde_json::Value) -> bool {
-    chrono::DateTime::parse_from_rfc3339(p["expiresAt"].as_str().unwrap())
-        .unwrap()
-        .with_timezone(&chrono::Utc)
-        <= chrono::Utc::now()
+    affinidi_time::parse_rfc3339(p["expiresAt"].as_str().unwrap()).unwrap() <= affinidi_time::now()
 }
 
 /// Send `to` a message from `from`, whether or not the mediator accepts it.

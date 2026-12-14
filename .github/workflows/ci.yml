@@ -204,6 +204,8 @@ jobs:
       runs-on: ${{ vars.CI_RUNNER_LARGE || 'ubuntu-24.04' }}
       # Kept in step with deny.toml's [advisories] ignore list (see the note
       # there): chrono and humantime "unmaintained", accepted 2026-11-17.
+      # chrono (0543) is only for its transitive path through vta-sdk 0.109
+      # and the affinidi-vc 0.3 it pulls in; this workspace no longer uses it directly.
       # Without this, cargo-audit files an issue for each again.
       auditIgnore: "RUSTSEC-2026-0543,RUSTSEC-2026-0542"
 

@@ -296,7 +296,7 @@ pub(crate) struct QueueSurvey {
 /// The most recent completed survey, and when it ran.
 #[derive(Debug)]
 pub struct QueueSnapshot {
-    pub(crate) taken_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) taken_at: std::time::SystemTime,
     pub(crate) survey: QueueSurvey,
 }
 

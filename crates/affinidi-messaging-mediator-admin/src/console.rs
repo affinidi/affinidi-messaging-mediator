@@ -950,7 +950,7 @@ impl MediatorConsole {
         // Taken before the request leaves, so the instant is never later than
         // the one the mediator counted at: pinning the purge to it can only
         // leave out, never add, a message.
-        let previewed_at = chrono::Utc::now();
+        let previewed_at = affinidi_time::now();
         let preview = self.run_purge(&request, true).await?;
         Ok(PurgePlan {
             matched: preview.matched,
@@ -984,7 +984,7 @@ impl MediatorConsole {
     pub async fn purge(&self, plan: PurgePlan) -> Result<queue::purge::v0_1::Response> {
         let request = pinned_to_preview(
             &plan,
-            chrono::Utc::now(),
+            affinidi_time::now(),
             transit_margin_secs(self.request_timeout),
         );
         self.run_purge(&request, false).await

@@ -88,13 +88,13 @@ async fn signed(
     payload: Value,
     issued_at: u64,
 ) -> Value {
-    let issued = chrono::DateTime::from_timestamp(issued_at as i64, 0).expect("time");
+    let issued = affinidi_time::from_unix_seconds(issued_at as i64).expect("time");
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
         "issuer": from.did,
         "recipient": mediator_did,
-        "issuedAt": issued.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(issued).unwrap(),
         "payload": payload,
     });
     sign_trust_task(&doc, signing_key(from), SignOptions::new())
@@ -109,7 +109,7 @@ async fn envelope(
     mediator_did: &str,
     doc: Value,
 ) -> (String, String) {
-    let secs = chrono::Utc::now().timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(affinidi_time::now()) as u64;
     let msg = Message::build(Uuid::new_v4().to_string(), ENVELOPE_TYPE.to_string(), doc)
         .to(mediator_did.to_string())
         .from(from.did.clone())
@@ -150,7 +150,7 @@ async fn queue(
     to: &TestUser,
     authcrypt: bool,
 ) -> (String, String) {
-    let secs = chrono::Utc::now().timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(affinidi_time::now()) as u64;
     let msg = Message::build(
         Uuid::new_v4().to_string(),
         "https://didcomm.org/basicmessage/2.0/message".to_string(),
@@ -265,7 +265,7 @@ async fn request(env: &TestEnvironment, w: &TestUser, addressee: &str, ids: &[&s
         env.mediator.did(),
         WAKE_REQUEST,
         json!({ "addressee": addressee, "msgIds": ids, "urgency": "interactive" }),
-        chrono::Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(affinidi_time::now()) as u64,
     )
     .await;
     let reply = exchange(env, w, doc.clone()).await.expect("an answer");
@@ -288,7 +288,7 @@ async fn wake_set_holds_a_reachable_handle_and_absence_clears_it() {
     let device = online(&env, "Device").await;
     let gateway = env.add_user("Gateway").await.expect("gateway");
     let mediator = env.mediator.did().to_string();
-    let now = || chrono::Utc::now().timestamp() as u64;
+    let now = || affinidi_time::unix_seconds(affinidi_time::now()) as u64;
 
     let set = signed(
         &device,
@@ -602,7 +602,7 @@ async fn a_request_ahead_of_its_mail_rings_when_the_mail_arrives() {
     set_handle(&env, &device, &gateway, "wh").await;
 
     // Build the message, name it, and only then send it.
-    let secs = chrono::Utc::now().timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(affinidi_time::now()) as u64;
     let msg = Message::build(
         Uuid::new_v4().to_string(),
         "https://didcomm.org/basicmessage/2.0/message".to_string(),
@@ -654,7 +654,7 @@ async fn an_unproven_request_is_refused() {
         env.mediator.did(),
         WAKE_REQUEST,
         json!({ "addressee": device.did, "msgIds": ["x"] }),
-        chrono::Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(affinidi_time::now()) as u64,
     )
     .await;
     doc.as_object_mut().unwrap().remove("proof");
@@ -784,7 +784,7 @@ async fn relayed_request_rings(mode: RelayMode) {
         &b_did,
         WAKE_REQUEST,
         json!({ "addressee": device.did, "msgIds": [id] }),
-        chrono::Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(affinidi_time::now()) as u64,
     )
     .await;
     let (msg_id, packed) = envelope(&env_a, &w, &b_did, doc).await;
