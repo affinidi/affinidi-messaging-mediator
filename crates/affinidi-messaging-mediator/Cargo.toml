@@ -94,9 +94,10 @@ didcomm = [
 
 ## Opt-in hybrid post-quantum DIDComm (an Affinidi extension of DIDComm v2.1).
 ## On by default. Opens `ECDH-ES+MLKEM768+A256KW` / `ECDH-1PU+MLKEM768+A256KW`
-## envelopes with the mediator's ML-KEM-768 secret, and packs them for a peer
-## when the DID documents opt in (an ML-KEM-768 key in `keyAgreement` plus the
-## `didcomm/v2;env=pq-hybrid` accept profile). Every other message is standard
+## and `ECDH-ES+MLKEM1024+A256KW` / `ECDH-1PU+MLKEM1024+A256KW` envelopes with
+## the mediator's ML-KEM-768 or ML-KEM-1024 secret, and packs them for a peer
+## when the DID documents opt in (an ML-KEM-768 or ML-KEM-1024 key in
+## `keyAgreement` plus the `didcomm/v2;env=pq-hybrid` accept profile). Every other message is standard
 ## DIDComm v2.1. Relaying a hybrid envelope needs none of this.
 ##
 ## Also verifies a signed (JWS) DIDComm message from a client whose DID
@@ -188,7 +189,7 @@ affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
 ## Optional: Trust Spanning Protocol (activated by `tsp` feature)
 affinidi-tsp = { workspace = true, optional = true }
 ## Multibase/multicodec encoding helpers (needed by didcomm for key encoding)
-affinidi-encoding = { version = "0.2.0", optional = true }
+affinidi-encoding = { version = "0.2.3", optional = true }
 ## Shared types: DatabaseHandler, errors, config structs, secret storage.
 ## Backend features are enabled below via the mediator's own cargo features
 ## so operators only compile the backends their deployment needs.
@@ -351,7 +352,7 @@ tikv-jemallocator = { version = "0.8", optional = true }
 [dev-dependencies]
 ## The `/tsp/authenticate` unit test builds a `did:key` multikey; without
 ## `didcomm` nothing else pulls this in.
-affinidi-encoding = "0.2.0"
+affinidi-encoding = "0.2.3"
 lazy_static = "1"
 ## `FjallStore` smoke tests open a temp directory.
 tempfile.workspace = true

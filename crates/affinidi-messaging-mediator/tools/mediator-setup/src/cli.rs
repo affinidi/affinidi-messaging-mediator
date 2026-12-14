@@ -233,7 +233,10 @@ pub struct Args {
     /// DIDComm: append a did:webvh log entry publishing ML-KEM-1024 and
     /// ML-KEM-768 key-agreement keys beside X25519, and store their
     /// secrets. For a mediator that serves its own locally generated log
-    /// (`[server].did_web_self_hosted`); restart it afterwards.
+    /// (`[server].did_web_self_hosted`); restart it afterwards. The
+    /// mediator binary serving this DID must be built with its
+    /// `post-quantum` feature (on by default); otherwise it refuses the
+    /// hybrid envelopes PQ-capable senders then address to it.
     #[arg(
         long,
         conflicts_with_all = ["from", "non_interactive", "setup_key_file", "setup_key_out", "bundle", "set", "uninstall"]

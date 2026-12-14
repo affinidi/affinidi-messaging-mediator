@@ -536,11 +536,17 @@ async fn decrypt_layer<S: SecretsResolver>(
 ) -> Result<DecryptedJwe, String> {
     #[cfg(feature = "post-quantum")]
     {
-        use affinidi_messaging_didcomm::jwe::decrypt::{decrypt_bound_pq, recipient_pq_kid};
+        use affinidi_messaging_didcomm::jwe::decrypt::{decrypt_bound_pq_for, recipient_pq_kid};
         if let Some(pq_kid) = recipient_pq_kid(jwe, recipient_kid).map_err(|e| e.to_string())? {
             let pq_private = ml_kem_secret(&pq_kid, recipient_kid, secrets_resolver).await?;
-            return decrypt_bound_pq(jwe, recipient_kid, recipient_private, &pq_private, sender)
-                .map_err(|e| e.to_string());
+            return decrypt_bound_pq_for(
+                jwe,
+                recipient_kid,
+                recipient_private,
+                &pq_private,
+                sender,
+            )
+            .map_err(|e| e.to_string());
         }
     }
     #[cfg(not(feature = "post-quantum"))]
@@ -550,7 +556,7 @@ async fn decrypt_layer<S: SecretsResolver>(
 
 /// The local ML-KEM secret (ML-KEM-768 or ML-KEM-1024) a hybrid envelope
 /// names for `recipient_kid`. The envelope's `alg` must match its parameter
-/// set; `decrypt_bound_pq` refuses a mismatch.
+/// set; `decrypt_bound_pq_for` refuses a mismatch.
 #[cfg(feature = "post-quantum")]
 async fn ml_kem_secret<S: SecretsResolver>(
     pq_kid: &str,
@@ -1117,11 +1123,11 @@ pub async fn pack_encrypted<S: SecretsResolver>(
         let packed = match pq {
             #[cfg(feature = "post-quantum")]
             Some((pq_kid, pq_public)) => {
-                use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, authcrypt_pq};
+                use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, authcrypt_pq_for};
                 let plaintext = message
                     .to_json()
                     .map_err(|e| format!("Failed to serialize message: {e}"))?;
-                authcrypt_pq(
+                authcrypt_pq_for(
                     &plaintext,
                     sender_kid,
                     sender_private,
@@ -1167,11 +1173,11 @@ pub async fn pack_encrypted<S: SecretsResolver>(
         let packed = match pq {
             #[cfg(feature = "post-quantum")]
             Some((pq_kid, pq_public)) => {
-                use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq};
+                use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq_for};
                 let plaintext = message
                     .to_json()
                     .map_err(|e| format!("Failed to serialize message: {e}"))?;
-                anoncrypt_pq(
+                anoncrypt_pq_for(
                     &plaintext,
                     &[PqRecipient {
                         kid: recipient_kid,
@@ -2126,7 +2132,9 @@ mod tests {
     mod post_quantum {
         use super::*;
         use affinidi_crypto::ml_kem::{MlKemPublicKey, ParameterSet};
-        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq, authcrypt_pq};
+        use affinidi_messaging_didcomm::jwe::encrypt::{
+            PqRecipient, anoncrypt_pq_for, authcrypt_pq_for,
+        };
 
         struct PqParty {
             did: String,
@@ -2354,14 +2362,14 @@ mod tests {
                     client.x.get_private_bytes(),
                 )
                 .unwrap();
-                let inner = authcrypt_pq(
+                let inner = authcrypt_pq_for(
                     &msg.to_json().unwrap(),
                     &client.x_kid,
                     &client_x,
                     &to_mediator,
                 )
                 .unwrap();
-                let outer = anoncrypt_pq(inner.as_bytes(), &to_mediator).unwrap();
+                let outer = anoncrypt_pq_for(inner.as_bytes(), &to_mediator).unwrap();
 
                 let med_secrets = SimpleSecretsResolver::new(&mediator.secrets()).await;
                 let (received, meta) = unpack(&outer, &resolver, &med_secrets).await.unwrap();
@@ -2396,7 +2404,7 @@ mod tests {
             let resolver = example_resolver(&[mediator.doc.clone(), other.doc.clone()]).await;
             let (mx, _) = public(&mediator);
             let (_, oq) = public(&other);
-            let packed = anoncrypt_pq(
+            let packed = anoncrypt_pq_for(
                 &status_message(&other.did, &mediator.did, "steer")
                     .to_json()
                     .unwrap(),
@@ -2520,7 +2528,7 @@ mod tests {
                 transition.get_public_bytes(),
             )
             .unwrap();
-            let packed = anoncrypt_pq(
+            let packed = anoncrypt_pq_for(
                 &status_message("did:example:anon", &mediator.did, "via-768")
                     .to_json()
                     .unwrap(),
@@ -2553,7 +2561,7 @@ mod tests {
             let client_x =
                 PrivateKeyAgreement::from_raw_bytes(Curve::X25519, client.x.get_private_bytes())
                     .unwrap();
-            let packed = authcrypt_pq(
+            let packed = authcrypt_pq_for(
                 &status_message(&client.did, &mediator.did, "auth-1024")
                     .to_json()
                     .unwrap(),

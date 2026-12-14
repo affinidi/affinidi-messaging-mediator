@@ -439,7 +439,7 @@ mod tests {
         use affinidi_crypto::jose::key_agreement::{Curve, PublicKeyAgreement};
         use affinidi_crypto::ml_kem::MlKem1024PublicKey;
         use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq};
+        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq_for};
         use affinidi_secrets_resolver::{SimpleSecretsResolver, secrets::Secret};
 
         let did = "did:example:mediator";
@@ -451,7 +451,7 @@ mod tests {
             "body": {},
             "to": [did],
         });
-        let packed = anoncrypt_pq(
+        let packed = anoncrypt_pq_for(
             plaintext.to_string().as_bytes(),
             &[PqRecipient {
                 kid: &x.id,

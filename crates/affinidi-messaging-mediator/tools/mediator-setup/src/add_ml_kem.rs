@@ -7,6 +7,11 @@
 //! key `mediator-setup` stored. The X25519 key stays, so classical senders
 //! are unaffected.
 //!
+//! The mediator binary serving the DID must be built with its `post-quantum`
+//! feature (on by default): once the DID publishes ML-KEM keys, PQ-capable
+//! senders encrypt to them, and a build without the feature refuses those
+//! messages.
+//!
 //! Writes, in this order: the operating secrets (with the new ML-KEM
 //! secrets), the rotated log update keys, `did.jsonl`, then `did-web.json`
 //! when setup wrote one. A run that stops
@@ -332,6 +337,12 @@ pub async fn run_add_ml_kem(config_path: &str) -> anyhow::Result<()> {
          log or its did:web form is also published elsewhere, publish did.jsonl and \
          did-web.json there after the restart. \
          Senders pick the keys up when their cached copy of the DID document expires."
+    );
+    out!(
+        "\x1b[33mNote:\x1b[0m the mediator binary serving this DID must be built with the \
+         `post-quantum` feature (on by default). A build without it cannot open the \
+         hybrid post-quantum envelopes PQ-capable senders now address to it, and refuses \
+         their messages."
     );
     Ok(())
 }
