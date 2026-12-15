@@ -219,8 +219,9 @@ through the console's resolver. It sends nothing to the mediator:
 
   Two mismatches are flagged: a DID that advertises a key its release can't
   open, and a release that could take part but a DID that doesn't opt in.
-  The mediator doesn't report whether it was built with the `post-quantum`
-  feature (on by default).
+  Whether the mediator was built with the `post-quantum` feature (on by
+  default) isn't in its DID document: a mediator from 0.64 reports it on
+  the Dashboard (below).
 - **You.** Shows your own DID's readiness, and whether your messages to the
   mediator are hybrid.
 - **Address book.** Lists every DID in the book: its ML-KEM keys, accept
@@ -234,6 +235,24 @@ through the console's resolver. It sends nothing to the mediator:
   Entries holding only a bare hash are counted but not checked.
 
 The screen reloads every five minutes, or on `r`.
+
+That screen shows what DID documents advertise. **What traffic actually
+uses** comes from the mediator itself, from release 0.64:
+
+- **Live, in the monitor.** Each arrival is tagged with how it was protected
+  as it arrived: `PQ-1024` or `PQ-768` (hybrid on every layer, by the weakest
+  ML-KEM set), `classic` or `plain` (signed-only or plaintext). The mediator
+  reads only the frame's structure and its JWE header, and takes the weakest
+  layer it saw, including the message inside a forward. The title shows the
+  hybrid share of the classified arrivals beside the TSP share. Arrivals it
+  could not classify (TSP, for now) are counted apart as `unknown`, never as
+  classical.
+- **Lifetime, on the Dashboard.** Arrivals by class since the mediator began
+  counting, the hybrid share of them, and what the mediator can open and its
+  own DID advertises.
+
+An older mediator reports neither: the monitor title says `pq n/a`, and the
+Dashboard `pq not reported`. Both are unknown, not "none".
 
 ## Deleting and purging
 
@@ -270,6 +289,8 @@ looking at. Each line is one step in a message's life:
 - received, stored, delivered, forwarded, refused, deleted or purged
 - over REST, websocket or a peer mediator
 - as DIDComm or TSP
+- how it was protected on arrival: `PQ-1024`, `PQ-768`, `classic` or `plain`
+  (from mediator 0.64; see [Post-quantum readiness](#post-quantum-readiness))
 - with sender, recipient and size
 - for a refusal, the problem code, in red
 
@@ -283,7 +304,8 @@ everything (admin) or your own traffic (everyone else).
   rate limit, or because the console was briefly offline), and how many batches
   were lost in transit.
 - **Totals.** The title shows how many messages the monitor has seen and
-  the rate, over the whole run and the last ten seconds. `t` switches to a
+  the rate, over the whole run and the last ten seconds, the TSP share, and
+  the hybrid post-quantum share of the classified arrivals. `t` switches to a
   table of the busiest accounts: messages sent, addressed to them, delivered
   to them, refused, and bytes, all since the monitor started.
 - **Your own polling is hidden,** so the pane shows traffic rather than the

@@ -1,15 +1,10 @@
-//! The console's live monitor against a live in-process mediator, at both
-//! `monitor/subscribe` versions: 0.2 carries traffic and, opted in, mux
-//! membership (read as `monitor/event` 0.3); a mediator that refuses 0.2 as
-//! an unsupported type — as one that predates it does — is asked again at
-//! 0.1, and its traffic still arrives.
-
-// The console still speaks `messaging/monitor/event` 0.3 and
-// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
-// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
-// Moving to them, with a fallback for older mediators, is the console's
-// own change.
-#![allow(deprecated)]
+//! The console's live monitor and statistics against a live in-process
+//! mediator, at every version: `monitor/subscribe` 0.3 carries traffic with
+//! each arrival's envelope class and, opted in, mux membership (read as
+//! `monitor/event` 0.4). A mediator that refuses a version as an unsupported
+//! type — as one that predates it does — is asked again a version lower,
+//! down to 0.1 for traffic only, and its traffic still arrives.
+//! `stats/show` 0.2 falls back to 0.1 the same way.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,18 +15,20 @@ use affinidi_messaging_mediator_admin::{
 use affinidi_messaging_mediator_common::types::accounts::AccountType;
 use affinidi_messaging_sdk::protocols::mux::{MuxCapability, sign_grant};
 use affinidi_messaging_sdk::protocols::trust_tasks::MonitorSubscription;
-use affinidi_messaging_sdk::tasks::messaging::monitor;
+use affinidi_messaging_sdk::tasks::messaging::{monitor, stats};
 use affinidi_messaging_test_mediator::{TestEnvironment, TestMediator, TestUser};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use trust_tasks_rs::Payload as _;
 
-async fn env(withhold_subscribe_v0_2: bool) -> TestEnvironment {
+/// A mediator that serves every task version but those in `withhold`, which
+/// it refuses as unsupported types, as one that predates them would.
+async fn env(withhold: &[&'static str]) -> TestEnvironment {
     let mut builder = TestMediator::builder()
         .mux_enabled(true)
         .local_direct_delivery(true, false);
-    if withhold_subscribe_v0_2 {
-        builder = builder.withhold_task_types([monitor::subscribe::v0_2::Payload::TYPE_URI]);
+    if !withhold.is_empty() {
+        builder = builder.withhold_task_types(withhold.iter().copied());
     }
     let mediator = builder.spawn().await.expect("spawn mediator");
     TestEnvironment::new(mediator).await.expect("environment")
@@ -127,9 +124,20 @@ fn attached(seen: &Seen, member: &str) -> bool {
         .any(|e| e["change"] == "attached" && e["member"] == member && e["reason"] == "grant")
 }
 
+const SUBSCRIBE_V0_3: &str = monitor::subscribe::v0_3::Payload::TYPE_URI;
+#[allow(deprecated)]
+const SUBSCRIBE_V0_2: &str = monitor::subscribe::v0_2::Payload::TYPE_URI;
+
+fn received_for(seen: &Seen, to: &str) -> Option<Value> {
+    seen.traffic
+        .iter()
+        .find(|e| e["stage"] == "received" && e["to"] == to)
+        .cloned()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn at_subscribe_0_2_a_feed_carries_traffic_and_membership() {
-    let env = env(false).await;
+async fn at_subscribe_0_3_a_feed_carries_traffic_envelopes_and_membership() {
+    let env = env(&[]).await;
     let (_op, console) = admin(&env).await;
     let alice = env.add_user("alice").await.unwrap();
     let bob = env.add_user("bob").await.unwrap();
@@ -141,8 +149,12 @@ async fn at_subscribe_0_2_a_feed_carries_traffic_and_membership() {
     let mut feed = console
         .monitor_with(filter, Some(serde_json::from_value(json!({})).unwrap()))
         .await
-        .expect("a 0.2 feed with membership");
+        .expect("a 0.3 feed with membership");
     assert!(feed.membership().is_some(), "mux is on: membership is sent");
+    assert!(
+        feed.reports_envelopes(),
+        "0.3: each arrival's class is reported"
+    );
 
     // Traffic: alice writes to bob.
     send(&env, &alice, &bob).await;
@@ -169,23 +181,115 @@ async fn at_subscribe_0_2_a_feed_carries_traffic_and_membership() {
         .expect("mux_grant");
 
     let (bob_hash, alice_hash, work_hash) = (bob.did_hash(), alice.did_hash(), work.did_hash());
-    read_until(&mut feed, |s| {
-        stored_for(s, &bob_hash, &alice_hash) && attached(s, &work_hash)
+    let seen = read_until(&mut feed, |s| {
+        stored_for(s, &bob_hash, &alice_hash)
+            && attached(s, &work_hash)
+            && received_for(s, &bob_hash).is_some()
     })
     .await;
+    // The test users publish X25519 keys only: authcrypt is classical.
+    let received = received_for(&seen, &bob_hash).unwrap();
+    assert_eq!(received["envelope"], "classical", "{received:#}");
+    assert!(received.get("pqKem").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_filtered_by_envelope_sees_only_that_class() {
+    let env = env(&[]).await;
+    let (_op, console) = admin(&env).await;
+    let alice = env.add_user("alice").await.unwrap();
+    let bob = env.add_user("bob").await.unwrap();
+
+    let filter: MonitorFilter =
+        serde_json::from_value(json!({ "dids": [bob.did_hash()], "envelopes": ["classical"] }))
+            .unwrap();
+    let mut feed = console.monitor(filter).await.expect("a 0.3 feed");
+    assert_eq!(
+        serde_json::to_value(feed.filter()).unwrap()["envelopes"],
+        json!(["classical"]),
+        "the grant's filter keeps the classes"
+    );
+    send(&env, &alice, &bob).await;
+    let bob_hash = bob.did_hash();
+    let seen = read_until(&mut feed, |s| received_for(s, &bob_hash).is_some()).await;
+    // Only classified events pass: the stored step, which carries no class,
+    // is not sent.
+    for e in &seen.traffic {
+        assert_eq!(e["envelope"], "classical", "{e:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mediator_without_subscribe_0_3_is_watched_at_0_2() {
+    let env = env(&[SUBSCRIBE_V0_3]).await;
+    let (_op, console) = admin(&env).await;
+    let alice = env.add_user("alice").await.unwrap();
+    let bob = env.add_user("bob").await.unwrap();
+
+    // The release is current, so 0.3 is asked first and refused.
+    assert!(console.serves_envelope_reporting());
+
+    // A filter by envelope class needs 0.3: refused, not quietly widened.
+    let by_class: MonitorFilter =
+        serde_json::from_value(json!({ "envelopes": ["classical"] })).unwrap();
+    let refused = console.monitor(by_class).await;
+    assert!(
+        matches!(&refused, Err(ConsoleError::Refused { code, .. })
+            if code.ends_with("unsupportedType")),
+        "{:?}",
+        refused.err()
+    );
+
+    let filter: MonitorFilter =
+        serde_json::from_value(json!({ "dids": [bob.did_hash()] })).unwrap();
+    let mut feed = console
+        .monitor_with(filter, Some(serde_json::from_value(json!({})).unwrap()))
+        .await
+        .expect("a 0.2 feed, with membership");
+    assert!(!feed.reports_envelopes(), "0.2 reports no class");
+    assert!(feed.membership().is_some(), "0.2 still carries membership");
+
+    send(&env, &alice, &bob).await;
+    let bob_hash = bob.did_hash();
+    let seen = read_until(&mut feed, |s| received_for(s, &bob_hash).is_some()).await;
+    assert!(
+        seen.traffic.iter().all(|e| e.get("envelope").is_none()),
+        "{seen:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_carry_envelope_counts_and_fall_back_to_0_1() {
+    let env = env(&[]).await;
+    let (_op, console) = admin(&env).await;
+    let stats = console.stats().await.expect("stats 0.2");
+    assert!(stats.totals.received_by_envelope.is_some(), "{stats:?}");
+    assert!(stats.post_quantum.is_some(), "{stats:?}");
+
+    let older = env_stats_v0_1().await;
+    let (_op, console) = admin(&older).await;
+    let stats = console.stats().await.expect("stats 0.1, read as 0.2");
+    assert!(stats.totals.received_by_envelope.is_none());
+    assert!(stats.post_quantum.is_none(), "unknown, not unsupported");
+    assert!(!stats.version.to_string().is_empty());
+}
+
+async fn env_stats_v0_1() -> TestEnvironment {
+    env(&[stats::show::v0_2::Payload::TYPE_URI]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mediator_without_subscribe_0_2_is_watched_at_0_1_with_traffic_only() {
-    let env = env(true).await;
+    let env = env(&[SUBSCRIBE_V0_3, SUBSCRIBE_V0_2]).await;
     let (op, console) = admin(&env).await;
     let alice = env.add_user("alice").await.unwrap();
     let bob = env.add_user("bob").await.unwrap();
 
-    // The mediator's release is current, so the console asks at 0.2 first:
-    // the fallback below is the runtime one, on the mediator's refusal.
+    // The mediator's release is current, so the console asks at 0.3, then
+    // 0.2: the fallback below is the runtime one, on the mediator's refusals.
     assert!(console.serves_mux_admin());
     // That refusal is real: 0.2 asked directly is an unsupported type.
+    #[allow(deprecated)]
     let refused = env
         .atm
         .trust_tasks()
