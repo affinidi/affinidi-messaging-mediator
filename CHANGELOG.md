@@ -6,9 +6,30 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.64.0 (2026-12-15)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Fixed — the interactive wizard refuses an `ml-kem-1024` conflict when the choice is made
+
+- `--key-suite ml-kem-1024` gets the same early refusal as `ml-kem-768`: the
+  wizard offers only did:webvh, keeps DIDComm on, and refuses the VTA intents
+  whose DID the VTA holds, before any VTA contact. An explicit
+  `--did-method peer` or `--did-method vta` with the suite is refused before
+  the wizard opens. The refusal message names both ML-KEM suites.
+
+### Added — ML-KEM-1024 for hybrid post-quantum DIDComm
+
+- New `mediator-setup` key suite `ml-kem-1024`: for a locally generated
+  did:webvh it publishes an ML-KEM-1024 key (`#key-7`, the CNSA 2.0
+  parameter set) and an ML-KEM-768 key (`#key-6`) for senders without
+  ML-KEM-1024, both beside X25519, with `didcomm/v2;env=pq-hybrid` accepted.
+  Refused for did:peer, like `ml-kem-768`.
+- New `mediator-setup --add-ml-kem --config <mediator.toml>`: appends a
+  did:webvh log entry that adds the missing ML-KEM keys to an
+  already-provisioned, self-hosted mediator DID, stores their secrets, and
+  regenerates `did-web.json` when setup wrote one. Safe to re-run. Restart the mediator afterwards; senders switch once their
+  cached DID document expires (300 s by default).
+- The mediator opens, packs and forwards `*+MLKEM1024+A256KW` envelopes, and
+  prefers ML-KEM-1024 over ML-KEM-768 when a recipient publishes both.
 
 ## 0.63.0 (release/0.63)
 
