@@ -59,6 +59,8 @@ const SURVEY_EVERY: Duration = Duration::from_secs(60);
 const PAGE_ROWS: u32 = 200;
 /// Accounts asked for per page.
 const ACCOUNT_PAGE: u32 = 500;
+/// How often the PQC screen re-reads DID documents while it is open.
+const PQC_EVERY: Duration = Duration::from_secs(300);
 /// The fastest the screen is redrawn for monitor traffic alone (~10 fps).
 const FRAME: Duration = Duration::from_millis(100);
 /// Grants asked for per page; a refresh asks for what is shown, up to the
@@ -88,6 +90,9 @@ pub enum Tab {
     /// Stored mux grants of a principal or member DID: list, revoke, advance
     /// a member's epoch (administrators).
     Grants,
+    /// Post-quantum readiness: the mediator's DID and release, this
+    /// console's DID, and every DID in the address book.
+    Pqc,
 }
 
 impl Tab {
@@ -101,6 +106,7 @@ impl Tab {
             Tab::Config => "Config",
             Tab::Mux => "Mux",
             Tab::Grants => "Grants",
+            Tab::Pqc => "PQC",
         }
     }
 }
@@ -163,6 +169,8 @@ pub enum Update {
     Tagged(Ticket, Box<Update>),
     /// The mediator's configuration fields.
     Config(Result<config_specs::show::v0_1::Response, ConsoleError>),
+    /// The PQC screen's report.
+    Pqc(Box<crate::app::state::PqcReport>),
     /// A page of live mux connections.
     Mux(Result<specs::mux::connections::v0_1::Response, ConsoleError>),
     /// A page of stored mux grants for the Grants tab's query: the first
@@ -481,6 +489,17 @@ impl App {
             Tab::Config => self.request(Job::Config, false, |c| async move {
                 Update::Config(c.config().await)
             }),
+            // DID documents change rarely (and the resolver caches them):
+            // read on opening the screen, then every few minutes or on `r`.
+            Tab::Pqc => {
+                let due = self.s.pqc_loaded.is_none_or(|at| at.elapsed() >= PQC_EVERY);
+                if due {
+                    let book: Vec<_> = self.s.book.entries().to_vec();
+                    self.request(Job::Pqc, false, move |c| async move {
+                        Update::Pqc(Box::new(pqc_report(&c, book).await))
+                    });
+                }
+            }
         }
     }
 
@@ -501,6 +520,7 @@ impl App {
             Tab::Account => self.s.messages.pages = 0,
             Tab::Audit => self.s.audit.pages = 0,
             Tab::Accounts => self.s.accounts_loaded = None,
+            Tab::Pqc => self.s.pqc_loaded = None,
             _ => {}
         }
         self.refresh();
@@ -785,6 +805,11 @@ impl App {
                 }
                 Err(e) => self.error(e),
             },
+            Update::Pqc(r) => {
+                s.pqc = Some(*r);
+                s.pqc_loaded = Some(Instant::now());
+                ok(s)
+            }
             Update::Config(r) => match r {
                 Ok(v) => {
                     // Limits first (they are what can be changed), then the rest.
@@ -1042,6 +1067,40 @@ fn survey_due(at: std::time::SystemTime, now: std::time::SystemTime, since: Dura
         since >= REFRESH
     } else {
         since >= SURVEY_EVERY / 2
+    }
+}
+
+/// Read the PQC report: the mediator, this console's own DID, and each
+/// address-book entry that gives a DID (bare hashes are only counted).
+async fn pqc_report(
+    c: &MediatorConsole,
+    book: Vec<affinidi_messaging_mediator_admin::AddressEntry>,
+) -> crate::app::state::PqcReport {
+    // You and the mediator are assessed above the table, not again in it.
+    let shown_above = [
+        c.did_hash().to_string(),
+        affinidi_messaging_mediator_admin::account_hash(c.mediator_did()),
+    ];
+    let (bare, named): (Vec<_>, Vec<_>) = book
+        .into_iter()
+        .filter(|e| !shown_above.contains(&e.hash()))
+        .partition(|e| e.is_bare_hash());
+    let dids: Vec<String> = named.iter().map(|e| e.did.clone()).collect();
+    let (mediator, me, known) =
+        tokio::join!(c.mediator_pqc(), c.pqc_of(c.did()), c.pqc_survey(&dids));
+    crate::app::state::PqcReport {
+        mediator: mediator.map_err(|e| e.to_string()),
+        me: me.map_err(|e| e.to_string()),
+        known: named
+            .into_iter()
+            .zip(known)
+            .map(|(e, r)| crate::app::state::PqcRow {
+                name: e.name,
+                did: e.did,
+                pqc: r.map_err(|e| e.to_string()),
+            })
+            .collect(),
+        bare: bare.len(),
     }
 }
 

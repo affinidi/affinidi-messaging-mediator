@@ -469,6 +469,36 @@ impl MediatorConsole {
     pub fn mediator_did(&self) -> &str {
         &self.mediator_did
     }
+
+    /// Resolve `did` and read what its document publishes for post-quantum
+    /// DIDComm. Bounded by the request timeout. Resolution only: nothing is
+    /// sent to the mediator.
+    pub async fn pqc_of(&self, did: &str) -> Result<crate::pqc::DidPqc> {
+        let resolve = self.atm.get_tdk().did_resolver().resolve(did);
+        let resolved = tokio::time::timeout(self.request_timeout, resolve)
+            .await
+            .map_err(|_| ConsoleError::Invalid(format!("resolving {did}: timed out")))?
+            .map_err(|e| ConsoleError::Invalid(format!("resolving {did}: {e}")))?;
+        Ok(crate::pqc::DidPqc::assess(did, &resolved.doc))
+    }
+
+    /// The mediator's post-quantum readiness: its DID document, and what its
+    /// release can open.
+    pub async fn mediator_pqc(&self) -> Result<crate::pqc::MediatorPqc> {
+        Ok(crate::pqc::MediatorPqc {
+            did: self.pqc_of(&self.mediator_did).await?,
+            release: self
+                .mediator_version
+                .as_deref()
+                .and_then(crate::pqc::MediatorRelease::of),
+        })
+    }
+
+    /// [`pqc_of`](Self::pqc_of) for each of `dids`, side by side, in the
+    /// order given.
+    pub async fn pqc_survey(&self, dids: &[String]) -> Vec<Result<crate::pqc::DidPqc>> {
+        futures_util::future::join_all(dids.iter().map(|d| self.pqc_of(d))).await
+    }
     /// Whether the connected account administers the mediator or manages
     /// only itself, as the mediator's record of it said at connect time.
     pub fn mode(&self) -> Mode {
@@ -1408,7 +1438,7 @@ async fn probe_version(atm: &ATM, profile: &ATMProfile) -> Option<String> {
 }
 
 /// `major.minor.patch`, ignoring any pre-release or build suffix.
-fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     let core = v.split(['-', '+']).next()?;
     let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))

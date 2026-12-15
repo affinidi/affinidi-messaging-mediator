@@ -50,6 +50,7 @@ const TABLES: &[Tab] = &[
     Tab::Config,
     Tab::Mux,
     Tab::Grants,
+    Tab::Pqc,
 ];
 const PAGED: &[Tab] = &[
     Tab::Dashboard,
@@ -101,7 +102,7 @@ pub(crate) const KEYMAP: &[Binding] = &[
     k("b", "", "the address book", Everywhere),
     k("f", "", "monitor failures only", Everywhere),
     k("l", "", "the log of warnings and errors", Everywhere),
-    k("Tab 1-8", "", "switch screen", Everywhere),
+    k("Tab 1-9", "", "switch screen", Everywhere),
     k("Ctrl-L", "", "repaint the screen", Everywhere),
     k("Ctrl-C", "", "quit", Everywhere),
     k("Esc", "", "close a popup; it never quits", Everywhere),

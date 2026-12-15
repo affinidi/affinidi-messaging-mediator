@@ -37,6 +37,7 @@ mod error;
 mod grants;
 mod identity;
 mod live;
+pub mod pqc;
 mod purge;
 
 pub use address_book::{AddressBook, AddressEntry, account_hash};
