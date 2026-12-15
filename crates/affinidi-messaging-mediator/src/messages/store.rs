@@ -368,6 +368,7 @@ pub(crate) async fn store_envelope(
                 "message id({}) stored successfully recipient({})",
                 msg_id, to_did
             );
+            crate::monitor::accepted_for_delivery();
             Ok(msg_id)
         }
         Err(e) => {
@@ -482,6 +483,7 @@ pub(crate) async fn store_forwarded_message(
                     "message id({}) stored successfully recipient({})",
                     msg_id, recipient
                 );
+                crate::monitor::accepted_for_delivery();
             }
             // Not swallowed: the caller answers the sender from this result,
             // and a message that was not stored must not be reported as

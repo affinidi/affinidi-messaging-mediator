@@ -63,6 +63,10 @@ impl Database {
                 "RECEIVED_ENV_UNKNOWN" => stats.received_unclassified = v.parse().unwrap_or(0),
                 "RECEIVED_PQ_MLKEM768" => stats.received_mlkem768 = v.parse().unwrap_or(0),
                 "RECEIVED_PQ_MLKEM1024" => stats.received_mlkem1024 = v.parse().unwrap_or(0),
+                "OWN_ENV_PQ_HYBRID" => stats.own_pq_hybrid = v.parse().unwrap_or(0),
+                "OWN_ENV_CLASSICAL" => stats.own_classical = v.parse().unwrap_or(0),
+                "OWN_ENV_UNENCRYPTED" => stats.own_unencrypted = v.parse().unwrap_or(0),
+                "OWN_ENV_UNKNOWN" => stats.own_unclassified = v.parse().unwrap_or(0),
                 _ => {}
             }
         }

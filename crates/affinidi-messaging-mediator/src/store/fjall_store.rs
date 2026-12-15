@@ -3336,6 +3336,10 @@ impl StatsStore for FjallStore {
             received_unclassified: self.read_global("RECEIVED_ENV_UNKNOWN"),
             received_mlkem768: self.read_global("RECEIVED_PQ_MLKEM768"),
             received_mlkem1024: self.read_global("RECEIVED_PQ_MLKEM1024"),
+            own_pq_hybrid: self.read_global("OWN_ENV_PQ_HYBRID"),
+            own_classical: self.read_global("OWN_ENV_CLASSICAL"),
+            own_unencrypted: self.read_global("OWN_ENV_UNENCRYPTED"),
+            own_unclassified: self.read_global("OWN_ENV_UNKNOWN"),
         })
     }
 

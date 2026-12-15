@@ -144,6 +144,8 @@ pub(crate) async fn handle_inbound_tsp(
         //
         // There is no anonymous TSP case for `local_direct_delivery_allow_anon`
         // to admit: a TSP envelope always names its sender in the clear.
+        classify_by_receiver_key(state, &meta.receiver, &session.session_id).await;
+        crate::monitor::envelope_unopened();
         return deliver_opaque(
             state,
             session,
@@ -168,6 +170,15 @@ pub(crate) async fn handle_inbound_tsp(
                 StatusCode::BAD_REQUEST,
             )
         })?;
+    // Opened with the mediator's own key, which is X25519: the layer is
+    // classical whatever its length.
+    crate::monitor::tsp_receiver_key(Some(false));
+    if !matches!(
+        unpacked.message_type,
+        TspMessageType::Routed | TspMessageType::Nested
+    ) {
+        crate::monitor::envelope_unopened();
+    }
 
     if let Some(refused) = member_refusal
         && !matches!(
@@ -302,6 +313,11 @@ pub(crate) async fn handle_inbound_tsp(
                     StatusCode::BAD_REQUEST,
                 )
             })?;
+            let (RoutePlan::ToNext { inner, .. }
+            | RoutePlan::Reseal { inner, .. }
+            | RoutePlan::DeliverLocal { inner, .. }) = &plan;
+            crate::monitor::peeled_tsp_layer(inner);
+            crate::monitor::envelope_unopened();
 
             match plan {
                 // Last relay hop: `next` is the final recipient named in the route
@@ -398,6 +414,8 @@ pub(crate) async fn handle_inbound_tsp(
                     StatusCode::BAD_REQUEST,
                 )
             })?;
+            crate::monitor::peeled_tsp_layer(&unpacked.payload);
+            crate::monitor::envelope_unopened();
             // The inner receiver is the far endpoint's own VID — `VID_b2` in
             // §5.3.3's notation — so it is used to route and then dropped,
             // never written to the durable queue.
@@ -703,6 +721,24 @@ pub(super) async fn deliver_opaque(
     let mut stored = affinidi_messaging_sdk::messages::sending::InboundMessageList::default();
     stored.messages.push((to_vid.to_string(), msg_id));
     Ok(InboundMessageResponse::Stored(stored))
+}
+
+/// Classify the HPKE-sealed TSP frame being handled, addressed to `receiver`,
+/// by the receiver's published encryption key (event 0.4 rule 11) — only
+/// when its length left the KEM open, and only once.
+///
+/// affinidi-tsp resolves a VID's encryption key from an X25519
+/// `keyAgreement` method only: no multicodec names an `MLKEM768-X25519` key
+/// yet. A VID that resolves therefore publishes an X25519 key and is
+/// classical; one that does not resolve leaves the class unknown, and the
+/// delivery goes on either way.
+#[cfg(feature = "tsp")]
+async fn classify_by_receiver_key(state: &SharedData, receiver: &str, session_id: &str) {
+    if !crate::monitor::tsp_awaits_receiver_key() {
+        return;
+    }
+    let resolved = resolve_tsp_vid(state, receiver, session_id).await.is_ok();
+    crate::monitor::tsp_receiver_key(resolved.then_some(false));
 }
 
 /// Resolve a DID-based TSP VID to its keys + endpoints.

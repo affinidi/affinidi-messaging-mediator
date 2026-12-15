@@ -1906,6 +1906,10 @@ impl StatsStore for MemoryStore {
             received_unclassified: read("RECEIVED_ENV_UNKNOWN"),
             received_mlkem768: read("RECEIVED_PQ_MLKEM768"),
             received_mlkem1024: read("RECEIVED_PQ_MLKEM1024"),
+            own_pq_hybrid: read("OWN_ENV_PQ_HYBRID"),
+            own_classical: read("OWN_ENV_CLASSICAL"),
+            own_unencrypted: read("OWN_ENV_UNENCRYPTED"),
+            own_unclassified: read("OWN_ENV_UNKNOWN"),
         })
     }
 
