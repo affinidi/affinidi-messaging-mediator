@@ -178,7 +178,7 @@ fn mediator_lines(m: &MediatorPqc, out: &mut Vec<Line<'static>>) {
         ));
     }
     out.push(Line::styled(
-        "  build: the `post-quantum` feature (default on) is not reported by the mediator",
+        "  build: not reported — published builds include `post-quantum` (on by default)",
         Style::default().fg(DIM),
     ));
 }
@@ -273,7 +273,9 @@ fn known_table(f: &mut Frame, area: Rect, s: &mut State, r: &PqcReport) {
             Constraint::Length(11),
             Constraint::Length(8),
             Constraint::Length(10),
-            Constraint::Length(24),
+            // Wide enough for the longest verdict ("classical (method can't
+            // opt in)"), which was cut off at 24.
+            Constraint::Length(status_width(&r.known)),
             Constraint::Fill(1),
         ],
     )
@@ -293,6 +295,18 @@ fn known_table(f: &mut Frame, area: Rect, s: &mut State, r: &PqcReport) {
     .row_highlight_style(selected_style())
     .block(Block::default().borders(Borders::ALL).title(title));
     f.render_stateful_widget(table, area, &mut s.pqc_table);
+}
+
+/// The status column's width: its longest verdict, from 10 to 32.
+fn status_width(known: &[PqcRow]) -> u16 {
+    let labels: Vec<String> = known
+        .iter()
+        .map(|k| match &k.pqc {
+            Ok(p) => p.readiness().label().to_string(),
+            Err(_) => String::new(),
+        })
+        .collect();
+    fit_width(&labels, 10, 32)
 }
 
 /// A message to `p` through the mediator is two encryption layers: the

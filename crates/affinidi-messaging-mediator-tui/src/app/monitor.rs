@@ -385,26 +385,30 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
             ),
             Style::default().fg(Color::Cyan),
         ),
-        Span::styled(
-            protocol_mix(&tally.protocols),
-            Style::default().fg(Color::Blue),
-        ),
+        Span::raw(if m.failures_only {
+            "  failures only "
+        } else {
+            " "
+        }),
+    ]);
+    // The mix goes on the bottom edge: on one top line with the rate it was
+    // wider than the pane, and the post-quantum share — what this pane is
+    // read for — was the part cut off. Protection first, then protocols.
+    let mix = Line::from(vec![
         Span::styled(
             envelope_mix(&tally.envelopes, m.envelopes_reported),
             Style::default().fg(Color::Green),
         ),
-        Span::raw(format!(
-            "  dropped {}  lost {}{} ",
-            m.dropped,
-            m.gaps,
-            if m.failures_only {
-                "  failures only"
-            } else {
-                ""
-            },
-        )),
+        Span::styled(
+            protocol_mix(&tally.protocols),
+            Style::default().fg(Color::Blue),
+        ),
+        Span::raw(format!(" dropped {}  lost {} ", m.dropped, m.gaps)),
     ]);
-    let mut block = Block::default().borders(Borders::ALL).title(title);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .title_bottom(mix.left_aligned());
     // On the bottom edge: the title is often wider than the pane.
     if m.back > 0 && !m.show_totals {
         block = block.title_bottom(
@@ -508,9 +512,12 @@ fn protocol_mix(mix: &ProtocolMix) -> String {
     let Some(share) = mix.tsp_share() else {
         return String::new();
     };
-    let mut parts = vec![format!("tsp {share:.0}%")];
+    // Each protocol once, TSP's share beside its count ("tsp 4 (14%)").
+    let mut parts = Vec::new();
+    if mix.tsp > 0 {
+        parts.push(format!("tsp {} ({share:.0}%)", mix.tsp));
+    }
     for (name, n) in [
-        ("tsp", mix.tsp),
         ("didcomm", mix.didcomm),
         ("v1", mix.didcomm_v1),
         ("other", mix.other),
@@ -539,9 +546,9 @@ fn envelope_mix(mix: &EnvelopeMix, reported: Option<bool>) -> String {
             String::new()
         };
     };
-    let mut parts = vec![format!("pq {share:.0}%")];
+    // The hybrid count carries the share ("pq 1 (25%)"), shown even at 0.
+    let mut parts = vec![format!("pq {} ({share:.0}%)", mix.pq_hybrid)];
     for (name, n) in [
-        ("pq", mix.pq_hybrid),
         ("classical", mix.classical),
         ("plain", mix.unencrypted),
         ("unknown", mix.unknown),
@@ -683,7 +690,7 @@ mod tests {
         mix.classical = 3;
         assert_eq!(
             envelope_mix(&mix, Some(true)),
-            "  pq 25% · pq 1 · classical 3 · unknown 2 · ml-kem 1024:1 "
+            "  pq 1 (25%) · classical 3 · unknown 2 · ml-kem 1024:1 "
         );
     }
 
