@@ -648,6 +648,7 @@ async fn count_envelope(state: &SharedData, class: Option<Protection>) {
 /// carries. Either can lower the frame's class; then its held `received`
 /// event is sent. Call it before anything of the frame is stored or relayed.
 /// Outside an arrival, or with no subscriber, it does nothing.
+#[cfg(feature = "didcomm")]
 pub(crate) fn opened_envelope(all_layers_pq: bool, relayed: Option<&[u8]>) {
     let _ = ARRIVAL.try_with(|state| {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -671,6 +672,7 @@ pub(crate) fn opened_envelope(all_layers_pq: bool, relayed: Option<&[u8]>) {
 /// Report a layer the mediator peeled from the frame being handled (a relay
 /// re-wrap): `layer` is what it found inside, which can lower the class. The
 /// held `received` event stays held for the layers still to open.
+#[cfg(feature = "didcomm")]
 pub(crate) fn peeled_layer(layer: &[u8]) {
     let _ = ARRIVAL.try_with(|state| {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -683,6 +685,7 @@ pub(crate) fn peeled_layer(layer: &[u8]) {
 
 /// Report that the frame being handled will not be opened (it is sealed to
 /// a local account): its class is final, and a held `received` event is sent.
+#[cfg(feature = "didcomm")]
 pub(crate) fn envelope_unopened() {
     let _ = ARRIVAL.try_with(|state| state.lock().unwrap_or_else(|e| e.into_inner()).release());
 }
@@ -2597,6 +2600,7 @@ mod tests {
         assert_eq!(e.envelope, Some(Protection::PqHybrid(Kem::MlKem1024)));
     }
 
+    #[cfg(feature = "didcomm")]
     #[tokio::test]
     async fn an_arrival_is_classified_with_nobody_listening() {
         let monitor = TrafficMonitor::new();
