@@ -57,6 +57,12 @@ impl Database {
                 "SESSIONS_SUCCESS" => stats.sessions_success = v.parse().unwrap_or(0),
                 "OOB_INVITES_CREATED" => stats.oob_invites_created = v.parse().unwrap_or(0),
                 "OOB_INVITES_CLAIMED" => stats.oob_invites_claimed = v.parse().unwrap_or(0),
+                "RECEIVED_ENV_PQ_HYBRID" => stats.received_pq_hybrid = v.parse().unwrap_or(0),
+                "RECEIVED_ENV_CLASSICAL" => stats.received_classical = v.parse().unwrap_or(0),
+                "RECEIVED_ENV_UNENCRYPTED" => stats.received_unencrypted = v.parse().unwrap_or(0),
+                "RECEIVED_ENV_UNKNOWN" => stats.received_unclassified = v.parse().unwrap_or(0),
+                "RECEIVED_PQ_MLKEM768" => stats.received_mlkem768 = v.parse().unwrap_or(0),
+                "RECEIVED_PQ_MLKEM1024" => stats.received_mlkem1024 = v.parse().unwrap_or(0),
                 _ => {}
             }
         }

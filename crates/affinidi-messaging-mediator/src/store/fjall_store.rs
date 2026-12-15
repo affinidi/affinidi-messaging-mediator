@@ -3330,22 +3330,18 @@ impl StatsStore for FjallStore {
             sessions_success: self.read_global("SESSIONS_SUCCESS"),
             oob_invites_created: self.read_global("OOB_INVITES_CREATED"),
             oob_invites_claimed: self.read_global("OOB_INVITES_CLAIMED"),
+            received_pq_hybrid: self.read_global("RECEIVED_ENV_PQ_HYBRID"),
+            received_classical: self.read_global("RECEIVED_ENV_CLASSICAL"),
+            received_unencrypted: self.read_global("RECEIVED_ENV_UNENCRYPTED"),
+            received_unclassified: self.read_global("RECEIVED_ENV_UNKNOWN"),
+            received_mlkem768: self.read_global("RECEIVED_PQ_MLKEM768"),
+            received_mlkem1024: self.read_global("RECEIVED_PQ_MLKEM1024"),
         })
     }
 
     async fn stats_increment(&self, counter: StatCounter, by: i64) -> Result<(), MediatorError> {
         let _guard = self.write_lock.lock().await;
-        let key = match counter {
-            StatCounter::SentBytes => "SENT_BYTES",
-            StatCounter::SentCount => "SENT_COUNT",
-            StatCounter::WebsocketOpen => "WEBSOCKET_OPEN",
-            StatCounter::WebsocketClose => "WEBSOCKET_CLOSE",
-            StatCounter::SessionsCreated => "SESSIONS_CREATED",
-            StatCounter::SessionsSuccess => "SESSIONS_SUCCESS",
-            StatCounter::OobInvitesCreated => "OOB_INVITES_CREATED",
-            StatCounter::OobInvitesClaimed => "OOB_INVITES_CLAIMED",
-        };
-        self.bump_global(key, by)
+        self.bump_global(counter.field(), by)
     }
 }
 

@@ -913,21 +913,26 @@ impl Connection {
         // Process the message, which also takes care of any storing and
         // live-streaming of the message.
         let (state, session) = (&self.state, &self.session);
-        state.monitor.received(
+        let arrival = state.monitor.received(
             &session.did_hash,
             Channel::Websocket,
             Protocol::DidComm,
             msg.as_bytes(),
         );
-        let outcome =
-            crate::monitor::with_channel(Channel::Websocket, handle_inbound(state, session, msg))
-                .await;
+        let outcome = crate::monitor::with_arrival(
+            state,
+            Channel::Websocket,
+            &arrival,
+            handle_inbound(state, session, msg),
+        )
+        .await;
         if let Err(e) = &outcome {
             state.monitor.refused(
                 &session.did_hash,
                 Channel::Websocket,
                 Protocol::DidComm,
                 msg.as_bytes(),
+                arrival.envelope(),
                 e,
             );
         }
@@ -1010,21 +1015,26 @@ impl Connection {
         };
 
         let (state, session) = (&self.state, &self.session);
-        state.monitor.received(
+        let arrival = state.monitor.received(
             &session.did_hash,
             Channel::Websocket,
             Protocol::DidComm,
             msg.as_bytes(),
         );
-        if let Err(e) =
-            crate::monitor::with_channel(Channel::Websocket, handle_inbound(state, session, &msg))
-                .await
+        if let Err(e) = crate::monitor::with_arrival(
+            state,
+            Channel::Websocket,
+            &arrival,
+            handle_inbound(state, session, &msg),
+        )
+        .await
         {
             state.monitor.refused(
                 &session.did_hash,
                 Channel::Websocket,
                 Protocol::DidComm,
                 msg.as_bytes(),
+                arrival.envelope(),
                 &e,
             );
             // Told as a Text frame refusal is: a client that frames DIDComm
@@ -1039,11 +1049,14 @@ impl Connection {
     #[cfg(feature = "tsp")]
     async fn on_tsp(&mut self, msg: &[u8]) -> Step {
         let (state, session) = (&self.state, &self.session);
-        state
-            .monitor
-            .received(&session.did_hash, Channel::Websocket, Protocol::Tsp, msg);
-        let Err(e) = crate::monitor::with_channel(
+        let arrival =
+            state
+                .monitor
+                .received(&session.did_hash, Channel::Websocket, Protocol::Tsp, msg);
+        let Err(e) = crate::monitor::with_arrival(
+            state,
             Channel::Websocket,
+            &arrival,
             handle_inbound_tsp(state, session, msg),
         )
         .await
@@ -1055,6 +1068,7 @@ impl Connection {
             Channel::Websocket,
             Protocol::Tsp,
             msg,
+            arrival.envelope(),
             &e,
         );
         warn!("WebSocket TSP inbound error: {}", e.log_text());

@@ -592,16 +592,7 @@ impl std::fmt::Debug for MemoryStore {
 // ─── Counter name mapping (matches Redis GLOBAL field names) ────────────────
 
 fn counter_key(c: StatCounter) -> &'static str {
-    match c {
-        StatCounter::SentBytes => "SENT_BYTES",
-        StatCounter::SentCount => "SENT_COUNT",
-        StatCounter::WebsocketOpen => "WEBSOCKET_OPEN",
-        StatCounter::WebsocketClose => "WEBSOCKET_CLOSE",
-        StatCounter::SessionsCreated => "SESSIONS_CREATED",
-        StatCounter::SessionsSuccess => "SESSIONS_SUCCESS",
-        StatCounter::OobInvitesCreated => "OOB_INVITES_CREATED",
-        StatCounter::OobInvitesClaimed => "OOB_INVITES_CLAIMED",
-    }
+    c.field()
 }
 
 // ─── MediatorStore impl ─────────────────────────────────────────────────────
@@ -1909,6 +1900,12 @@ impl StatsStore for MemoryStore {
             sessions_success: read("SESSIONS_SUCCESS"),
             oob_invites_created: read("OOB_INVITES_CREATED"),
             oob_invites_claimed: read("OOB_INVITES_CLAIMED"),
+            received_pq_hybrid: read("RECEIVED_ENV_PQ_HYBRID"),
+            received_classical: read("RECEIVED_ENV_CLASSICAL"),
+            received_unencrypted: read("RECEIVED_ENV_UNENCRYPTED"),
+            received_unclassified: read("RECEIVED_ENV_UNKNOWN"),
+            received_mlkem768: read("RECEIVED_PQ_MLKEM768"),
+            received_mlkem1024: read("RECEIVED_PQ_MLKEM1024"),
         })
     }
 

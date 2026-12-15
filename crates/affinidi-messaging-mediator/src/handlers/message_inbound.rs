@@ -160,18 +160,26 @@ pub async fn message_inbound_handler(
         // dual didcomm+tsp build. DIDComm bytes fall through to the unchanged path.
         #[cfg(feature = "tsp")]
         if affinidi_tsp::is_tsp(&body) {
-            state
-                .monitor
-                .received(&session.did_hash, Channel::Rest, Protocol::Tsp, &body);
-            let response = crate::monitor::with_channel(
+            let arrival =
+                state
+                    .monitor
+                    .received(&session.did_hash, Channel::Rest, Protocol::Tsp, &body);
+            let response = crate::monitor::with_arrival(
+                &state,
                 Channel::Rest,
+                &arrival,
                 handle_inbound_tsp(&state, &session, &body),
             )
             .await
             .inspect_err(|e| {
-                state
-                    .monitor
-                    .refused(&session.did_hash, Channel::Rest, Protocol::Tsp, &body, e)
+                state.monitor.refused(
+                    &session.did_hash,
+                    Channel::Rest,
+                    Protocol::Tsp,
+                    &body,
+                    arrival.envelope(),
+                    e,
+                )
             })?;
             return Ok((
                 StatusCode::OK,
@@ -230,7 +238,7 @@ pub async fn message_inbound_handler(
                 metrics::counter!(names::MESSAGES_INBOUND_TOTAL).increment(1);
                 metrics::counter!(names::MESSAGE_BYTES_INBOUND_TOTAL).increment(raw.len() as u64);
 
-                state.monitor.received(
+                let arrival = state.monitor.received(
                     &session.did_hash,
                     Channel::Rest,
                     Protocol::DidCommV1,
@@ -238,8 +246,10 @@ pub async fn message_inbound_handler(
                 );
                 // A pickup reply's deliveries are recorded once its body is
                 // written (`after_write`), not when the handler returns.
-                let (outcome, after) = crate::after_write::collect(crate::monitor::with_channel(
+                let (outcome, after) = crate::after_write::collect(crate::monitor::with_arrival(
+                    &state,
                     Channel::Rest,
+                    &arrival,
                     crate::messages::inbound_v1::handle_inbound_didcomm_v1(&state, &session, raw),
                 ))
                 .await;
@@ -249,6 +259,7 @@ pub async fn message_inbound_handler(
                         Channel::Rest,
                         Protocol::DidCommV1,
                         raw.as_bytes(),
+                        arrival.envelope(),
                         e,
                     )
                 })?;
@@ -324,7 +335,7 @@ pub async fn message_inbound_handler(
         metrics::counter!(names::MESSAGES_INBOUND_TOTAL).increment(1);
         metrics::counter!(names::MESSAGE_BYTES_INBOUND_TOTAL).increment(s.len() as u64);
 
-        state.monitor.received(
+        let arrival = state.monitor.received(
             &session.did_hash,
             Channel::Rest,
             Protocol::DidComm,
@@ -332,8 +343,10 @@ pub async fn message_inbound_handler(
         );
         // A pickup reply's deliveries are recorded once its body is written
         // (`after_write`), not when the handler returns.
-        let (response, after) = crate::after_write::collect(crate::monitor::with_channel(
+        let (response, after) = crate::after_write::collect(crate::monitor::with_arrival(
+            &state,
             Channel::Rest,
+            &arrival,
             handle_inbound(&state, &session, &s),
         ))
         .await;
@@ -343,6 +356,7 @@ pub async fn message_inbound_handler(
                 Channel::Rest,
                 Protocol::DidComm,
                 s.as_bytes(),
+                arrival.envelope(),
                 e,
             )
         })?;

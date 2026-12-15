@@ -5,6 +5,13 @@
 //! mediator's answer as the Trust Task's own JSON (one document per line),
 //! for runbooks and monitoring. Errors go to stderr.
 
+// The console still speaks `messaging/monitor/event` 0.3 and
+// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
+// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
+// Moving to them, with a fallback for older mediators, is the console's
+// own change.
+#![allow(deprecated)]
+
 use affinidi_messaging_mediator_admin::{
     ConsoleError, MediatorConsole, PurgeRequest, account_hash, specs,
 };

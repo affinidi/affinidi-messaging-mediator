@@ -4,6 +4,13 @@
 //! an unsupported type — as one that predates it does — is asked again at
 //! 0.1, and its traffic still arrives.
 
+// The console still speaks `messaging/monitor/event` 0.3 and
+// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
+// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
+// Moving to them, with a fallback for older mediators, is the console's
+// own change.
+#![allow(deprecated)]
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use affinidi_messaging_didcomm::message::Message;

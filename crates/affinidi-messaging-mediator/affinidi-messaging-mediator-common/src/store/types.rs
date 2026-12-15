@@ -422,6 +422,21 @@ pub struct MetadataStats {
     pub oob_invites_created: i64,
     /// `OOB_INVITES_CLAIMED`: out-of-band invitations retrieved.
     pub oob_invites_claimed: i64,
+    // Inbound frames by how their envelope was protected on arrival, as
+    // `messaging/monitor/event` 0.4 classifies them. Counted from the first
+    // release that classifies, so they may sum to less than the frames seen.
+    /// `RECEIVED_ENV_PQ_HYBRID`: arrivals classified `pqHybrid`.
+    pub received_pq_hybrid: i64,
+    /// `RECEIVED_ENV_CLASSICAL`: arrivals classified `classical`.
+    pub received_classical: i64,
+    /// `RECEIVED_ENV_UNENCRYPTED`: arrivals classified `unencrypted`.
+    pub received_unencrypted: i64,
+    /// `RECEIVED_ENV_UNKNOWN`: arrivals the mediator could not classify.
+    pub received_unclassified: i64,
+    /// `RECEIVED_PQ_MLKEM768`: `pqHybrid` arrivals whose weakest layer was ML-KEM-768.
+    pub received_mlkem768: i64,
+    /// `RECEIVED_PQ_MLKEM1024`: `pqHybrid` arrivals protected by ML-KEM-1024 throughout.
+    pub received_mlkem1024: i64,
 }
 
 impl Display for MetadataStats {
@@ -471,6 +486,12 @@ impl MetadataStats {
             sessions_success: self.sessions_success - previous.sessions_success,
             oob_invites_created: self.oob_invites_created - previous.oob_invites_created,
             oob_invites_claimed: self.oob_invites_claimed - previous.oob_invites_claimed,
+            received_pq_hybrid: self.received_pq_hybrid - previous.received_pq_hybrid,
+            received_classical: self.received_classical - previous.received_classical,
+            received_unencrypted: self.received_unencrypted - previous.received_unencrypted,
+            received_unclassified: self.received_unclassified - previous.received_unclassified,
+            received_mlkem768: self.received_mlkem768 - previous.received_mlkem768,
+            received_mlkem1024: self.received_mlkem1024 - previous.received_mlkem1024,
         }
     }
 }
@@ -495,6 +516,41 @@ pub enum StatCounter {
     OobInvitesCreated,
     /// `OOB_INVITES_CLAIMED`: out-of-band invitations retrieved.
     OobInvitesClaimed,
+    /// `RECEIVED_ENV_PQ_HYBRID`: arrivals classified `pqHybrid`.
+    ReceivedPqHybrid,
+    /// `RECEIVED_ENV_CLASSICAL`: arrivals classified `classical`.
+    ReceivedClassical,
+    /// `RECEIVED_ENV_UNENCRYPTED`: arrivals classified `unencrypted`.
+    ReceivedUnencrypted,
+    /// `RECEIVED_ENV_UNKNOWN`: arrivals the mediator could not classify.
+    ReceivedUnclassified,
+    /// `RECEIVED_PQ_MLKEM768`: `pqHybrid` arrivals whose weakest layer was ML-KEM-768.
+    ReceivedMlKem768,
+    /// `RECEIVED_PQ_MLKEM1024`: `pqHybrid` arrivals protected by ML-KEM-1024 throughout.
+    ReceivedMlKem1024,
+}
+
+impl StatCounter {
+    /// The counter's field name, the same in every backend (the Redis
+    /// `GLOBAL` hash field).
+    pub fn field(self) -> &'static str {
+        match self {
+            StatCounter::SentBytes => "SENT_BYTES",
+            StatCounter::SentCount => "SENT_COUNT",
+            StatCounter::WebsocketOpen => "WEBSOCKET_OPEN",
+            StatCounter::WebsocketClose => "WEBSOCKET_CLOSE",
+            StatCounter::SessionsCreated => "SESSIONS_CREATED",
+            StatCounter::SessionsSuccess => "SESSIONS_SUCCESS",
+            StatCounter::OobInvitesCreated => "OOB_INVITES_CREATED",
+            StatCounter::OobInvitesClaimed => "OOB_INVITES_CLAIMED",
+            StatCounter::ReceivedPqHybrid => "RECEIVED_ENV_PQ_HYBRID",
+            StatCounter::ReceivedClassical => "RECEIVED_ENV_CLASSICAL",
+            StatCounter::ReceivedUnencrypted => "RECEIVED_ENV_UNENCRYPTED",
+            StatCounter::ReceivedUnclassified => "RECEIVED_ENV_UNKNOWN",
+            StatCounter::ReceivedMlKem768 => "RECEIVED_PQ_MLKEM768",
+            StatCounter::ReceivedMlKem1024 => "RECEIVED_PQ_MLKEM1024",
+        }
+    }
 }
 
 // ─── Authorisation context for destructive ops ─────────────────────────────

@@ -22,6 +22,7 @@ use crate::logs::LogCapture;
 use crate::quota::ColorDepth;
 
 /// `messaging/stats/show`.
+#[allow(deprecated)] // 0.1, which every mediator serves.
 pub type StatsReport = specs::stats::show::v0_1::Response;
 /// One account in the queue ranking (`messaging/queue/list`).
 pub type QueueRow = specs::queue::list::v0_1::QueueSummary;
