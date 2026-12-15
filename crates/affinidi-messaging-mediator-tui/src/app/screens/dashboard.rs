@@ -55,7 +55,7 @@ impl MuxStats {
 pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(11), Constraint::Min(4)])
+        .constraints([Constraint::Length(12), Constraint::Min(4)])
         .split(area);
     let top = Layout::default()
         .direction(Direction::Horizontal)
@@ -155,22 +155,35 @@ fn mediator_lines(stats: Option<&StatsReport>) -> Vec<Line<'static>> {
 }
 
 /// Post-quantum: what arrived since the mediator began counting, by how it
-/// was protected (the hybrid share is of the classified arrivals only), and
+/// was protected — the messages it relayed or stored for accounts, and
+/// apart from them its own traffic — (each hybrid share is of the classified
+/// messages only), and
 /// what the mediator can open and its own DID advertises. A mediator that
 /// predates `stats/show` 0.2 reports neither, which is not "none".
+/// `pq 25%: hybrid 1 classical 3 plain 0 unknown 6` under `label`: the share
+/// of classified messages, with the unknown beside it, never folded in.
+fn envelope_text(
+    label: &str,
+    c: &affinidi_messaging_mediator_admin::specs::stats::show::v0_2::EnvelopeCounts,
+) -> String {
+    let classified = c.pq_hybrid + c.classical + c.unencrypted;
+    let share = if classified > 0 {
+        format!("{:.0}%", c.pq_hybrid as f64 * 100.0 / classified as f64)
+    } else {
+        "–".into()
+    };
+    format!(
+        "{label} pq {share}: hybrid {} classical {} plain {} unknown {}",
+        c.pq_hybrid, c.classical, c.unencrypted, c.unknown
+    )
+}
+
 fn pq_lines(st: &StatsReport) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    // Messages relayed or stored for accounts; the mediator's own traffic
+    // (pickups, Trust Tasks, this console's polling) is on its own line.
     if let Some(c) = &st.totals.received_by_envelope {
-        let classified = c.pq_hybrid + c.classical + c.unencrypted;
-        let share = if classified > 0 {
-            format!("{:.0}%", c.pq_hybrid as f64 * 100.0 / classified as f64)
-        } else {
-            "–".into()
-        };
-        let mut text = format!(
-            "arrived pq {share}: hybrid {} classical {} plain {} unknown {}",
-            c.pq_hybrid, c.classical, c.unencrypted, c.unknown
-        );
+        let mut text = envelope_text("transit", c);
         if let Some(k) = &st.totals.received_by_pq_kem {
             let kems: Vec<String> = [("1024", k.mlkem1024), ("768", k.mlkem768)]
                 .into_iter()
@@ -186,6 +199,9 @@ fn pq_lines(st: &StatsReport) -> Vec<Line<'static>> {
             Color::Reset
         };
         lines.push(Line::styled(text, Style::default().fg(color)));
+    }
+    if let Some(own) = affinidi_messaging_mediator_admin::own_by_envelope(st) {
+        lines.push(Line::raw(envelope_text("to mediator", &own)));
     }
     match &st.post_quantum {
         Some(pq) if pq.supported => {
@@ -278,11 +294,15 @@ mod tests {
             "supported": true, "kems": ["mlkem768", "mlkem1024"],
             "advertised": ["mlkem1024"], "acceptProfile": true
         });
+        v["ext"]["com.affinidi.mediator"] = serde_json::json!({ "ownByEnvelope": {
+            "pqHybrid": 0, "classical": 40, "unencrypted": 2, "unknown": 0
+        } });
         let st: StatsReport = serde_json::from_value(v).unwrap();
         assert_eq!(
             text(&pq_lines(&st)),
             [
-                "arrived pq 25%: hybrid 1 classical 3 plain 0 unknown 6 (ml-kem 1024:1)",
+                "transit pq 25%: hybrid 1 classical 3 plain 0 unknown 6 (ml-kem 1024:1)",
+                "to mediator pq 0%: hybrid 0 classical 40 plain 2 unknown 0",
                 "pq opens ml-kem 768/1024 · its DID: 1024, accepts hybrid",
             ]
         );

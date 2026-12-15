@@ -243,13 +243,22 @@ uses** comes from the mediator itself, from release 0.64:
   as it arrived: `PQ-1024` or `PQ-768` (hybrid on every layer, by the weakest
   ML-KEM set), `classic` or `plain` (signed-only or plaintext). The mediator
   reads only the frame's structure and its JWE header, and takes the weakest
-  layer it saw, including the message inside a forward. The title shows the
-  hybrid share of the classified arrivals beside the TSP share. Arrivals it
-  could not classify (TSP, for now) are counted apart as `unknown`, never as
-  classical.
-- **Lifetime, on the Dashboard.** Arrivals by class since the mediator began
-  counting, the hybrid share of them, and what the mediator can open and its
-  own DID advertises.
+  layer it saw, including the message inside a forward.
+  - A TSP frame is classified by its payload code: a sealed box is
+    `classic`, a cleartext payload `plain`.
+  - An HPKE-sealed TSP frame is classified by the receiver's key type.
+    TSP's hybrid KEM is ML-KEM-768 only, so it shows as `PQ-768`.
+  - The title shows the hybrid share of the classified arrivals beside the
+    TSP share. Arrivals the mediator could not classify are counted apart as
+    `unknown`, never as classical.
+- **Lifetime, on the Dashboard.** Messages by class since the mediator began
+  counting, on two lines:
+  - `transit`: messages it relayed or stored for accounts, and their hybrid
+    share;
+  - `to mediator`: its own traffic (pickups, Trust Tasks, this console's
+    polling), counted apart so it doesn't dilute the transit share.
+
+  Below them, what the mediator can open and what its own DID advertises.
 
 An older mediator reports neither: the monitor title says `pq n/a`, and the
 Dashboard `pq not reported`. Both are unknown, not "none".
