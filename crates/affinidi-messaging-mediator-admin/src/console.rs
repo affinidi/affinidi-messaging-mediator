@@ -187,6 +187,20 @@ pub const STATS_SINCE: (u64, u64, u64) = (0, 28, 36);
 /// post-quantum support).
 pub const ENVELOPE_REPORTING_SINCE: (u64, u64, u64) = (0, 64, 0);
 
+/// The `ext` namespace this mediator adds to `messaging/stats/show` 0.2.
+pub const MEDIATOR_STATS_EXT: &str = "com.affinidi.mediator";
+
+/// The mediator's own traffic by envelope protection: the messages addressed
+/// to it that it acted on (pickups, Trust Tasks, discovery, pings), which
+/// `totals.receivedByEnvelope` leaves out. `None` from a mediator that does
+/// not report it.
+pub fn own_by_envelope(
+    stats: &stats::show::v0_2::Response,
+) -> Option<stats::show::v0_2::EnvelopeCounts> {
+    let ext = serde_json::to_value(stats.ext.as_ref()?).ok()?;
+    serde_json::from_value(ext.get(MEDIATOR_STATS_EXT)?.get("ownByEnvelope")?.clone()).ok()
+}
+
 impl MediatorConsole {
     /// Connect as `identity`, with a private SDK instance and the default
     /// [`ConsoleOptions`].

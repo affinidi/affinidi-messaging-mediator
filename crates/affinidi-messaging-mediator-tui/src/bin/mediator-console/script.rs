@@ -288,9 +288,17 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
                 ];
                 // From mediator 0.64: arrivals by envelope class, and what it
                 // can open. Absent from an older one, which is not "none".
+                // Transit (relayed or stored for accounts), and the
+                // mediator's own traffic apart from it.
                 if let Some(c) = &s.totals.received_by_envelope {
                     lines.push(format!(
-                        "arrived pq_hybrid {} classical {} unencrypted {} unknown {}",
+                        "transit pq_hybrid {} classical {} unencrypted {} unknown {}",
+                        c.pq_hybrid, c.classical, c.unencrypted, c.unknown
+                    ));
+                }
+                if let Some(c) = affinidi_messaging_mediator_admin::own_by_envelope(s) {
+                    lines.push(format!(
+                        "to_mediator pq_hybrid {} classical {} unencrypted {} unknown {}",
                         c.pq_hybrid, c.classical, c.unencrypted, c.unknown
                     ));
                 }
