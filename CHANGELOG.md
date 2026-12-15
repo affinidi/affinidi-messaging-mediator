@@ -6,6 +6,11 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
+## 0.65.1 (2026-12-15)
+
+- fix(admin): require affinidi-messaging-sdk 0.55.3 for the monitor/event 0.4 decoder (#426)
+- fix(console): traffic mix on the pane's bottom edge; PQC status column fits its verdict (#427)
+
 ## 0.65.0 (2026-12-15)
 
 ### Breaking — The admin crate speaks monitor/subscribe 0.3 and stats/show 0.2
