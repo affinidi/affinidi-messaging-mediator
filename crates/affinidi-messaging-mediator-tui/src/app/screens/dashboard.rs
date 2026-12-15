@@ -1,6 +1,13 @@
 //! The Dashboard: the mediator's statistics, its queue pressure, and the
 //! busiest queues.
 
+// The console still speaks `messaging/monitor/event` 0.3 and
+// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
+// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
+// Moving to them, with a fallback for older mediators, is the console's
+// own change.
+#![allow(deprecated)]
+
 use affinidi_messaging_mediator_admin::specs::stats::show::v0_1::{
     QueueDepth, ResponseForwardingCircuitBreaker,
 };

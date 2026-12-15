@@ -60,6 +60,7 @@ mod mux_standing_two_instances;
 mod mux_startup;
 mod mux_two_instances;
 mod mux_two_processes;
+mod pqc_envelope;
 mod privileged_accounts;
 mod receive_leg_probe;
 mod receive_messages_acl;

@@ -130,6 +130,7 @@ pub enum List {
 #[non_exhaustive]
 pub enum Update {
     /// Mediator-wide statistics, for the Dashboard.
+    #[allow(deprecated)] // stats/show 0.1, which every mediator serves.
     Stats(Box<Result<specs::stats::show::v0_1::Response, ConsoleError>>),
     /// The Account tab's queue status, with its top peers.
     Status(Result<specs::queue::status::v0_1::Response, ConsoleError>),

@@ -69,7 +69,111 @@ pub(crate) async fn consume_stats_show(
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     require_admin(session, "messaging/stats/show")?;
+    let (response, _) = stats_body(state, now).await?;
+    let response: stats::show::v0_1::Response = from_json(response)?;
+    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
+        .map_err(serialize_err)
+}
 
+/// Handle `messaging/stats/show` 0.2: 0.1's telemetry, plus the received
+/// frames counted by envelope protection (`totals.receivedByEnvelope`,
+/// `totals.receivedByPqKem`) and the mediator's post-quantum support
+/// (`postQuantum`).
+pub(crate) async fn consume_stats_show_v0_2(
+    typed: TrustTask<stats::show::v0_2::Payload>,
+    state: &SharedData,
+    session: &Session,
+    mediator_did: &str,
+    now: SystemTime,
+) -> Result<Value, MediatorError> {
+    validate_tt_basic(&typed, session, mediator_did, now)?;
+    require_admin(session, "messaging/stats/show")?;
+    let (mut response, totals) = stats_body(state, now).await?;
+    let non_negative = |v: i64| v.max(0) as u64;
+    response["totals"]["receivedByEnvelope"] = json!({
+        "pqHybrid": non_negative(totals.received_pq_hybrid),
+        "classical": non_negative(totals.received_classical),
+        "unencrypted": non_negative(totals.received_unencrypted),
+        "unknown": non_negative(totals.received_unclassified),
+    });
+    // A member only for a parameter set this build can open.
+    let mut by_kem = json!({});
+    for kem in supported_kems() {
+        by_kem[kem] = json!(non_negative(match *kem {
+            "mlkem768" => totals.received_mlkem768,
+            _ => totals.received_mlkem1024,
+        }));
+    }
+    response["totals"]["receivedByPqKem"] = by_kem;
+    if let Some(pq) = post_quantum_support(state).await {
+        response["postQuantum"] = pq;
+    }
+    let response: stats::show::v0_2::Response = from_json(response)?;
+    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
+        .map_err(serialize_err)
+}
+
+/// The ML-KEM parameter sets this build can open, as `PqKem` names.
+fn supported_kems() -> &'static [&'static str] {
+    if cfg!(feature = "post-quantum") {
+        &["mlkem768", "mlkem1024"]
+    } else {
+        &[]
+    }
+}
+
+/// `messaging/stats/show` 0.2 `postQuantum`: what this build can open, and
+/// what the mediator's own DID document advertises. `None` (the member is
+/// omitted, read as unknown) when the document cannot be resolved; then
+/// nothing is said rather than that it advertises nothing.
+async fn post_quantum_support(state: &SharedData) -> Option<Value> {
+    #[cfg_attr(not(feature = "post-quantum"), allow(unused_mut))]
+    let mut pq = json!({
+        "supported": cfg!(feature = "post-quantum"),
+        "kems": supported_kems(),
+    });
+    #[cfg(feature = "post-quantum")]
+    {
+        use affinidi_crypto::ml_kem::ParameterSet;
+        use affinidi_did_common::document::DocumentExt;
+        use affinidi_did_common::key_negotiation::{advertises_pq_hybrid, select_ml_kem_key};
+        let did = &state.config.mediator_did;
+        let doc = match state.did_resolver.resolve(did).await {
+            Ok(resolved) => resolved.doc,
+            Err(e) => {
+                tracing::debug!(did = %did, "stats/show: mediator DID not resolved for postQuantum: {e}");
+                return None;
+            }
+        };
+        let ka = doc.find_key_agreement(None);
+        let advertised: Vec<&str> = [
+            (ParameterSet::MlKem768, "mlkem768"),
+            (ParameterSet::MlKem1024, "mlkem1024"),
+        ]
+        .into_iter()
+        .filter(|(set, _)| select_ml_kem_key(&doc, &ka, *set).is_some())
+        .map(|(_, name)| name)
+        .collect();
+        pq["advertised"] = json!(advertised);
+        pq["acceptProfile"] = json!(advertises_pq_hybrid(&doc));
+    }
+    #[cfg(not(feature = "post-quantum"))]
+    let _ = state;
+    Some(pq)
+}
+
+/// The body `messaging/stats/show` 0.1 answers with, and the store totals it
+/// was built from (0.2 adds to both).
+async fn stats_body(
+    state: &SharedData,
+    now: SystemTime,
+) -> Result<
+    (
+        Value,
+        affinidi_messaging_mediator_common::store::MetadataStats,
+    ),
+    MediatorError,
+> {
     let totals = state.database.get_global_stats().await?;
     let forward_queue_length = state.database.forward_queue_len().await?;
     let non_negative = |v: i64| v.max(0) as u64;
@@ -140,10 +244,7 @@ pub(crate) async fn consume_stats_show(
             "send": aggregate_depth(&snapshot.survey.outbox),
         });
     }
-
-    let response: stats::show::v0_1::Response = from_json(response)?;
-    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
-        .map_err(serialize_err)
+    Ok((response, totals))
 }
 
 /// A folder's totals as a `QueueDepth`. `saturation` is the highest single
@@ -777,9 +878,9 @@ pub(crate) async fn consume_message_status(
         .map_err(serialize_err)
 }
 
-/// A `messaging/monitor/subscribe` request, read the same way at either
-/// version: 0.2 extends 0.1 with `traffic` and `membership`, which a 0.1
-/// request never carries.
+/// A `messaging/monitor/subscribe` request, read the same way at every
+/// version: 0.2 extends 0.1 with `traffic` and `membership`, and 0.3 the
+/// filter with `envelopes`, which an older request never carries.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SubscribeRequest {
@@ -861,6 +962,45 @@ pub(crate) async fn consume_monitor_subscribe_v0_2(
         response["membership"] = m.to_json();
     }
     let response: monitor::subscribe::v0_2::Response = from_json(response)?;
+    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
+        .map_err(serialize_err)
+}
+
+/// Handle `messaging/monitor/subscribe` 0.3: as 0.2, plus the `envelopes`
+/// traffic filter. Its batches are `messaging/monitor/event` 0.4, whose
+/// traffic events say how each message was protected as it arrived.
+pub(crate) async fn consume_monitor_subscribe_v0_3(
+    typed: TrustTask<monitor::subscribe::v0_3::Payload>,
+    state: &SharedData,
+    session: &Session,
+    mediator_did: &str,
+    now: SystemTime,
+    transport: super::trust_tasks::TaskTransport,
+) -> Result<Value, MediatorError> {
+    validate_tt_basic(&typed, session, mediator_did, now)?;
+    let request: SubscribeRequest =
+        from_json(serde_json::to_value(&typed.payload).map_err(serialize_err)?)?;
+    let granted = monitor_subscribe(
+        request,
+        crate::monitor::EventVersion::V0_4,
+        state,
+        session,
+        transport,
+    )
+    .await?;
+    let mut response = json!({
+        "subscriptionId": granted.subscription_id,
+        "expiresAt": crate::common::time::rfc3339(granted.expires_at),
+        "filter": granted.tap.filter.to_json(),
+        "maxEventsPerSecond": granted.max_eps,
+    });
+    if !granted.tap.traffic {
+        response["traffic"] = json!(false);
+    }
+    if let Some(m) = &granted.tap.membership {
+        response["membership"] = m.to_json();
+    }
+    let response: monitor::subscribe::v0_3::Response = from_json(response)?;
     serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
         .map_err(serialize_err)
 }

@@ -517,16 +517,7 @@ impl std::fmt::Debug for RedisStore {
 }
 
 fn stat_counter_redis_field(counter: StatCounter) -> &'static str {
-    match counter {
-        StatCounter::SentBytes => "SENT_BYTES",
-        StatCounter::SentCount => "SENT_COUNT",
-        StatCounter::WebsocketOpen => "WEBSOCKET_OPEN",
-        StatCounter::WebsocketClose => "WEBSOCKET_CLOSE",
-        StatCounter::SessionsCreated => "SESSIONS_CREATED",
-        StatCounter::SessionsSuccess => "SESSIONS_SUCCESS",
-        StatCounter::OobInvitesCreated => "OOB_INVITES_CREATED",
-        StatCounter::OobInvitesClaimed => "OOB_INVITES_CLAIMED",
-    }
+    counter.field()
 }
 
 #[async_trait]

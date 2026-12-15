@@ -584,6 +584,8 @@ impl MediatorConsole {
     /// administrator ([`ConsoleError::NotPermitted`] otherwise) and a mediator
     /// that serves the operations tasks ([`ConsoleError::Refused`] with
     /// `protocol.trust_task.unsupported` otherwise).
+    // stats/show 0.1, served by every mediator; 0.2 (sdk 0.55.3) only by 0.64.
+    #[allow(deprecated)]
     pub async fn stats(&self) -> Result<stats::show::v0_1::Response> {
         self.require_admin("mediator statistics")?;
         self.require_operations("messaging/stats/show")?;

@@ -25,6 +25,13 @@
 //! A mediator that predates 0.2 is asked at 0.1 instead, for traffic only;
 //! its batches are read as 0.3 too, with no membership in them.
 
+// The console still speaks `messaging/monitor/event` 0.3 and
+// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
+// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
+// Moving to them, with a fallback for older mediators, is the console's
+// own change.
+#![allow(deprecated)]
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

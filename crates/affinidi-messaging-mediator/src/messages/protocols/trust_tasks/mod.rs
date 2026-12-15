@@ -463,6 +463,16 @@ async fn consume_task(
             )
             .await?
         }
+        ServedTask::StatsShowV0_2 => {
+            mediator_ops::consume_stats_show_v0_2(
+                downcast(&doc, session)?,
+                state,
+                session,
+                &mediator_did,
+                now,
+            )
+            .await?
+        }
         ServedTask::MessageList => {
             mediator_ops::consume_message_list(
                 downcast(&doc, session)?,
@@ -530,6 +540,17 @@ async fn consume_task(
         }
         ServedTask::MonitorSubscribeV0_2 => {
             mediator_ops::consume_monitor_subscribe_v0_2(
+                downcast(&doc, session)?,
+                state,
+                session,
+                &mediator_did,
+                now,
+                transport,
+            )
+            .await?
+        }
+        ServedTask::MonitorSubscribeV0_3 => {
+            mediator_ops::consume_monitor_subscribe_v0_3(
                 downcast(&doc, session)?,
                 state,
                 session,
@@ -670,6 +691,9 @@ served_tasks! {
     ConfigPatch => config::patch::v0_1::Payload,
     ConfigReload => config::reload::v0_1::Payload,
     StatsShow => stats::show::v0_1::Payload,
+    // 0.2 adds the envelope counts and post-quantum support to the response
+    // only; its request is 0.1's, served by the same body.
+    StatsShowV0_2 => stats::show::v0_2::Payload,
     QueueList => queue::list::v0_1::Payload,
     QueueStatus => queue::status::v0_1::Payload,
     MessageList => message::list::v0_1::Payload,
@@ -681,6 +705,8 @@ served_tasks! {
     // 0.2 extends 0.1 with requests 0.1's handler cannot take (the
     // membership opt-in), so it is its own task rather than a rewrite.
     MonitorSubscribeV0_2 => monitor::subscribe::v0_2::Payload,
+    // 0.3 adds the `envelopes` filter, and is served event 0.4.
+    MonitorSubscribeV0_3 => monitor::subscribe::v0_3::Payload,
     MonitorUnsubscribe => monitor::unsubscribe::v0_1::Payload,
     MuxAck => crate::task_specs::messaging::mux::ack::v0_1::Payload,
     MuxAttach => crate::task_specs::messaging::mux::attach::v0_1::Payload,

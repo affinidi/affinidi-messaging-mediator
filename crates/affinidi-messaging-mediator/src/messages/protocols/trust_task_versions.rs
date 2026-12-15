@@ -24,10 +24,13 @@
 //! | `messaging/message/status` | — | `statuses[].at` → `reachedAt` |
 //!
 //! `messaging/monitor/event` is pushed, not served: at 0.2 to a subscription
-//! opened with subscribe 0.1, and at 0.3 to one opened with subscribe 0.2
-//! (see `crate::monitor`). `messaging/monitor/subscribe` 0.2 extends 0.1 with
-//! requests 0.1's handler cannot take, so it is served as its own task
-//! (`ServedTask::MonitorSubscribeV0_2`), not through this rewrite.
+//! opened with subscribe 0.1, at 0.3 to one opened with subscribe 0.2, and at
+//! 0.4 to one opened with subscribe 0.3 (see `crate::monitor`).
+//! `messaging/monitor/subscribe` 0.2 and 0.3 extend 0.1 with requests 0.1's
+//! handler cannot take, so each is served as its own task
+//! (`ServedTask::MonitorSubscribeV0_2`, `ServedTask::MonitorSubscribeV0_3`),
+//! not through this rewrite; so is `messaging/stats/show` 0.2
+//! (`ServedTask::StatsShowV0_2`), whose response gains members.
 
 use std::str::FromStr;
 
