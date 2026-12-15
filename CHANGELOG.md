@@ -6,9 +6,158 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.65.0 (2026-12-15)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Breaking — The admin crate speaks monitor/subscribe 0.3 and stats/show 0.2
+
+These are breaking for code built on `affinidi-messaging-mediator-admin`:
+
+- `MonitorFilter` and `MembershipFilter` are now the `monitor/subscribe`
+  0.3 types. `MonitorFilter` gains `envelopes`.
+- `MonitorEvent` and `MembershipEvent` are now the `monitor/event` 0.4
+  types, with `envelope` and `pq_kem`.
+- `MediatorConsole::stats` returns `stats/show` 0.2, with
+  `totals.received_by_envelope`, `totals.received_by_pq_kem` and
+  `post_quantum`.
+
+A feed asks at 0.3 first. A mediator that refuses it as an unsupported
+type is asked at 0.2, then at 0.1, while the feed asks nothing the lower
+version cannot give:
+
+- an `envelopes` filter needs 0.3;
+- membership events need 0.2.
+
+`MonitorFeed::reports_envelopes` says whether the feed's events carry the
+class. `stats` falls back to 0.1 the same way, and reads its answer as 0.2
+without the new members. `ENVELOPE_REPORTING_SINCE` (0.64.0) and
+`MediatorConsole::serves_envelope_reporting` are new, and
+`EnvelopeProtection` and `PqKem` are re-exported.
+
+### Changed — did:key verification methods follow did-key spec #78
+
+Moves to affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1 and
+didwebvh-rs 0.10.2, which implement w3c-ccg/did-key-spec#78. An ML-DSA did:key
+resolves with the `did:key:u…#vm` verification method, so a sender signing with
+the spec form verifies. A base58btc (`z`) ML-DSA did:key is refused, as the spec
+requires. The mediator's own did:keys are Ed25519, whose `did:key:z…#z…` form is
+unchanged.
+
+### Changed — A hybrid DIDComm frame's `received` monitor event is sent once its layers are opened
+
+- For a DIDComm frame whose outer envelope is hybrid post-quantum, the
+  `received` event is now sent after the mediator has opened the envelope
+  (or decided it will not), instead of before. A layer inside can lower the
+  class. An HPKE-sealed TSP frame whose class waits on its receiver's key
+  is held the same way.
+- It is still sent before anything of the message is stored, relayed or
+  refused, so the order of a message's events is unchanged. Every other
+  frame's `received` event is sent at once, as before.
+- Each inbound frame handled without error now also increments one or two
+  lifetime counters in the store: one more `HINCRBY` on the Redis `GLOBAL` hash, or one more
+  counter write on Fjall.
+
+### Added — mediator-console PQC readiness screen
+
+- New **PQC** screen (`9`; also in self-service mode). It reads DID documents
+  only and sends nothing to the mediator. It shows:
+  - which ML-KEM-1024 / ML-KEM-768 keys the mediator's DID publishes, whether
+    it accepts `didcomm/v2;env=pq-hybrid`, and its ML-DSA signing keys;
+  - what the mediator's release can open (ML-KEM-768 from 0.61, REST
+    `/inbound` from 0.63, ML-KEM-1024 from 0.64), flagging a DID that
+    advertises a key its release can't open;
+  - your own DID's readiness, and whether your messages to the mediator are
+    hybrid;
+  - every DID in the address book, with a verdict, the share that has opted
+    in, and whether a message routed to it through the mediator is hybrid on
+    both layers.
+- `mediator-admin`: new `pqc` module (`DidPqc`, `Readiness`,
+  `hybrid_between`, `MediatorRelease`, `MediatorPqc`), and
+  `MediatorConsole::pqc_of`, `mediator_pqc` and `pqc_survey`.
+  `pqc_survey` resolves at most `PQC_SURVEY_MAX` (500) DIDs,
+  `PQC_SURVEY_CONCURRENCY` (8) at a time. The screen counts the rest as not
+  checked.
+- The screen reports what DID documents advertise and what the mediator says
+  its version is. It does not observe traffic. Resolution keeps the
+  resolver's default public-hosts-only policy.
+
+### Added — The monitor and stats report how each message was protected on arrival
+
+- `messaging/monitor/subscribe` 0.3 is served. Its batches are
+  `messaging/monitor/event` 0.4. On those batches each classified traffic
+  event says how the message was protected as it arrived (`envelope`:
+  `pqHybrid`, `classical` or `unencrypted`), with the ML-KEM parameter set
+  (`pqKem`) for a hybrid one.
+  - The new `envelopes` filter selects by class. An event the mediator did
+    not classify never matches it.
+  - Subscriptions opened at 0.1 or 0.2 are served exactly as before. They
+    never receive the new members.
+- The class comes only from what needs no key: the frame's structure and
+  the JWE protected header's `alg`. It is the weakest of the layers the
+  mediator saw: the envelope addressed to it, any layer it opened, and the
+  end-to-end message a routing forward relays.
+  - DIDComm v1 envelopes are `classical`.
+  - TSP frames are classified by their payload code: a cleartext payload is
+    `unencrypted`, and a sealed box is `classical`.
+  - HPKE-sealed TSP shares one ciphertext code between X25519 and the
+    `MLKEM768-X25519` hybrid KEM, so it is classified by the receiver's
+    key. A ciphertext too short to hold a hybrid encapsulated key is
+    `classical` on sight.
+    - A layer addressed to the mediator is `classical`, because its key is
+      X25519.
+    - Any other HPKE-sealed message is classified by the encryption key
+      type the receiver VID publishes (affinidi-tsp 0.7.1):
+      - an `MLKEM768-X25519` key (provisional multicodec `0x300000`) makes it
+        `pqHybrid` with ML-KEM-768;
+      - an X25519 key makes it `classical`;
+      - a VID publishing both, or one that does not resolve, leaves it
+        unknown.
+  - A frame that cannot be classified carries no class. It is never
+    guessed.
+- `messaging/stats/show` 0.2 is served. It adds:
+  - `totals.receivedByEnvelope`: inbound frames counted by class, plus
+    `unknown`;
+  - `totals.receivedByPqKem`: hybrid frames by parameter set;
+  - `postQuantum`: whether this build can open hybrid envelopes, which
+    parameter sets, and which ML-KEM keys and accept profile the mediator's
+    own DID document advertises.
+- `totals.receivedByEnvelope` counts only the messages accepted for another
+  party: stored for an account, or queued for relay. A routing forward
+  counts as the one message it relays.
+  - Traffic addressed to the mediator that it acted on (pickups, Trust Tasks,
+    discovery, pings) is counted apart, under
+    `ext["com.affinidi.mediator"].ownByEnvelope`, so a console's own polling
+    does not dilute the share.
+  - A frame that was refused or failed is counted in neither.
+- The counts start at zero on upgrade. They are not a breakdown of
+  `receivedCount`, which counts stored messages.
+
+### Added — The console shows post-quantum protection in live traffic and lifetime counts
+
+- **Live, in the monitor.** Each arrival is tagged by how it was protected
+  on arrival (`PQ-1024`, `PQ-768`, `classic`, `plain`). The pane's title
+  shows the hybrid share of the classified arrivals beside the TSP share.
+  Unclassified arrivals are counted apart as `unknown`, never as classical.
+- **Lifetime, on the Dashboard.** Arrivals by class and ML-KEM set, and the
+  mediator's post-quantum support: what its build can open, and what its
+  own DID advertises. `mediator-console stats` prints the same.
+- **Mediator release.** These need mediator 0.64. Against an older one the
+  console says the class is not reported (`pq n/a`, `pq not reported`)
+  rather than showing a share of nothing.
+
+### Added — The console shows transit and the mediator's own traffic apart
+
+- The Dashboard's lifetime post-quantum line is now two lines:
+  - `transit`: messages the mediator relayed or stored for accounts
+    (`totals.receivedByEnvelope`), and their hybrid share;
+  - `to mediator`: the mediator's own traffic (pickups, Trust Tasks, the
+    console's own polling), from
+    `ext["com.affinidi.mediator"].ownByEnvelope`, so it no longer dilutes
+    the transit share.
+- `mediator-console stats` prints `transit …` and `to_mediator …` lines in
+  place of `arrived …`.
+- `affinidi-messaging-mediator-admin` adds `own_by_envelope()` and
+  `MEDIATOR_STATS_EXT` for reading that member.
+- From mediator 0.64, TSP arrivals in the live monitor carry a class too.
 
 ## 0.64.0 (release/0.64)
 
