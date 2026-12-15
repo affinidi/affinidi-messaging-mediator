@@ -107,14 +107,13 @@ pub(crate) async fn consume_stats_show_v0_2(
     response["totals"]["receivedByPqKem"] = by_kem;
     // `receivedByEnvelope` counts transit only; the mediator's own traffic
     // (pickups, Trust Tasks, discovery, pings) is reported here instead.
-    response["ext"] = json!({
-        STATS_EXT_NAMESPACE: {
-            "ownByEnvelope": {
-                "pqHybrid": non_negative(totals.own_pq_hybrid),
-                "classical": non_negative(totals.own_classical),
-                "unencrypted": non_negative(totals.own_unencrypted),
-                "unknown": non_negative(totals.own_unclassified),
-            }
+    // Beside the other namespaces `stats_body` set, never in place of them.
+    response["ext"][STATS_EXT_NAMESPACE] = json!({
+        "ownByEnvelope": {
+            "pqHybrid": non_negative(totals.own_pq_hybrid),
+            "classical": non_negative(totals.own_classical),
+            "unencrypted": non_negative(totals.own_unencrypted),
+            "unknown": non_negative(totals.own_unclassified),
         }
     });
     if let Some(pq) = post_quantum_support(state).await {
