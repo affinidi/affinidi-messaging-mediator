@@ -422,9 +422,11 @@ pub struct MetadataStats {
     pub oob_invites_created: i64,
     /// `OOB_INVITES_CLAIMED`: out-of-band invitations retrieved.
     pub oob_invites_claimed: i64,
-    // Inbound frames by how their envelope was protected on arrival, as
-    // `messaging/monitor/event` 0.4 classifies them. Counted from the first
-    // release that classifies, so they may sum to less than the frames seen.
+    // Messages accepted for another party (stored for an account, or
+    // relayed onwards) by how their envelope was protected on arrival, as
+    // `messaging/monitor/event` 0.4 classifies them: `messaging/stats/show`
+    // 0.2 `totals.receivedByEnvelope`. Counted from the first release that
+    // classifies.
     /// `RECEIVED_ENV_PQ_HYBRID`: arrivals classified `pqHybrid`.
     pub received_pq_hybrid: i64,
     /// `RECEIVED_ENV_CLASSICAL`: arrivals classified `classical`.
@@ -437,6 +439,17 @@ pub struct MetadataStats {
     pub received_mlkem768: i64,
     /// `RECEIVED_PQ_MLKEM1024`: `pqHybrid` arrivals protected by ML-KEM-1024 throughout.
     pub received_mlkem1024: i64,
+    // Messages addressed to the mediator that it acted on (pickups, Trust
+    // Tasks, discovery, pings), by the same classes. Kept apart so a
+    // console's own polling does not dilute the transit share.
+    /// `OWN_ENV_PQ_HYBRID`: the mediator's own traffic classified `pqHybrid`.
+    pub own_pq_hybrid: i64,
+    /// `OWN_ENV_CLASSICAL`: the mediator's own traffic classified `classical`.
+    pub own_classical: i64,
+    /// `OWN_ENV_UNENCRYPTED`: the mediator's own traffic classified `unencrypted`.
+    pub own_unencrypted: i64,
+    /// `OWN_ENV_UNKNOWN`: the mediator's own traffic it could not classify.
+    pub own_unclassified: i64,
 }
 
 impl Display for MetadataStats {
@@ -492,6 +505,10 @@ impl MetadataStats {
             received_unclassified: self.received_unclassified - previous.received_unclassified,
             received_mlkem768: self.received_mlkem768 - previous.received_mlkem768,
             received_mlkem1024: self.received_mlkem1024 - previous.received_mlkem1024,
+            own_pq_hybrid: self.own_pq_hybrid - previous.own_pq_hybrid,
+            own_classical: self.own_classical - previous.own_classical,
+            own_unencrypted: self.own_unencrypted - previous.own_unencrypted,
+            own_unclassified: self.own_unclassified - previous.own_unclassified,
         }
     }
 }
@@ -528,6 +545,14 @@ pub enum StatCounter {
     ReceivedMlKem768,
     /// `RECEIVED_PQ_MLKEM1024`: `pqHybrid` arrivals protected by ML-KEM-1024 throughout.
     ReceivedMlKem1024,
+    /// `OWN_ENV_PQ_HYBRID`: own traffic classified `pqHybrid`.
+    OwnPqHybrid,
+    /// `OWN_ENV_CLASSICAL`: own traffic classified `classical`.
+    OwnClassical,
+    /// `OWN_ENV_UNENCRYPTED`: own traffic classified `unencrypted`.
+    OwnUnencrypted,
+    /// `OWN_ENV_UNKNOWN`: own traffic the mediator could not classify.
+    OwnUnclassified,
 }
 
 impl StatCounter {
@@ -549,6 +574,10 @@ impl StatCounter {
             StatCounter::ReceivedUnclassified => "RECEIVED_ENV_UNKNOWN",
             StatCounter::ReceivedMlKem768 => "RECEIVED_PQ_MLKEM768",
             StatCounter::ReceivedMlKem1024 => "RECEIVED_PQ_MLKEM1024",
+            StatCounter::OwnPqHybrid => "OWN_ENV_PQ_HYBRID",
+            StatCounter::OwnClassical => "OWN_ENV_CLASSICAL",
+            StatCounter::OwnUnencrypted => "OWN_ENV_UNENCRYPTED",
+            StatCounter::OwnUnclassified => "OWN_ENV_UNKNOWN",
         }
     }
 }

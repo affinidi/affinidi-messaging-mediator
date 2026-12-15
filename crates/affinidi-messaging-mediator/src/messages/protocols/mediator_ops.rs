@@ -105,6 +105,18 @@ pub(crate) async fn consume_stats_show_v0_2(
         }));
     }
     response["totals"]["receivedByPqKem"] = by_kem;
+    // `receivedByEnvelope` counts transit only; the mediator's own traffic
+    // (pickups, Trust Tasks, discovery, pings) is reported here instead.
+    response["ext"] = json!({
+        STATS_EXT_NAMESPACE: {
+            "ownByEnvelope": {
+                "pqHybrid": non_negative(totals.own_pq_hybrid),
+                "classical": non_negative(totals.own_classical),
+                "unencrypted": non_negative(totals.own_unencrypted),
+                "unknown": non_negative(totals.own_unclassified),
+            }
+        }
+    });
     if let Some(pq) = post_quantum_support(state).await {
         response["postQuantum"] = pq;
     }
@@ -112,6 +124,11 @@ pub(crate) async fn consume_stats_show_v0_2(
     serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
         .map_err(serialize_err)
 }
+
+/// The `ext` namespace of `messaging/stats/show` 0.2 members this mediator
+/// adds: `ownByEnvelope`, the messages addressed to the mediator that it acted
+/// on, by envelope protection.
+pub(crate) const STATS_EXT_NAMESPACE: &str = "com.affinidi.mediator";
 
 /// The ML-KEM parameter sets this build can open, as `PqKem` names.
 fn supported_kems() -> &'static [&'static str] {

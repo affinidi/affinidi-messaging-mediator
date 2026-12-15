@@ -173,11 +173,25 @@ async fn stats_show_0_2_counts_arrivals_by_envelope() {
     let after = serde_json::to_value(&after).unwrap();
 
     let count = |v: &Value, class: &str| v["totals"]["receivedByEnvelope"][class].as_u64().unwrap();
-    assert!(
-        count(&after, "classical") > count(&before, "classical"),
-        "the classical message is counted: {before:#} -> {after:#}"
+    // Only the message alice sent bob is transit: the stats requests are
+    // the mediator's own traffic, counted apart under `ext`.
+    assert_eq!(
+        count(&after, "classical"),
+        count(&before, "classical") + 1,
+        "the classical message is counted, and only it: {before:#} -> {after:#}"
     );
     assert_eq!(count(&after, "pqHybrid"), 0, "nothing here is hybrid");
+    let own = |v: &Value| -> u64 {
+        let own = &v["ext"]["com.affinidi.mediator"]["ownByEnvelope"];
+        ["pqHybrid", "classical", "unencrypted", "unknown"]
+            .iter()
+            .map(|c| own[c].as_u64().expect("every class"))
+            .sum()
+    };
+    assert!(
+        own(&after) > own(&before),
+        "the first stats request is the mediator's own traffic: {before:#} -> {after:#}"
+    );
 
     // Whether the build can open hybrid envelopes depends on its
     // `post-quantum` feature; what it says must agree with itself.
