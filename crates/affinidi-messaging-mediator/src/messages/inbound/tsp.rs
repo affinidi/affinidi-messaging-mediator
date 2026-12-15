@@ -144,8 +144,6 @@ pub(crate) async fn handle_inbound_tsp(
         //
         // There is no anonymous TSP case for `local_direct_delivery_allow_anon`
         // to admit: a TSP envelope always names its sender in the clear.
-        classify_by_receiver_key(state, &meta.receiver, &session.session_id).await;
-        crate::monitor::envelope_unopened();
         return deliver_opaque(
             state,
             session,
@@ -682,6 +680,10 @@ pub(super) async fn deliver_opaque(
     ingress: Ingress,
 ) -> Result<InboundMessageResponse, MediatorError> {
     let delivery = authorize_local_delivery(state, session, sender, to_vid, ingress).await?;
+    // Only now, for a recipient the gate admitted: a lookup before it would
+    // let any sender make the mediator resolve a DID of its choosing.
+    classify_by_receiver_key(state, to_vid).await;
+    crate::monitor::envelope_unopened();
 
     // Store in the form the recipient's protocol expects, so a pickup client can
     // recognise and decode it. A TSP message is stored as base64url(qb2) = its
@@ -724,21 +726,52 @@ pub(super) async fn deliver_opaque(
 }
 
 /// Classify the HPKE-sealed TSP frame being handled, addressed to `receiver`,
-/// by the receiver's published encryption key (event 0.4 rule 11) — only
-/// when its length left the KEM open, and only once.
+/// by the encryption key the receiver VID publishes (event 0.4 rule 11) —
+/// only when its length left the KEM open, and only once.
 ///
-/// affinidi-tsp resolves a VID's encryption key from an X25519
-/// `keyAgreement` method only: no multicodec names an `MLKEM768-X25519` key
-/// yet. A VID that resolves therefore publishes an X25519 key and is
-/// classical; one that does not resolve leaves the class unknown, and the
-/// delivery goes on either way.
+/// Both KEMs share one ciphertext code and a receiver splits the ciphertext
+/// by its own key's type, so a VID publishing exactly one TSP encryption key
+/// type says which sealed the message: the `MLKEM768-X25519` hybrid is
+/// post-quantum (ML-KEM-768), X25519 classical. A VID publishing both, or
+/// neither, or one that does not resolve, leaves the class unknown — the
+/// sender chose, and the wire does not say. Delivery goes on either way.
+///
+/// Called only after the delivery gate has admitted `receiver` as a local
+/// recipient, so the DID resolved is an account's own, never one a sender
+/// picked; and bounded by [`RECEIVER_KEY_LOOKUP`], so a slow resolution
+/// costs the class, not the delivery.
 #[cfg(feature = "tsp")]
-async fn classify_by_receiver_key(state: &SharedData, receiver: &str, session_id: &str) {
+async fn classify_by_receiver_key(state: &SharedData, receiver: &str) {
     if !crate::monitor::tsp_awaits_receiver_key() {
         return;
     }
-    let resolved = resolve_tsp_vid(state, receiver, session_id).await.is_ok();
-    crate::monitor::tsp_receiver_key(resolved.then_some(false));
+    let types = tokio::time::timeout(
+        RECEIVER_KEY_LOOKUP,
+        affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
+            .encryption_key_types(receiver),
+    )
+    .await;
+    crate::monitor::tsp_receiver_key(match types {
+        Ok(Ok(types)) => sealed_hybrid(&types),
+        _ => None,
+    });
+}
+
+/// How long classifying an HPKE-sealed TSP message may wait on its
+/// receiver's DID document. A local account's document is normally cached.
+#[cfg(feature = "tsp")]
+const RECEIVER_KEY_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a message HPKE-sealed to a VID publishing `types` used the hybrid
+/// KEM: `None` unless it publishes exactly one TSP encryption key type.
+#[cfg(feature = "tsp")]
+fn sealed_hybrid(types: &[affinidi_tsp::vid::EncryptionKeyType]) -> Option<bool> {
+    use affinidi_tsp::vid::EncryptionKeyType;
+    match types {
+        [EncryptionKeyType::X25519] => Some(false),
+        [EncryptionKeyType::MlKem768X25519] => Some(true),
+        _ => None,
+    }
 }
 
 /// Resolve a DID-based TSP VID to its keys + endpoints.
@@ -833,5 +866,20 @@ mod tsp_tests {
             is_tsp(&decoded),
             "decoded bytes are a recognisable TSP message"
         );
+    }
+}
+
+#[cfg(all(test, feature = "tsp"))]
+mod tests {
+    use super::sealed_hybrid;
+    use affinidi_tsp::vid::EncryptionKeyType::{MlKem768X25519, X25519};
+
+    #[test]
+    fn only_a_single_published_key_type_classifies() {
+        assert_eq!(sealed_hybrid(&[X25519]), Some(false));
+        assert_eq!(sealed_hybrid(&[MlKem768X25519]), Some(true));
+        // The sender chose between them; the wire does not say which.
+        assert_eq!(sealed_hybrid(&[MlKem768X25519, X25519]), None);
+        assert_eq!(sealed_hybrid(&[]), None);
     }
 }

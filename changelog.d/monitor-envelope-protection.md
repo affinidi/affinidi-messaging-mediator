@@ -22,9 +22,13 @@
     `classical` on sight.
     - A layer addressed to the mediator is `classical`, because its key is
       X25519.
-    - Any other HPKE-sealed message is classified by the encryption key the
-      receiver VID publishes. affinidi-tsp reads only X25519 keys from a DID
-      document today, so a receiver that resolves makes it `classical`.
+    - Any other HPKE-sealed message is classified by the encryption key
+      type the receiver VID publishes (affinidi-tsp 0.7.1):
+      - an `MLKEM768-X25519` key (provisional multicodec `0x300000`) makes it
+        `pqHybrid` with ML-KEM-768;
+      - an X25519 key makes it `classical`;
+      - a VID publishing both, or one that does not resolve, leaves it
+        unknown.
   - A frame that cannot be classified carries no class. It is never
     guessed.
 - `messaging/stats/show` 0.2 is served. It adds:
