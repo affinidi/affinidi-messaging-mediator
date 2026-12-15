@@ -1088,24 +1088,53 @@ async fn pqc_report(
     let dids: Vec<String> = named.iter().map(|e| e.did.clone()).collect();
     let (mediator, me, known) =
         tokio::join!(c.mediator_pqc(), c.pqc_of(c.did()), c.pqc_survey(&dids));
+    // The survey resolves at most PQC_SURVEY_MAX; zip keeps the ones it did.
+    let over_cap = named.len() - known.len();
     crate::app::state::PqcReport {
-        mediator: mediator.map_err(|e| e.to_string()),
-        me: me.map_err(|e| e.to_string()),
+        mediator: mediator.map_err(|e| error_text(&e)),
+        me: me.map_err(|e| error_text(&e)),
         known: named
             .into_iter()
             .zip(known)
             .map(|(e, r)| crate::app::state::PqcRow {
                 name: e.name,
                 did: e.did,
-                pqc: r.map_err(|e| e.to_string()),
+                pqc: r.map_err(|e| error_text(&e)),
             })
             .collect(),
         bare: bare.len(),
+        over_cap,
+    }
+}
+
+/// A resolution error as the PQC screen shows it. Its text can carry what a
+/// remote DID host sent back, so control characters are removed (the
+/// terminal buffer drops them too) and it is cut to one short line.
+fn error_text(e: &ConsoleError) -> String {
+    const MAX: usize = 160;
+    let clean: String = e
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() > MAX {
+        format!("{}…", clean.chars().take(MAX).collect::<String>())
+    } else {
+        clean
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resolution_error_is_shown_without_control_characters_and_short() {
+        let hostile = format!("bad\x1b]0;owned\x07{}", "x".repeat(400));
+        let shown = super::error_text(&ConsoleError::Invalid(hostile));
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.chars().count() <= 161, "{}", shown.len());
+        assert!(shown.ends_with('…'));
+    }
+
     use super::*;
 
     #[test]

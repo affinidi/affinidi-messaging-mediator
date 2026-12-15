@@ -148,6 +148,12 @@ pub struct MediatorConsole {
 /// built on: `messaging/stats`, `queue`, `message` and `monitor`.
 pub const OPERATIONS_SINCE: (u64, u64, u64) = (0, 28, 20);
 
+/// Most DIDs [`MediatorConsole::pqc_survey`] resolves in one survey.
+pub const PQC_SURVEY_MAX: usize = 500;
+
+/// Most DID resolutions [`MediatorConsole::pqc_survey`] runs at once.
+pub const PQC_SURVEY_CONCURRENCY: usize = 8;
+
 /// The first mediator release that serves `config/patch`.
 pub const CONFIG_PATCH_SINCE: (u64, u64, u64) = (0, 28, 27);
 
@@ -473,6 +479,12 @@ impl MediatorConsole {
     /// Resolve `did` and read what its document publishes for post-quantum
     /// DIDComm. Bounded by the request timeout. Resolution only: nothing is
     /// sent to the mediator.
+    ///
+    /// did:web, did:webvh and did:scid resolution fetch from the host the DID
+    /// names. The SDK's resolver keeps its default host policy,
+    /// `HostPolicy::PublicOnly` (affinidi-did-resolver-cache-sdk): it
+    /// refuses loopback, private and link-local hosts, whether named directly
+    /// or resolved by DNS. The console never relaxes that.
     pub async fn pqc_of(&self, did: &str) -> Result<crate::pqc::DidPqc> {
         let resolve = self.atm.get_tdk().did_resolver().resolve(did);
         let resolved = tokio::time::timeout(self.request_timeout, resolve)
@@ -494,10 +506,19 @@ impl MediatorConsole {
         })
     }
 
-    /// [`pqc_of`](Self::pqc_of) for each of `dids`, side by side, in the
-    /// order given.
+    /// [`pqc_of`](Self::pqc_of) for the first [`PQC_SURVEY_MAX`] of `dids`, in
+    /// the order given, at most [`PQC_SURVEY_CONCURRENCY`] at a time. The
+    /// result is shorter than `dids` when more were given: the rest are not
+    /// resolved.
     pub async fn pqc_survey(&self, dids: &[String]) -> Vec<Result<crate::pqc::DidPqc>> {
-        futures_util::future::join_all(dids.iter().map(|d| self.pqc_of(d))).await
+        use futures_util::stream::{self, StreamExt};
+        // Owned DIDs: a stream of borrowed ones makes the future fail the
+        // `Send` bound a spawned caller needs (a higher-ranked lifetime).
+        stream::iter(dids.iter().take(PQC_SURVEY_MAX).cloned())
+            .map(|d| async move { self.pqc_of(&d).await })
+            .buffered(PQC_SURVEY_CONCURRENCY)
+            .collect()
+            .await
     }
     /// Whether the connected account administers the mediator or manages
     /// only itself, as the mediator's record of it said at connect time.

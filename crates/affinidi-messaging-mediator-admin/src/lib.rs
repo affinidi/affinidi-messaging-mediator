@@ -46,7 +46,7 @@ pub use affinidi_messaging_core::ConnState;
 pub use console::{
     ACCESS_LIST_UPDATE_MAX_ENTRIES, ACTIVITY_SINCE, CONFIG_PATCH_SINCE, Capabilities,
     ConsoleOptions, InspectedMessage, MUX_ADMIN_SINCE, MUX_REVOKE_MAX_ROUNDS, MediatorConsole,
-    Mode, OPERATIONS_SINCE, STATS_SINCE, Target,
+    Mode, OPERATIONS_SINCE, PQC_SURVEY_CONCURRENCY, PQC_SURVEY_MAX, STATS_SINCE, Target,
 };
 pub use error::{BoxError, ConsoleError, Result, with_deadline};
 pub use grants::{BulkRevokeOutcome, GrantKey, GrantRevokeResult, GrantSelection, revoke_summary};

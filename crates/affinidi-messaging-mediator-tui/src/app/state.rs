@@ -50,6 +50,10 @@ pub struct PqcReport {
     pub known: Vec<PqcRow>,
     /// Address-book entries that give only an account hash: no DID to read.
     pub bare: usize,
+    /// Address-book DIDs past the survey's cap
+    /// ([`PQC_SURVEY_MAX`](affinidi_messaging_mediator_admin::PQC_SURVEY_MAX)),
+    /// not resolved.
+    pub over_cap: usize,
 }
 
 /// One address-book DID on the PQC screen.

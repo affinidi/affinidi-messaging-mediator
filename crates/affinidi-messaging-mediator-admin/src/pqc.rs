@@ -8,6 +8,14 @@
 //! classical DIDComm. Senders prefer ML-KEM-1024 (the CNSA 2.0 parameter set)
 //! over ML-KEM-768 when a recipient publishes both.
 //!
+//! Everything here is **what a document advertises**: the keys it lists
+//! (decoded and checked to be valid ML-KEM public keys) and the profile it
+//! accepts. That is what a sender picks its envelope from, so it says how
+//! messages *will* be encrypted to that DID. It does not show how they
+//! *were*; that needs the mediator to report each message's envelope.
+//! Likewise [`MediatorRelease`] reads the mediator's self-reported version:
+//! advice for an operator, not proof.
+//!
 //! [`DidPqc::assess`] reads one document; [`DidPqc::readiness`] gives the
 //! verdict; [`hybrid_between`] says what a message between two parties would
 //! get; [`MediatorRelease`] says what a mediator release can do. Nothing here

@@ -46,7 +46,7 @@ pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
         Paragraph::new(top)
             .wrap(Wrap { trim: false })
             .block(Block::bordered().title(format!(
-                " Post-quantum readiness{} ",
+                " Post-quantum readiness — as DID documents advertise it, not observed traffic{} ",
                 loaded_ago(s.pqc_loaded)
             ))),
         parts[0],
@@ -123,7 +123,7 @@ fn mediator_lines(m: &MediatorPqc, out: &mut Vec<Line<'static>>) {
     keys.extend(check(&ml_dsa_label(d), !d.ml_dsa.is_empty()));
     out.push(Line::from(keys));
 
-    let mut release = vec![Span::raw("  release  ")];
+    let mut release = vec![Span::raw("  release (as reported)  ")];
     match m.release {
         Some(MediatorRelease {
             hybrid_768,
@@ -243,6 +243,13 @@ fn known_table(f: &mut Frame, area: Rect, s: &mut State, r: &PqcReport) {
     }
     if r.bare > 0 {
         title.push_str(&format!(", {} bare hashes not checked", r.bare));
+    }
+    if r.over_cap > 0 {
+        title.push_str(&format!(
+            ", {} more not checked (limit {})",
+            r.over_cap,
+            affinidi_messaging_mediator_admin::PQC_SURVEY_MAX
+        ));
     }
     title.push(' ');
     if r.known.is_empty() {
@@ -400,6 +407,7 @@ mod tests {
                 },
             ],
             bare: 2,
+            over_cap: 3,
         }
     }
 
@@ -414,6 +422,8 @@ mod tests {
         assert!(shown.contains("1 of 2 DIDs opted in (50%)"), "{shown}");
         assert!(shown.contains("1 unresolved"), "{shown}");
         assert!(shown.contains("2 bare hashes not checked"), "{shown}");
+        assert!(shown.contains("3 more not checked (limit 500)"), "{shown}");
+        assert!(shown.contains("not observed traffic"), "{shown}");
         assert!(shown.contains("key, no accept profile"), "{shown}");
         assert!(shown.contains("hybrid, both layers"), "{shown}");
         assert!(shown.contains("unresolved: not found"), "{shown}");

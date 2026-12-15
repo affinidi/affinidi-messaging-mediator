@@ -15,3 +15,9 @@
 - `mediator-admin`: new `pqc` module (`DidPqc`, `Readiness`,
   `hybrid_between`, `MediatorRelease`, `MediatorPqc`), and
   `MediatorConsole::pqc_of`, `mediator_pqc` and `pqc_survey`.
+  `pqc_survey` resolves at most `PQC_SURVEY_MAX` (500) DIDs,
+  `PQC_SURVEY_CONCURRENCY` (8) at a time. The screen counts the rest as not
+  checked.
+- The screen reports what DID documents advertise and what the mediator says
+  its version is. It does not observe traffic. Resolution keeps the
+  resolver's default public-hosts-only policy.
