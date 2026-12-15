@@ -170,9 +170,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7657f7cc58009f2481a18314c125ec5d3ed6c903a21124128762d73a316292ee"
+checksum = "ab61155491e8dc56609a86e7cd5977512ebcd46e6a8b4d4e8c6171ceb2e208bf"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -1022,6 +1022,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2913,7 +2914,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -3063,9 +3064,9 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2981c2c397d79e8f5a0eba05e7af27cc76f3437c289e5eb57201478482eaab5"
+checksum = "727893ab1f7399b394bdfc942fda09e961dac3b863190ea80d92c3bbe7c4617e"
 dependencies = [
  "affinidi-did-common",
  "didwebvh-rs",
@@ -3076,9 +3077,9 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.10.2"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ace3497b73dbef8b91bf8b10b0069d1cf10fe9c9b71bad0847f79ff709aa936d"
+checksum = "540e4160bb811b53c46f47a4dde91f4a071223e265aecd6ce469146a9703329f"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -4111,6 +4112,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b"
 dependencies = [
  "aead 0.6.1",
+ "aes-gcm",
  "chacha20poly1305",
  "curve25519-dalek",
  "getrandom 0.4.4",
@@ -7085,7 +7087,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -7724,7 +7726,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -8697,9 +8699,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vta-sdk"
-version = "0.110.0"
+version = "0.111.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05ff6e7065ae870898169d26c335a654548d2e53a88a0feceb3394178ffb4a29"
+checksum = "2078913799ac4ca30c0e9034694cf1bf982a6e8edfc322413ebf97b3a62047c5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -8743,9 +8745,9 @@ dependencies = [
 
 [[package]]
 name = "vta-signing"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4f12bd3bc3a7c78fd0894a8186c8b4a2b5f7c0d7734d2085f9162f34d6c0459"
+checksum = "ec62eaa1929a9dd003fb8d7f6743a33516a5f585d616dda90108c137d22fa36e"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -8760,9 +8762,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.30.0"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9ba48e7907b5a2e32ab5e1bb4ca609ae706f2ac60877cb66792bede3865d0a1"
+checksum = "d39c27126ca9cf0b7c84e2a2f131469763e9070453244cc18eb141a5550eaae6"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -8775,9 +8777,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-core"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0937ddae93d3c9aa2213007d971c97d6a37d828b344a710eab2080ec07fac1a5"
+checksum = "2f6505c5b26ad4f800848f47c1bdca1e0cac84786fc6bfba6fdb4877d8c821dc"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -8805,9 +8807,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vta"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06299f18436c77f62a600a1af83774bbe912e9e46f15934615c433064ec57526"
+checksum = "996e006e33d407cfbc2e6ba626c94403421e633e34eba413608c46a3c145542f"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
