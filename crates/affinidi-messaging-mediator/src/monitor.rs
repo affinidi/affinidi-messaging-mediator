@@ -62,7 +62,7 @@
 //! not say whether the payload is sealed.
 //!
 //! Because a forward's inner layer can lower the class, the `received` event
-//! of a hybrid DIDComm envelope is held ([`Arrival`]) until the mediator has
+//! of a hybrid DIDComm envelope is held (`Arrival`) until the mediator has
 //! opened it, and sent before anything is stored or relayed, so the order of
 //! a message's events is unchanged. Every other `received` event is sent at
 //! once, as before. Older subscriptions are served exactly as before: their
@@ -602,7 +602,9 @@ pub(crate) async fn with_arrival<F: std::future::Future>(
     arrival: &Arrival,
     f: F,
 ) -> F::Output {
-    let out = arrival_scope(channel, arrival, f).await;
+    // The handler's future is large; boxed here, the scopes wrapping it
+    // move a pointer, not the future, so a deep handler keeps its stack.
+    let out = arrival_scope(channel, arrival, Box::pin(f)).await;
     count_envelope(state, arrival.envelope()).await;
     out
 }
