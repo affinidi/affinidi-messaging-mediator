@@ -107,7 +107,10 @@ didcomm = [
 ## resolver cache's `ml-dsa` feature resolves them, and does not count the
 ## ML-DSA key against `max_did_size_in_bytes` (1000), which a 1804 to 3552
 ## character ML-DSA `did:key` would otherwise exceed.
-## The mediator's own keys stay Ed25519 / X25519.
+## The mediator's own DID is classical (Ed25519 / X25519) unless it opts in:
+## the setup tool's `ml-kem-1024` key suite, or `mediator-setup --add-ml-kem`
+## for an already-provisioned self-hosted mediator, publishes ML-KEM-1024 and
+## ML-KEM-768 key-agreement keys beside X25519 plus the `pq-hybrid` profile.
 post-quantum = [
   "didcomm",
   "affinidi-messaging-didcomm/post-quantum",
