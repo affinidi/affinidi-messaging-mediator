@@ -5,13 +5,6 @@
 //! mediator's answer as the Trust Task's own JSON (one document per line),
 //! for runbooks and monitoring. Errors go to stderr.
 
-// The console still speaks `messaging/monitor/event` 0.3 and
-// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
-// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
-// Moving to them, with a fallback for older mediators, is the console's
-// own change.
-#![allow(deprecated)]
-
 use affinidi_messaging_mediator_admin::{
     ConsoleError, MediatorConsole, PurgeRequest, account_hash, specs,
 };
@@ -275,7 +268,7 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
         Command::Stats { out } => {
             let s = console.stats().await?;
             print(out, &s, |s| {
-                vec![
+                let mut lines = vec![
                     format!("version {}", s.version.as_str()),
                     format!("uptime_seconds {}", s.uptime_seconds),
                     format!(
@@ -292,7 +285,33 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
                         s.forwarding.queue_length,
                         n(s.forwarding.queue_limit)
                     ),
-                ]
+                ];
+                // From mediator 0.64: arrivals by envelope class, and what it
+                // can open. Absent from an older one, which is not "none".
+                if let Some(c) = &s.totals.received_by_envelope {
+                    lines.push(format!(
+                        "arrived pq_hybrid {} classical {} unencrypted {} unknown {}",
+                        c.pq_hybrid, c.classical, c.unencrypted, c.unknown
+                    ));
+                }
+                if let Some(pq) = &s.post_quantum {
+                    let list = |v: &Option<Vec<_>>| -> String {
+                        let names: Vec<String> = v.iter().flatten().map(|k: &affinidi_messaging_mediator_admin::specs::stats::show::v0_2::PqKem| k.to_string()).collect();
+                        if names.is_empty() {
+                            "none".into()
+                        } else {
+                            names.join(",")
+                        }
+                    };
+                    lines.push(format!(
+                        "post_quantum supported {} kems {} advertised {} accept_profile {}",
+                        pq.supported,
+                        list(&pq.kems),
+                        list(&pq.advertised),
+                        pq.accept_profile.map_or("-".into(), |b| b.to_string())
+                    ));
+                }
+                lines
             });
         }
         Command::Queues {

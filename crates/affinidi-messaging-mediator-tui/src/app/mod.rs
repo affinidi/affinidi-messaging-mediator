@@ -130,8 +130,7 @@ pub enum List {
 #[non_exhaustive]
 pub enum Update {
     /// Mediator-wide statistics, for the Dashboard.
-    #[allow(deprecated)] // stats/show 0.1, which every mediator serves.
-    Stats(Box<Result<specs::stats::show::v0_1::Response, ConsoleError>>),
+    Stats(Box<Result<specs::stats::show::v0_2::Response, ConsoleError>>),
     /// The Account tab's queue status, with its top peers.
     Status(Result<specs::queue::status::v0_1::Response, ConsoleError>),
     /// A page of the queue ranking: the first (replacing what is shown) or,
@@ -203,6 +202,12 @@ pub enum Update {
     Done(Result<String, ConsoleError>),
     /// Something from the live monitor feed.
     Monitor(MonitorUpdate),
+    /// The monitor's feed is open; `reports_envelopes` says whether its
+    /// events carry each arrival's envelope class (a mediator from 0.64).
+    MonitorOpened {
+        /// The feed was opened at `monitor/subscribe` 0.3.
+        reports_envelopes: bool,
+    },
     /// The monitor could not start, or was refused: it stays stopped.
     MonitorFailed(ConsoleError),
     /// The monitor's feed ended or went silent; it resubscribes `after` this.
@@ -849,6 +854,9 @@ impl App {
                 self.refresh_after_change();
             }
             Update::Monitor(u) => self.monitor_update(u),
+            Update::MonitorOpened { reports_envelopes } => {
+                s.monitor.envelopes_reported = Some(reports_envelopes);
+            }
             Update::MonitorFailed(e) => {
                 self.monitor_task = None;
                 s.monitor.running = false;

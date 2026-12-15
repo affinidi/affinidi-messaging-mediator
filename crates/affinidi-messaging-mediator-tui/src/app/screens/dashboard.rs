@@ -1,14 +1,7 @@
 //! The Dashboard: the mediator's statistics, its queue pressure, and the
 //! busiest queues.
 
-// The console still speaks `messaging/monitor/event` 0.3 and
-// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
-// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
-// Moving to them, with a fallback for older mediators, is the console's
-// own change.
-#![allow(deprecated)]
-
-use affinidi_messaging_mediator_admin::specs::stats::show::v0_1::{
+use affinidi_messaging_mediator_admin::specs::stats::show::v0_2::{
     QueueDepth, ResponseForwardingCircuitBreaker,
 };
 use ratatui::Frame;
@@ -62,7 +55,7 @@ impl MuxStats {
 pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(4)])
+        .constraints([Constraint::Length(11), Constraint::Min(4)])
         .split(area);
     let top = Layout::default()
         .direction(Direction::Horizontal)
@@ -152,10 +145,93 @@ fn mediator_lines(stats: Option<&StatsReport>) -> Vec<Line<'static>> {
             ),
         ]),
     ];
+    lines.extend(pq_lines(st));
     // DID multiplexing, when the mediator reports it (counts are for the
     // instance answering).
     if let Some(mux) = MuxStats::of(st) {
         lines.push(Line::from(mux.line()));
+    }
+    lines
+}
+
+/// Post-quantum: what arrived since the mediator began counting, by how it
+/// was protected (the hybrid share is of the classified arrivals only), and
+/// what the mediator can open and its own DID advertises. A mediator that
+/// predates `stats/show` 0.2 reports neither, which is not "none".
+fn pq_lines(st: &StatsReport) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(c) = &st.totals.received_by_envelope {
+        let classified = c.pq_hybrid + c.classical + c.unencrypted;
+        let share = if classified > 0 {
+            format!("{:.0}%", c.pq_hybrid as f64 * 100.0 / classified as f64)
+        } else {
+            "–".into()
+        };
+        let mut text = format!(
+            "arrived pq {share}: hybrid {} classical {} plain {} unknown {}",
+            c.pq_hybrid, c.classical, c.unencrypted, c.unknown
+        );
+        if let Some(k) = &st.totals.received_by_pq_kem {
+            let kems: Vec<String> = [("1024", k.mlkem1024), ("768", k.mlkem768)]
+                .into_iter()
+                .filter_map(|(name, n)| n.filter(|n| *n > 0).map(|n| format!("{name}:{n}")))
+                .collect();
+            if !kems.is_empty() {
+                text.push_str(&format!(" (ml-kem {})", kems.join(" ")));
+            }
+        }
+        let color = if c.pq_hybrid > 0 {
+            Color::Green
+        } else {
+            Color::Reset
+        };
+        lines.push(Line::styled(text, Style::default().fg(color)));
+    }
+    match &st.post_quantum {
+        Some(pq) if pq.supported => {
+            let names =
+                |v: &Option<Vec<_>>| -> String {
+                    let list: Vec<String> = v
+                    .iter()
+                    .flatten()
+                    .map(|k: &affinidi_messaging_mediator_admin::specs::stats::show::v0_2::PqKem| {
+                        k.to_string().replace("mlkem", "")
+                    })
+                    .collect();
+                    if list.is_empty() {
+                        "none".into()
+                    } else {
+                        list.join("/")
+                    }
+                };
+            let accepts = match pq.accept_profile {
+                Some(true) => "accepts hybrid",
+                Some(false) => "no hybrid profile",
+                None => "profile ?",
+            };
+            let advertised = names(&pq.advertised);
+            let color = if advertised != "none" && pq.accept_profile == Some(true) {
+                Color::Green
+            } else {
+                Color::Yellow
+            };
+            lines.push(Line::styled(
+                format!(
+                    "pq opens ml-kem {} · its DID: {advertised}, {accepts}",
+                    names(&pq.kems)
+                ),
+                Style::default().fg(color),
+            ));
+        }
+        Some(_) => lines.push(Line::styled(
+            "pq not built in: opens classical envelopes only",
+            Style::default().fg(Color::Yellow),
+        )),
+        None if st.totals.received_by_envelope.is_none() => lines.push(Line::styled(
+            "pq not reported (mediator < 0.64)",
+            Style::default().fg(Color::DarkGray),
+        )),
+        None => {}
     }
     lines
 }
@@ -185,6 +261,46 @@ mod tests {
             } },
         }))
         .expect("a stats report")
+    }
+
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn pq_lines_show_the_share_of_classified_arrivals_and_support() {
+        let mut v = serde_json::to_value(stats()).unwrap();
+        v["totals"]["receivedByEnvelope"] = serde_json::json!({
+            "pqHybrid": 1, "classical": 3, "unencrypted": 0, "unknown": 6
+        });
+        v["totals"]["receivedByPqKem"] = serde_json::json!({ "mlkem768": 0, "mlkem1024": 1 });
+        v["postQuantum"] = serde_json::json!({
+            "supported": true, "kems": ["mlkem768", "mlkem1024"],
+            "advertised": ["mlkem1024"], "acceptProfile": true
+        });
+        let st: StatsReport = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            text(&pq_lines(&st)),
+            [
+                "arrived pq 25%: hybrid 1 classical 3 plain 0 unknown 6 (ml-kem 1024:1)",
+                "pq opens ml-kem 768/1024 · its DID: 1024, accepts hybrid",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_older_mediator_reports_no_pq_which_is_not_none() {
+        assert_eq!(
+            text(&pq_lines(&stats())),
+            ["pq not reported (mediator < 0.64)"]
+        );
+        let mut v = serde_json::to_value(stats()).unwrap();
+        v["postQuantum"] = serde_json::json!({ "supported": false });
+        let st: StatsReport = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            text(&pq_lines(&st)),
+            ["pq not built in: opens classical envelopes only"]
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use crate::error::{ConsoleError, Result, bounded};
 use crate::grants::{BulkRevokeOutcome, GrantKey, GrantRevokeResult, GrantSelection};
 use crate::identity::Identity;
-use crate::live::{LiveStream, MembershipFilter, MonitorFeed, MonitorFilter};
+use crate::live::{LiveStream, MembershipFilter, MonitorFeed, MonitorFilter, SubscribeVersion};
 use crate::purge::{PurgePlan, PurgeRequest, pinned_to_preview, transit_margin_secs};
 
 /// Which account a call acts on: `None` is the console's own.
@@ -180,6 +180,12 @@ pub const ACTIVITY_SINCE: (u64, u64, u64) = (0, 28, 33);
 /// The first mediator release that serves each account's lifetime counters
 /// (`includeStats` on `account/get` and `account/list`).
 pub const STATS_SINCE: (u64, u64, u64) = (0, 28, 36);
+
+/// The first mediator release that reports how messages were protected on
+/// arrival: `messaging/monitor/subscribe` 0.3 (its events' envelope class)
+/// and `messaging/stats/show` 0.2 (lifetime counts by class, and its
+/// post-quantum support).
+pub const ENVELOPE_REPORTING_SINCE: (u64, u64, u64) = (0, 64, 0);
 
 impl MediatorConsole {
     /// Connect as `identity`, with a private SDK instance and the default
@@ -584,16 +590,49 @@ impl MediatorConsole {
     /// administrator ([`ConsoleError::NotPermitted`] otherwise) and a mediator
     /// that serves the operations tasks ([`ConsoleError::Refused`] with
     /// `protocol.trust_task.unsupported` otherwise).
-    // stats/show 0.1, served by every mediator; 0.2 (sdk 0.55.3) only by 0.64.
-    #[allow(deprecated)]
-    pub async fn stats(&self) -> Result<stats::show::v0_1::Response> {
+    ///
+    /// Asked at 0.2, which adds the received counts by envelope class and the
+    /// mediator's post-quantum support; a mediator that predates it
+    /// ([`ENVELOPE_REPORTING_SINCE`], or one that refuses 0.2 as an
+    /// unsupported type) is asked at 0.1, whose answer reads as 0.2 without
+    /// those members.
+    pub async fn stats(&self) -> Result<stats::show::v0_2::Response> {
         self.require_admin("mediator statistics")?;
         self.require_operations("messaging/stats/show")?;
+        if self.serves_since(ENVELOPE_REPORTING_SINCE) {
+            match self
+                .call(
+                    "messaging/stats/show",
+                    self.atm.trust_tasks().stats_show_v0_2(&self.profile),
+                )
+                .await
+            {
+                Err(e) if e.is_unsupported() => {}
+                other => return other,
+            }
+        }
+        let v0_1 = self.stats_v0_1().await?;
+        serde_json::to_value(&v0_1)
+            .and_then(serde_json::from_value)
+            .map_err(|e| ConsoleError::Unexpected(format!("stats/show 0.1 as 0.2: {e}")))
+    }
+
+    /// `messaging/stats/show` 0.1, for a mediator that predates 0.2.
+    /// Superseded in the SDK, but it is what such a mediator speaks.
+    #[allow(deprecated)]
+    async fn stats_v0_1(&self) -> Result<stats::show::v0_1::Response> {
         self.call(
             "messaging/stats/show",
             self.atm.trust_tasks().stats_show(&self.profile),
         )
         .await
+    }
+
+    /// Whether this mediator reports how messages were protected on arrival
+    /// ([`ENVELOPE_REPORTING_SINCE`]). Open when the version can't be read:
+    /// the monitor and the stats fall back on a refusal.
+    pub fn serves_envelope_reporting(&self) -> bool {
+        self.serves_since(ENVELOPE_REPORTING_SINCE)
     }
 
     /// One page of this mediator's live mux connections (DID
@@ -1126,7 +1165,13 @@ impl MediatorConsole {
                 &self.profile,
                 filter,
                 membership,
-                self.serves_mux_admin(),
+                if self.serves_envelope_reporting() {
+                    SubscribeVersion::V0_3
+                } else if self.serves_mux_admin() {
+                    SubscribeVersion::V0_2
+                } else {
+                    SubscribeVersion::V0_1
+                },
                 self.request_timeout,
             )
             .await

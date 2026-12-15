@@ -20,17 +20,12 @@
 //! reported to each feed as [`MonitorUpdate::Disconnected`] /
 //! [`MonitorUpdate::Reconnected`] (R6.2).
 //!
-//! Feeds subscribe with `messaging/monitor/subscribe` 0.2, which can add mux
-//! membership events, and read every batch as `messaging/monitor/event` 0.3.
-//! A mediator that predates 0.2 is asked at 0.1 instead, for traffic only;
-//! its batches are read as 0.3 too, with no membership in them.
-
-// The console still speaks `messaging/monitor/event` 0.3 and
-// `messaging/stats/show` 0.1, which every mediator since 0.61 serves; sdk
-// 0.55.3 marks them superseded by 0.4 and 0.2, which only 0.64 serves.
-// Moving to them, with a fallback for older mediators, is the console's
-// own change.
-#![allow(deprecated)]
+//! Feeds subscribe with `messaging/monitor/subscribe` 0.3, whose batches
+//! (`messaging/monitor/event` 0.4) say how each message was protected on
+//! arrival and can carry mux membership events. A mediator that predates 0.3
+//! is asked at 0.2 instead, and one that predates 0.2 at 0.1, for traffic
+//! only. Every batch is read as 0.4: an older one simply has no envelope
+//! class (or membership) in it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -42,7 +37,7 @@ use affinidi_messaging_didcomm::message::Message;
 use affinidi_messaging_sdk::errors::ATMError;
 use affinidi_messaging_sdk::messages::compat::UnpackMetadata;
 use affinidi_messaging_sdk::protocols::trust_tasks::{
-    MonitorSubscription, decode_monitor_event_v0_3,
+    MonitorSubscription, decode_monitor_event_v0_4,
 };
 use affinidi_messaging_sdk::tasks::messaging::monitor;
 use affinidi_messaging_sdk::{ATM, profiles::ATMProfile};
@@ -52,16 +47,21 @@ use tokio::task::JoinHandle;
 use crate::error::{ConsoleError, Result, bounded};
 
 /// A monitor filter (DIDs, directions, stages, protocols, channels, message
-/// type prefixes, failures only).
-pub type MonitorFilter = monitor::subscribe::v0_2::MonitorFilter;
+/// type prefixes, failures only, envelope classes).
+pub type MonitorFilter = monitor::subscribe::v0_3::MonitorFilter;
 /// Which mux membership changes a feed reports (DIDs, attached or detached,
 /// grant or attach, wire). An empty filter selects every change the session
 /// may see.
-pub type MembershipFilter = monitor::subscribe::v0_2::MembershipFilter;
+pub type MembershipFilter = monitor::subscribe::v0_3::MembershipFilter;
 /// One observed step in a message's life.
-pub type MonitorEvent = monitor::event::v0_3::MonitorEvent;
+pub type MonitorEvent = monitor::event::v0_4::MonitorEvent;
 /// A member DID attached to or detached from a principal's mux connection.
-pub type MembershipEvent = monitor::event::v0_3::MonitorMembershipEvent;
+pub type MembershipEvent = monitor::event::v0_4::MonitorMembershipEvent;
+/// How a message was protected on arrival (`envelope` on a
+/// [`MonitorEvent`]), as a [`MonitorFilter`]'s `envelopes` names it.
+pub type EnvelopeProtection = monitor::event::v0_4::EnvelopeProtection;
+/// The ML-KEM parameter set of a hybrid post-quantum envelope.
+pub type PqKem = monitor::event::v0_4::PqKem;
 
 /// Lease requested for a monitor subscription; the feed renews well before it
 /// lapses.
@@ -141,16 +141,35 @@ pub(crate) fn link_change(down: &mut bool, state: ConnState) -> Option<MonitorUp
     }
 }
 
-type Payload = monitor::event::v0_3::Payload;
+type Payload = monitor::event::v0_4::Payload;
 
-/// The `monitor/subscribe` version a feed was opened with. Its renewals use
+/// The `monitor/subscribe` version a feed is opened with. Its renewals use
 /// the same one, so its batches keep their shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SubscribeVersion {
-    /// 0.2: traffic and, opted in, mux membership.
-    V0_2,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SubscribeVersion {
     /// 0.1, for a mediator that predates 0.2: traffic only.
     V0_1,
+    /// 0.2: traffic and, opted in, mux membership.
+    V0_2,
+    /// 0.3: as 0.2, and each traffic event's envelope class.
+    V0_3,
+}
+
+impl SubscribeVersion {
+    /// The version to ask a mediator that refused this one as an unsupported
+    /// type, when the feed asks nothing that version cannot give: an
+    /// `envelopes` filter needs 0.3, membership events 0.2.
+    fn fallback(
+        self,
+        filter: &MonitorFilter,
+        membership: Option<&MembershipFilter>,
+    ) -> Option<Self> {
+        match self {
+            SubscribeVersion::V0_3 if filter.envelopes.is_none() => Some(SubscribeVersion::V0_2),
+            SubscribeVersion::V0_2 if membership.is_none() => Some(SubscribeVersion::V0_1),
+            _ => None,
+        }
+    }
 }
 
 /// What the mediator granted, at either version.
@@ -172,30 +191,62 @@ async fn subscribe(
     membership: Option<&MembershipFilter>,
     renew: Option<&str>,
 ) -> std::result::Result<Granted, ATMError> {
-    match version {
-        SubscribeVersion::V0_2 => {
-            let mut request = MonitorSubscription::new()
-                .filter(filter.clone())
-                .lease_seconds(LEASE_SECONDS);
-            if let Some(m) = membership {
-                request = request.membership(m.clone());
-            }
-            if let Some(id) = renew {
-                request = request.renew(id);
-            }
-            let granted = atm
-                .trust_tasks()
-                .monitor_subscribe_with(profile, &request)
-                .await?;
-            Ok(Granted {
-                id: granted.subscription_id.to_string(),
-                expires_at: granted.expires_at.system_time(),
-                filter: granted.filter,
-                membership: granted.membership,
-            })
-        }
-        SubscribeVersion::V0_1 => subscribe_v0_1(atm, profile, filter, renew).await,
+    if version == SubscribeVersion::V0_1 {
+        return subscribe_v0_1(atm, profile, filter, renew).await;
     }
+    // The SDK's request carries 0.2's traffic filter, and 0.3's `envelopes`
+    // beside it.
+    let mut traffic = serde_json::to_value(filter)
+        .map_err(|e| ATMError::MsgSendError(format!("monitor filter: {e}")))?;
+    if let Some(m) = traffic.as_object_mut() {
+        m.remove("envelopes");
+    }
+    let mut request = MonitorSubscription::new()
+        .filter(convert(&traffic)?)
+        .lease_seconds(LEASE_SECONDS);
+    if let Some(m) = membership {
+        request = request.membership(convert(m)?);
+    }
+    if let Some(id) = renew {
+        request = request.renew(id);
+    }
+    if version == SubscribeVersion::V0_3 {
+        if let Some(envelopes) = &filter.envelopes {
+            request = request.envelopes(envelopes.iter().copied());
+        }
+        let granted = atm
+            .trust_tasks()
+            .monitor_subscribe_v0_3(profile, &request)
+            .await?;
+        return Ok(Granted {
+            id: granted.subscription_id.to_string(),
+            expires_at: granted.expires_at.system_time(),
+            filter: granted.filter,
+            membership: granted.membership,
+        });
+    }
+    subscribe_v0_2(atm, profile, &request).await
+}
+
+/// `monitor/subscribe` 0.2, for a mediator that predates 0.3. Superseded in
+/// the SDK, but it is what such a mediator speaks.
+#[allow(deprecated)]
+async fn subscribe_v0_2(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    request: &MonitorSubscription,
+) -> std::result::Result<Granted, ATMError> {
+    let granted = atm
+        .trust_tasks()
+        .monitor_subscribe_with(profile, request)
+        .await?;
+    // 0.2's filters are 0.3's, less `envelopes`.
+    Ok(Granted {
+        id: granted.subscription_id.to_string(),
+        expires_at: granted.expires_at.system_time(),
+        filter: convert(&granted.filter)?,
+        membership: granted.membership.as_ref().map(convert).transpose()?,
+    })
 }
 
 /// `monitor/subscribe` 0.1, for a mediator that predates 0.2. The SDK marks
@@ -208,7 +259,8 @@ async fn subscribe_v0_1(
     filter: &MonitorFilter,
     renew: Option<&str>,
 ) -> std::result::Result<Granted, ATMError> {
-    // 0.2's traffic filter is 0.1's: the same members and shapes.
+    // 0.3's traffic filter less `envelopes` is 0.1's: the same members and
+    // shapes. A filter with `envelopes` never falls back this far.
     let granted = atm
         .trust_tasks()
         .monitor_subscribe(
@@ -285,9 +337,9 @@ impl LiveStream {
                         .await;
                     match next {
                         Ok(Some((message, meta))) => {
-                            // Every batch version reads as 0.3; one from a 0.1
-                            // subscription simply has no membership in it.
-                            let Some(batch) = decode_monitor_event_v0_3(&message) else {
+                            // Every batch version reads as 0.4; an older one
+                            // simply has no envelope class or membership in it.
+                            let Some(batch) = decode_monitor_event_v0_4(&message) else {
                                 // Not a monitor batch. It has left the SDK's
                                 // live cache either way; the mediator keeps
                                 // its stored copy (nothing here deletes it).
@@ -329,10 +381,11 @@ impl LiveStream {
 
     /// Subscribe and return a feed that renews itself.
     ///
-    /// `membership` opts in to mux membership events, which only
-    /// `monitor/subscribe` 0.2 offers. Without it, a mediator that refuses
-    /// 0.2 as an unsupported type is asked again at 0.1; `v0_2` false (its
-    /// version is known to predate 0.2) asks at 0.1 straight away.
+    /// It asks at `version` first, the newest the mediator is known (or
+    /// assumed) to serve. A mediator that refuses it as an unsupported type
+    /// is asked again a version lower, while the feed asks nothing the lower
+    /// version cannot give: `membership` (mux membership events) needs 0.2,
+    /// and an `envelopes` filter 0.3.
     ///
     /// Each subscribe, renewal and the closing unsubscribe waits at most
     /// `timeout` for its answer.
@@ -342,36 +395,26 @@ impl LiveStream {
         profile: &Arc<ATMProfile>,
         filter: MonitorFilter,
         membership: Option<MembershipFilter>,
-        v0_2: bool,
+        mut version: SubscribeVersion,
         timeout: Duration,
     ) -> Result<MonitorFeed> {
-        let mut version = if v0_2 || membership.is_some() {
-            SubscribeVersion::V0_2
-        } else {
-            SubscribeVersion::V0_1
-        };
-        let first = bounded(
-            SUBSCRIBE,
-            timeout,
-            subscribe(atm, profile, version, &filter, membership.as_ref(), None),
-        )
-        .await;
-        let granted = match first {
-            Err(e)
-                if version == SubscribeVersion::V0_2
-                    && membership.is_none()
-                    && e.is_unsupported() =>
-            {
-                version = SubscribeVersion::V0_1;
-                bounded(
-                    SUBSCRIBE,
-                    timeout,
-                    subscribe(atm, profile, version, &filter, None, None),
-                )
-                .await
+        let granted = loop {
+            let attempt = bounded(
+                SUBSCRIBE,
+                timeout,
+                subscribe(atm, profile, version, &filter, membership.as_ref(), None),
+            )
+            .await;
+            match attempt {
+                Err(e) if e.is_unsupported() => {
+                    match version.fallback(&filter, membership.as_ref()) {
+                        Some(lower) => version = lower,
+                        None => return Err(e),
+                    }
+                }
+                other => break other?,
             }
-            other => other,
-        }?;
+        };
         let id = granted.id.clone();
 
         let (batch_tx, batch_rx) = mpsc::channel(FEED_BUFFER);
@@ -433,6 +476,7 @@ impl LiveStream {
             .is_some_and(|rx| matches!(*rx.borrow_and_update(), ConnState::Disconnected));
         Ok(MonitorFeed {
             id,
+            reports_envelopes: version == SubscribeVersion::V0_3,
             filter: granted.filter,
             membership: granted.membership,
             batches: batch_rx,
@@ -517,6 +561,9 @@ fn retry_renewal(
 /// unsubscribes when dropped.
 pub struct MonitorFeed {
     id: String,
+    /// Opened at `monitor/subscribe` 0.3, so its traffic events carry their
+    /// envelope class where the mediator classified them.
+    reports_envelopes: bool,
     filter: MonitorFilter,
     membership: Option<MembershipFilter>,
     batches: mpsc::Receiver<Payload>,
@@ -539,6 +586,15 @@ impl MonitorFeed {
     /// The mediator's id for this subscription, as its subscribe answer gave it.
     pub fn subscription_id(&self) -> &str {
         &self.id
+    }
+
+    /// Whether this feed's traffic events say how each message was protected
+    /// on arrival (`envelope`, and `pq_kem` for a hybrid one). False on a
+    /// mediator that predates `monitor/subscribe` 0.3: there every event's
+    /// `envelope` is `None` because it was never reported, not because the
+    /// message could not be classified.
+    pub fn reports_envelopes(&self) -> bool {
+        self.reports_envelopes
     }
 
     /// The filter in force — narrowed by the mediator to what this session may

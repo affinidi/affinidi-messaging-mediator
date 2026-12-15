@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use super::format::{fit, fit_width, human_bytes, human_secs, label, time_of};
 use super::state::State;
 use super::{App, Update};
-use crate::tally::{ProtocolMix, TrafficTally};
+use crate::tally::{EnvelopeMix, ProtocolMix, TrafficTally};
 
 /// A feed this long without even a heartbeat (the mediator sends one every
 /// 30 s) is taken as gone, the way a mediator restart leaves it, and replaced.
@@ -67,6 +67,9 @@ pub(crate) struct MonitorPane {
     pub retry_at: Option<Instant>,
     /// The feed reported the connection down, and not yet back.
     pub link_down: bool,
+    /// Whether the open feed reports each arrival's envelope class; `None`
+    /// until a feed is open.
+    pub envelopes_reported: Option<bool>,
 }
 
 impl MonitorPane {
@@ -86,6 +89,7 @@ impl MonitorPane {
             page: 0,
             retry_at: None,
             link_down: false,
+            envelopes_reported: None,
         }
     }
 
@@ -155,6 +159,7 @@ impl App {
         let s = &mut self.s;
         // New subscription, new totals.
         s.monitor.tally = TrafficTally::new(Instant::now());
+        s.monitor.envelopes_reported = None;
         let one = match (&s.target, s.tab) {
             (Some(t), super::Tab::Account) => Some(t.clone()),
             _ => None,
@@ -185,7 +190,7 @@ impl App {
     /// `deleted` event no sender, so the console's own polling showed through;
     /// this filter keeps the pane clean on those mediators.
     fn is_own_console_traffic(&self, e: &MonitorEvent) -> bool {
-        use specs::monitor::event::v0_3::TrafficStage;
+        use specs::monitor::event::v0_4::TrafficStage;
         let me = self.s.session.did_hash.as_str();
         let from = e.from.as_deref().map(String::as_str);
         let to = e.to.as_deref().map(String::as_str);
@@ -250,7 +255,7 @@ impl App {
 /// The traffic filter: one account's traffic, or everything this session
 /// may see; failures only when asked.
 fn monitor_filter(did_hash: Option<&str>, failures_only: bool) -> MonitorFilter {
-    use specs::monitor::subscribe::v0_2::Vid;
+    use specs::monitor::subscribe::v0_3::Vid;
     let mut filter = MonitorFilter::default();
     filter.dids = did_hash
         .and_then(|d| d.parse::<Vid>().ok())
@@ -286,25 +291,35 @@ async fn watch(
             opened => opened,
         };
         let reason = match reason {
-            Ok(mut feed) => loop {
-                match tokio::time::timeout(MONITOR_SILENCE, feed.next()).await {
-                    Ok(Some(MonitorUpdate::Ended(reason))) => break reason,
-                    Ok(Some(update)) => {
-                        failures = 0;
-                        if tx.send(Update::Monitor(update)).is_err() {
-                            return;
+            Ok(mut feed) => {
+                // Once per feed, before its first update: an older mediator's
+                // feed reports no class, which is not "unknown".
+                let opened = Update::MonitorOpened {
+                    reports_envelopes: feed.reports_envelopes(),
+                };
+                if tx.send(opened).is_err() {
+                    return;
+                }
+                loop {
+                    match tokio::time::timeout(MONITOR_SILENCE, feed.next()).await {
+                        Ok(Some(MonitorUpdate::Ended(reason))) => break reason,
+                        Ok(Some(update)) => {
+                            failures = 0;
+                            if tx.send(Update::Monitor(update)).is_err() {
+                                return;
+                            }
                         }
-                    }
-                    Ok(None) => break "the feed closed".to_string(),
-                    Err(_) => {
-                        break format!(
-                            "nothing from the mediator for {}s",
-                            MONITOR_SILENCE.as_secs()
-                        );
+                        Ok(None) => break "the feed closed".to_string(),
+                        Err(_) => {
+                            break format!(
+                                "nothing from the mediator for {}s",
+                                MONITOR_SILENCE.as_secs()
+                            );
+                        }
                     }
                 }
                 // Dropping the feed on the way out unsubscribes it.
-            },
+            }
             Err(e) if stops_the_monitor(&e) => {
                 let _ = tx.send(Update::MonitorFailed(e));
                 return;
@@ -373,6 +388,10 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
         Span::styled(
             protocol_mix(&tally.protocols),
             Style::default().fg(Color::Blue),
+        ),
+        Span::styled(
+            envelope_mix(&tally.envelopes, m.envelopes_reported),
+            Style::default().fg(Color::Green),
         ),
         Span::raw(format!(
             "  dropped {}  lost {}{} ",
@@ -503,9 +522,63 @@ fn protocol_mix(mix: &ProtocolMix) -> String {
     format!("  {} ", parts.join(" · "))
 }
 
+/// How what arrived was protected: the hybrid post-quantum share of the
+/// classified arrivals, and the counts behind it. Unclassified arrivals are
+/// shown apart, never counted as classical. A feed from a mediator that does
+/// not report the class says so instead of showing a share of nothing.
+fn envelope_mix(mix: &EnvelopeMix, reported: Option<bool>) -> String {
+    match reported {
+        Some(false) => return "  pq n/a (mediator < 0.64) ".into(),
+        None => return String::new(),
+        Some(true) => {}
+    }
+    let Some(share) = mix.pq_share() else {
+        return if mix.unknown > 0 {
+            format!("  pq ? (unknown {}) ", mix.unknown)
+        } else {
+            String::new()
+        };
+    };
+    let mut parts = vec![format!("pq {share:.0}%")];
+    for (name, n) in [
+        ("pq", mix.pq_hybrid),
+        ("classical", mix.classical),
+        ("plain", mix.unencrypted),
+        ("unknown", mix.unknown),
+    ] {
+        if n > 0 {
+            parts.push(format!("{name} {n}"));
+        }
+    }
+    let kems: Vec<String> = [("1024", mix.mlkem1024), ("768", mix.mlkem768)]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(k, n)| format!("{k}:{n}"))
+        .collect();
+    if !kems.is_empty() {
+        parts.push(format!("ml-kem {}", kems.join(" ")));
+    }
+    format!("  {} ", parts.join(" · "))
+}
+
+/// An event's envelope class as a fixed-width tag, coloured by strength:
+/// blank where the event carries none.
+fn envelope_tag(e: &MonitorEvent) -> Span<'static> {
+    use specs::monitor::event::v0_4::{EnvelopeProtection, PqKem};
+    let (tag, color) = match (e.envelope, e.pq_kem) {
+        (Some(EnvelopeProtection::PqHybrid), Some(PqKem::Mlkem1024)) => ("PQ-1024", Color::Green),
+        (Some(EnvelopeProtection::PqHybrid), Some(PqKem::Mlkem768)) => ("PQ-768", Color::Green),
+        (Some(EnvelopeProtection::PqHybrid), _) => ("PQ", Color::Green),
+        (Some(EnvelopeProtection::Classical), _) => ("classic", Color::Yellow),
+        (Some(EnvelopeProtection::Unencrypted), _) => ("plain", Color::Red),
+        _ => ("", Color::Reset),
+    };
+    Span::styled(format!("{tag:<8}"), Style::default().fg(color))
+}
+
 /// One monitor event as a coloured line.
 pub(crate) fn event_line(e: &MonitorEvent, book: &AddressBook, name_w: usize) -> Line<'static> {
-    use specs::monitor::event::v0_3::{TrafficDirection, TrafficStage};
+    use specs::monitor::event::v0_4::{TrafficDirection, TrafficStage};
     let color = match e.stage {
         TrafficStage::Refused => Color::Red,
         TrafficStage::Delivered => Color::Green,
@@ -519,7 +592,7 @@ pub(crate) fn event_line(e: &MonitorEvent, book: &AddressBook, name_w: usize) ->
         TrafficDirection::Outbound => "◀",
         _ => "·",
     };
-    let who = |v: &Option<specs::monitor::event::v0_3::Vid>| {
+    let who = |v: &Option<specs::monitor::event::v0_4::Vid>| {
         v.as_deref().map_or("·".into(), |h| label(book, h))
     };
     let mut spans = vec![
@@ -537,6 +610,7 @@ pub(crate) fn event_line(e: &MonitorEvent, book: &AddressBook, name_w: usize) ->
             e.protocol.to_string(),
             e.channel.to_string()
         )),
+        envelope_tag(e),
         Span::raw(format!(
             "{} → {} ",
             fit(&who(&e.from), name_w),
@@ -560,7 +634,7 @@ pub(crate) fn membership_line(
     book: &AddressBook,
     name_w: usize,
 ) -> Line<'static> {
-    use specs::monitor::event::v0_3::MembershipChange;
+    use specs::monitor::event::v0_4::MembershipChange;
     let (arrow, color) = match e.change {
         MembershipChange::Attached => ("⊕", Color::Green),
         MembershipChange::Detached => ("⊖", Color::Yellow),
@@ -592,6 +666,58 @@ pub(crate) fn membership_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pq_share_says_unreported_and_unknown_apart_from_classical() {
+        let mut mix = EnvelopeMix::default();
+        assert_eq!(envelope_mix(&mix, None), "", "no feed yet");
+        assert_eq!(
+            envelope_mix(&mix, Some(false)),
+            "  pq n/a (mediator < 0.64) "
+        );
+        assert_eq!(envelope_mix(&mix, Some(true)), "", "nothing arrived");
+        mix.unknown = 2;
+        assert_eq!(envelope_mix(&mix, Some(true)), "  pq ? (unknown 2) ");
+        mix.pq_hybrid = 1;
+        mix.mlkem1024 = 1;
+        mix.classical = 3;
+        assert_eq!(
+            envelope_mix(&mix, Some(true)),
+            "  pq 25% · pq 1 · classical 3 · unknown 2 · ml-kem 1024:1 "
+        );
+    }
+
+    #[test]
+    fn each_event_is_tagged_by_its_envelope_class() {
+        let base = serde_json::json!({
+            "stage": "received", "protocol": "didcomm", "channel": "rest",
+            "direction": "inbound", "occurredAt": "2026-09-21T10:00:00Z",
+        });
+        let tag = |extra: serde_json::Value| {
+            let mut v = base.clone();
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            envelope_tag(&event(v)).content.trim_end().to_string()
+        };
+        assert_eq!(
+            tag(serde_json::json!({ "envelope": "pqHybrid", "pqKem": "mlkem1024" })),
+            "PQ-1024"
+        );
+        assert_eq!(
+            tag(serde_json::json!({ "envelope": "pqHybrid", "pqKem": "mlkem768" })),
+            "PQ-768"
+        );
+        assert_eq!(
+            tag(serde_json::json!({ "envelope": "classical" })),
+            "classic"
+        );
+        assert_eq!(
+            tag(serde_json::json!({ "envelope": "unencrypted" })),
+            "plain"
+        );
+        assert_eq!(tag(serde_json::json!({})), "", "no class, no tag");
+    }
 
     fn event(v: serde_json::Value) -> MonitorEvent {
         serde_json::from_value(v).expect("a monitor event")
