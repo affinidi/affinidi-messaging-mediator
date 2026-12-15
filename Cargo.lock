@@ -486,7 +486,9 @@ dependencies = [
 name = "affinidi-messaging-mediator-admin"
 version = "0.64.0"
 dependencies = [
+ "affinidi-crypto",
  "affinidi-did-common",
+ "affinidi-encoding",
  "affinidi-messaging-core",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-mediator-common",
@@ -496,6 +498,7 @@ dependencies = [
  "affinidi-tdk-common",
  "affinidi-time",
  "async-trait",
+ "futures-util",
  "serde",
  "serde_json",
  "sha256",

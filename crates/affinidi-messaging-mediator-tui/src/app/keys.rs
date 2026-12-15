@@ -39,7 +39,7 @@ impl App {
             KeyCode::Char('?') => self.s.popup = Some(Popup::Help { scroll: 0 }),
             KeyCode::Char('y') => self.copy_selected(),
             KeyCode::Char(']') => self.load_more(),
-            KeyCode::Char(c @ '1'..='8') => {
+            KeyCode::Char(c @ '1'..='9') => {
                 if let Some(tab) = self.s.tabs().get((c as u8 - b'1') as usize) {
                     self.s.tab = *tab;
                     self.refresh();
@@ -337,6 +337,7 @@ impl App {
                 .selected_peer()
                 .or_else(|| Some(s.account_hash().to_string())),
             Tab::Grants => s.grants.selected().map(|g| account_hash(&g.did)),
+            Tab::Pqc => s.selected_pqc().map(|r| account_hash(&r.did)),
             Tab::Audit | Tab::Config | Tab::Mux => None,
         }
     }
@@ -442,6 +443,7 @@ impl App {
                 .grants
                 .selected()
                 .map(|g| ("member DID", g.did.to_string())),
+            Tab::Pqc => s.selected_pqc().map(|r| ("DID", r.did.clone())),
         };
         match picked {
             Some((what, text)) => self.copy_out(what, &text),
@@ -773,6 +775,11 @@ impl App {
                 false,
             ),
             Tab::Grants => (&mut s.grants.table, s.grants.rows.len(), false),
+            Tab::Pqc => (
+                &mut s.pqc_table,
+                s.pqc.as_ref().map_or(0, |r| r.known.len()),
+                false,
+            ),
         };
         if len == 0 {
             return;

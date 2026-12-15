@@ -14,7 +14,7 @@ in another application ([Embedding](#embedding)).
 
 ```text
  mediator-console  ADMIN  ● connected  b48a53fa…1f29 → did:peer:2.Vz6Mkkn…  updated 1s ago
- 1 Dashboard │ 2 Queues │ 3 Account │ 4 Audit │ 5 Accounts │ 6 Config │ 7 Mux │ 8 Grants
+ 1 Dashboard │ 2 Queues │ 3 Account │ 4 Audit │ 5 Accounts │ 6 Config │ 7 Mux │ 8 Grants │ 9 PQC
 ┌ Account 1f22bbf6…b9a1 ─────────────────────┐┌ Traffic — all traffic ● live ───────┐
 │receive: 0 / 200    oldest –                ││22:46:24 ▶ received  didcomm   rest …│
 │   send: 3 / 2000   oldest 4s               ││22:46:24 · stored    didcomm   …     │
@@ -128,6 +128,7 @@ The exit code says what happened, so a script can tell a retry from a fault:
 | `6` | **Config** *(admin)* | The mediator's configuration: key, value, source (`override` when a patch set it) and whether a change applies live or at restart. A **rootAdmin** can change a `limits.*` value (`⏎`) or reset an override (`x`); a patch can tighten a limit, not loosen it past the configuration. |
 | `7` | **Mux** *(admin)* | Live mux connections and the member DIDs each carries. `g` lists the selected connection's stored grants. |
 | `8` | **Grants** *(admin)* | Stored mux grants of a principal or member DID (`/` to look one up): member, principal, state, scope, expiry, the epoch each was signed under, and the member's current epoch. `d` revokes the selected grant — or, with grants marked (`space`, `a`), every marked grant, each on its own — `D` every grant listed, `E` advances the member's epoch (voiding every grant it gave). Each asks for confirmation first; a bulk revocation then lists every grant it did not revoke, and why. Needs mediator 0.52.0. |
+| `9` | **PQC** | **Post-quantum readiness**, read from DID documents ([below](#post-quantum-readiness)): the mediator's DID and release, your own DID, and every DID in the address book. |
 
 **Quota bars** shade smoothly from green through amber to red along the bar,
 so how full a queue is shows as colour at its leading edge. They use 24-bit
@@ -196,6 +197,43 @@ traffic monitor.
   `~/.config/mediator-console/address-book.json` (or under
   `$XDG_CONFIG_HOME`), shared by every console front end. You can edit it by
   hand. `--address-book <file>` points the console at another one.
+
+## Post-quantum readiness
+
+Hybrid post-quantum DIDComm is opt-in per DID. A DID can receive hybrid
+envelopes (`ECDH-ES+MLKEM768/1024+A256KW` / `ECDH-1PU+…`) when its DID document
+lists an ML-KEM key under `keyAgreement` (beside an X25519 key) **and** a
+`DIDCommMessaging` service accepts `didcomm/v2;env=pq-hybrid`. Authcrypt is
+hybrid only when both parties opt in. Senders use ML-KEM-1024 (the CNSA 2.0
+parameter set) when the recipient publishes it, and ML-KEM-768 otherwise.
+
+The **PQC** screen (`9`, also in self-service mode) reads DID documents
+through the console's resolver. It sends nothing to the mediator:
+
+- **Mediator.** Shows which ML-KEM keys the mediator's DID publishes, whether
+  it has the accept profile and an ML-DSA signing key, and what its release
+  can open:
+  - ML-KEM-768 hybrid from 0.61;
+  - hybrid over REST `/inbound` from 0.63;
+  - ML-KEM-1024 from 0.64.
+
+  Two mismatches are flagged: a DID that advertises a key its release can't
+  open, and a release that could take part but a DID that doesn't opt in.
+  The mediator doesn't report whether it was built with the `post-quantum`
+  feature (on by default).
+- **You.** Shows your own DID's readiness, and whether your messages to the
+  mediator are hybrid.
+- **Address book.** Lists every DID in the book: its ML-KEM keys, accept
+  profile, ML-DSA keys, a verdict, and what a message routed to it through
+  the mediator gets. That message has two layers: the forward to the
+  mediator, and the message inside it. The title gives the share that has
+  opted in. The selected row's next step shows under the table.
+
+  The mediator knows accounts only by hash, so an account is checked only
+  when the book holds its DID ([Names for accounts](#names-for-accounts)).
+  Entries holding only a bare hash are counted but not checked.
+
+The screen reloads every five minutes, or on `r`.
 
 ## Deleting and purging
 
