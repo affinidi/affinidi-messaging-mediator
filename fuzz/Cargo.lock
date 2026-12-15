@@ -164,9 +164,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a6e9d39af0475026cb54f3e5c5de2a7a592c38c717b74397b7c90c231a71fb2"
+checksum = "ab61155491e8dc56609a86e7cd5977512ebcd46e6a8b4d4e8c6171ceb2e208bf"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-common"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "aes-gcm",
  "affinidi-messaging-mediator-config",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-config"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-mediator-types",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-test-mediator"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -1822,9 +1822,9 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2981c2c397d79e8f5a0eba05e7af27cc76f3437c289e5eb57201478482eaab5"
+checksum = "727893ab1f7399b394bdfc942fda09e961dac3b863190ea80d92c3bbe7c4617e"
 dependencies = [
  "affinidi-did-common",
  "didwebvh-rs",
@@ -1835,9 +1835,9 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.10.2"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ace3497b73dbef8b91bf8b10b0069d1cf10fe9c9b71bad0847f79ff709aa936d"
+checksum = "540e4160bb811b53c46f47a4dde91f4a071223e265aecd6ce469146a9703329f"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
