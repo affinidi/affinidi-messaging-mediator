@@ -28,3 +28,10 @@
   are classical only). Opaque pass-through to local accounts is unaffected. No
   posture is `pq` unless its DID declares it with the full suite; a VTA
   refuses to set `pq` today.
+
+### Fixed — the console reports a post-quantum key that does not decode
+
+`DidPqc` lists the DID's keys whose public key does not decode
+(`undecodable_keys`), and `MediatorPqc::issues` reports each one first as
+`MediatorIssue::UndecodableKey`. A corrupted or tampered key used to read as
+"no key", so the DID looked classical rather than broken.

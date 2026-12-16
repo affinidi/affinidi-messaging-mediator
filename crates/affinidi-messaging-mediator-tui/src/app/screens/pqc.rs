@@ -175,6 +175,10 @@ fn mediator_lines(m: &MediatorPqc, out: &mut Vec<Line<'static>>) {
     }
     for issue in issues {
         let (text, color) = match issue {
+            MediatorIssue::UndecodableKey(kid) => (
+                format!("✗ its DID publishes key {kid}, which does not decode: check the document"),
+                BAD,
+            ),
             MediatorIssue::ReleaseTooOld(set) => (
                 format!("✗ its DID advertises {set} but this release can't open it: upgrade the mediator"),
                 BAD,
