@@ -6,9 +6,34 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.66.0 (2026-12-16)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Changed — didwebvh-rs 0.11 and vta-sdk 0.111
+
+Moves to didwebvh-rs 0.11 (with affinidi-did-resolver-cache-sdk 0.11.3) and
+vta-sdk 0.111, which is built on it. did:webvh resolution now refuses a log
+whose `parameters.method` is unknown (it was read as `did:webvh:1.0`) and
+verifies every proof of a proof set. The lockfile takes vta-signing 0.3.1,
+which vta-sdk 0.111 needs.
+
+### Fixed — `affinidi-messaging-mediator-admin` requires `affinidi-messaging-sdk` 0.55.3
+
+- The admin crate decodes `monitor/event` 0.4 with `decode_monitor_event_v0_4`,
+  added in `affinidi-messaging-sdk` 0.55.3, but required only 0.55.2, so a
+  consumer whose lockfile held 0.55.2 (pnm's messaging console) failed to
+  compile it. The workspace requirement is now 0.55.3.
+
+### Fixed — The console's traffic pane shows the post-quantum share, and the PQC tab its full status
+
+- The live traffic pane's title carried the rate, the protocol mix, the
+  post-quantum mix and the drop counts on one line, wider than the pane, so
+  the post-quantum share was what got cut off. The mix now sits on the
+  pane's bottom edge, protection first. Each count appears once, with its
+  share beside it: `pq 1 (25%) · classical 3`, `tsp 4 (14%) · didcomm 25`.
+- The PQC tab's status column fits its longest verdict
+  (`classical (method can't opt in)` was cut at 24 characters), and the
+  build line says published builds include `post-quantum` instead of only
+  that the mediator does not report it.
 
 ## 0.65.0 (release/0.65)
 
