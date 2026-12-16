@@ -7,7 +7,8 @@
 //! DID; entries that give a bare hash are counted, not checked.
 
 use affinidi_messaging_mediator_admin::pqc::{
-    DidPqc, KemSet, MediatorIssue, MediatorPqc, MediatorRelease, Readiness, hybrid_between,
+    CryptoPosture, DidPqc, KemSet, MediatorIssue, MediatorPqc, MediatorRelease, Readiness,
+    hybrid_between,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -63,6 +64,23 @@ pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
         Paragraph::new(Line::styled(advice, Style::default().fg(DIM))),
         parts[2],
     );
+}
+
+/// The mediator's TSP posture: what its DID declares, as capped by what it
+/// publishes, and the two keys a hybrid peer's TSP uses.
+fn tsp_line(d: &DidPqc) -> Line<'static> {
+    let (label, colour) = match d.posture {
+        Some(p @ (CryptoPosture::Hybrid | CryptoPosture::Pq)) => (p.as_str().to_string(), OK),
+        Some(p) => (p.as_str().to_string(), DIM),
+        None => ("unknown".to_string(), WARN),
+    };
+    let mut spans = vec![
+        Span::raw("  TSP      posture "),
+        Span::styled(format!("{label}  "), Style::default().fg(colour)),
+    ];
+    spans.extend(check("MLKEM768-X25519", d.tsp_hybrid_key));
+    spans.extend(check("ML-DSA-65 signing", d.tsp_ml_dsa_65));
+    Line::from(spans)
 }
 
 /// The mediator and this console's own DID.
@@ -122,6 +140,7 @@ fn mediator_lines(m: &MediatorPqc, out: &mut Vec<Line<'static>>) {
     keys.extend(check("accepts pq-hybrid", d.accepts_hybrid));
     keys.extend(check(&ml_dsa_label(d), !d.ml_dsa.is_empty()));
     out.push(Line::from(keys));
+    out.push(tsp_line(d));
 
     let mut release = vec![Span::raw("  release (as reported)  ")];
     match m.release {
@@ -393,7 +412,31 @@ mod tests {
             accepts_hybrid: profile,
             classical_key_agreement: true,
             ml_dsa: vec![],
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_tsp_line_shows_the_posture_and_keys() {
+        let mut d = did("mediator", true, true);
+        d.posture = Some(CryptoPosture::Hybrid);
+        d.tsp_hybrid_key = true;
+        d.tsp_ml_dsa_65 = true;
+        let text: String = tsp_line(&d)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(text.contains("posture hybrid"), "{text}");
+        assert!(text.contains("✓ MLKEM768-X25519"), "{text}");
+        assert!(text.contains("✓ ML-DSA-65 signing"), "{text}");
+        let classical: String = tsp_line(&did("mediator", false, false))
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(classical.contains("posture unknown"), "{classical}");
+        assert!(classical.contains("✗ MLKEM768-X25519"), "{classical}");
     }
 
     fn report(mediator_ready: bool) -> PqcReport {
