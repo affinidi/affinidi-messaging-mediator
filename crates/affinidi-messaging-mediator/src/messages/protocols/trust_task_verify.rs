@@ -679,9 +679,14 @@ mod tests {
     fn ml_dsa_65_is_an_allowed_suite_only_in_a_post_quantum_build() {
         let suites = allowed_suites();
         assert!(suites.contains(&CryptoSuite::EddsaJcs2022));
+        // The variant itself exists only when data-integrity's post-quantum
+        // feature is on, which this crate's `post-quantum` turns on.
+        #[cfg(feature = "post-quantum")]
+        assert!(suites.contains(&CryptoSuite::MlDsa65Jcs2024));
+        #[cfg(not(feature = "post-quantum"))]
         assert_eq!(
-            suites.contains(&CryptoSuite::MlDsa65Jcs2024),
-            cfg!(feature = "post-quantum")
+            suites,
+            vec![CryptoSuite::EddsaJcs2022, CryptoSuite::EddsaRdfc2022]
         );
     }
 
