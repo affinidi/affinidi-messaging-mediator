@@ -52,17 +52,17 @@ affinidi-messaging-core = "0.1.15"
 affinidi-messaging-didcomm = "0.17.3"
 affinidi-messaging-didcomm-v1 = "0.4.0"
 affinidi-messaging-mediator-types = "0.2.0"
-affinidi-messaging-sdk = "0.55.3"
+affinidi-messaging-sdk = "0.57"
 affinidi-secrets-resolver = "0.7.5"
-affinidi-tdk = { version = "0.55.0", default-features = false }
-affinidi-tdk-common = "0.10"
+affinidi-tdk = { version = "0.59.0", default-features = false }
+affinidi-tdk-common = "0.11"
 # RFC 3339 timestamps over std time types: the date-time type trust-tasks-rs
 # 0.46 generates (`Rfc3339Timestamp`) and the clock it is read against.
 affinidi-time = "0.1.1"
 affinidi-tsp = "0.7.3"
 didwebvh-rs = "0.11"
-trust-tasks-proof = { version = "0.48.0", default-features = false }
-trust-tasks-rs = { version = "0.46.0", default-features = false }
+trust-tasks-proof = { version = "0.49.0", default-features = false }
+trust-tasks-rs = { version = "0.47.0", default-features = false }
 # affinidi-messaging-sdk 0.55 and this workspace are on the affinidi-tdk 0.55
 # generation, the chrono-free one. The mediator's task types come from the SDK,
 # so trust-tasks must move in step with it: SDK 0.55.1 is on trust-tasks-rs 0.46,
@@ -188,3 +188,4 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 uninlined_format_args = "warn"
 
+# DO NOT PUSH: the unreleased vta-sdk 0.112 (VTI main).
