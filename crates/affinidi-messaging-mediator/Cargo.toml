@@ -123,6 +123,8 @@ post-quantum = [
   # TSP: the mediator's own ML-DSA-65 and MLKEM768-X25519 keys, and a peer's.
   "affinidi-secrets-resolver/mlkem768-x25519",
   "affinidi-tsp?/pq",
+  # Trust Task proof sets: an `mldsa65-jcs-2024` member, signed and verified.
+  "trust-tasks-proof?/ml-dsa",
 ]
 
 ## DIDComm v1 (Aries RFC 0019) — additive alongside DIDComm v2.1, and requires
