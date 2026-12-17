@@ -181,6 +181,10 @@ pub const ACTIVITY_SINCE: (u64, u64, u64) = (0, 28, 33);
 /// (`includeStats` on `account/get` and `account/list`).
 pub const STATS_SINCE: (u64, u64, u64) = (0, 28, 36);
 
+/// The first mediator release that serves `messaging/account` 0.3: each
+/// account's `requirePq` opt-in (refuse classical or unencrypted messages).
+pub const ACCOUNT_REQUIRE_PQ_SINCE: (u64, u64, u64) = (0, 67, 0);
+
 /// The first mediator release that reports how messages were protected on
 /// arrival: `messaging/monitor/subscribe` 0.3 (its events' envelope class)
 /// and `messaging/stats/show` 0.2 (lifetime counts by class, and its
@@ -865,6 +869,87 @@ impl MediatorConsole {
             ),
         )
         .await
+    }
+
+    /// Whether this mediator serves each account's `requirePq`
+    /// (`messaging/account` 0.3). Closed when the version can't be read: a
+    /// mediator that predates 0.3 refuses it over DIDComm and never answers it
+    /// over TSP, so asking blind could hang the view.
+    pub fn serves_require_pq(&self) -> bool {
+        self.mediator_version
+            .as_deref()
+            .and_then(parse_version)
+            .is_some_and(|v| v >= ACCOUNT_REQUIRE_PQ_SINCE)
+    }
+
+    /// Whether `target` (the console's own account when `None`) refuses
+    /// classical or unencrypted messages: `Some` from `messaging/account/get`
+    /// 0.3, `None` when this mediator doesn't serve 0.3
+    /// ([`serves_require_pq`](Self::serves_require_pq)). Another account needs
+    /// an administrator.
+    pub async fn require_pq_of(&self, target: Target) -> Result<Option<bool>> {
+        self.require_target(&target, "another account")?;
+        if !self.serves_require_pq() {
+            return Ok(None);
+        }
+        let account = self
+            .call(
+                "messaging/account/get",
+                self.atm
+                    .trust_tasks()
+                    .account_get_v0_3(&self.profile, target),
+            )
+            .await?;
+        Ok(Some(account.require_pq.unwrap_or(false)))
+    }
+
+    /// One page of every account with its `requirePq`, from
+    /// `messaging/account/list` 0.3; `None` when this mediator doesn't serve
+    /// 0.3, so the caller keeps its 0.2 view.
+    pub async fn accounts_require_pq(
+        &self,
+        cursor: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Option<Vec<(String, bool)>>> {
+        self.require_admin("the account list")?;
+        if !self.serves_require_pq() {
+            return Ok(None);
+        }
+        let page = self
+            .call(
+                "messaging/account/list",
+                self.atm
+                    .trust_tasks()
+                    .account_list_v0_3(&self.profile, cursor, limit, None),
+            )
+            .await?;
+        Ok(Some(
+            page.accounts
+                .iter()
+                .map(|a| (a.did.to_string(), a.require_pq.unwrap_or(false)))
+                .collect(),
+        ))
+    }
+
+    /// Turn `target`'s `requirePq` on or off (`messaging/account/update` 0.3).
+    /// An account may always set its own; another account needs an
+    /// administrator. Refused locally when this mediator doesn't serve 0.3.
+    pub async fn set_require_pq(&self, target: Target, require_pq: bool) -> Result<bool> {
+        self.require_target(&target, "another account")?;
+        if !self.serves_require_pq() {
+            return Err(ConsoleError::Invalid(
+                "this mediator does not serve requirePq (messaging/account 0.3); upgrade it".into(),
+            ));
+        }
+        let account = self
+            .call(
+                "messaging/account/update",
+                self.atm
+                    .trust_tasks()
+                    .account_set_require_pq(&self.profile, target, require_pq),
+            )
+            .await?;
+        Ok(account.require_pq.unwrap_or(false))
     }
 
     /// The ACL of each of `did_hashes` (`messaging/acl/get`), and the ones
