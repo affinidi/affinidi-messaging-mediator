@@ -401,8 +401,23 @@ pub(crate) fn signing_key_resolver(client: DIDCacheClient) -> CachedDidResolver 
     CachedDidResolver::new(Arc::new(client))
 }
 
-/// The proof verifier: `eddsa` suites only, over keys the issuer's DID
-/// document lists under `authentication` or `assertionMethod`.
+/// The suites a request's proof, or each member of its proof set, may use:
+/// `eddsa`, and with `post-quantum` `mldsa65-jcs-2024` too, so a client's
+/// Ed25519 + ML-DSA-65 proof set verifies. A set is all or nothing (Trust Tasks
+/// §4.7.4): a member in a suite outside this list fails the whole document.
+pub(crate) fn allowed_suites() -> Vec<CryptoSuite> {
+    #[allow(unused_mut)]
+    let mut suites = vec![CryptoSuite::EddsaJcs2022, CryptoSuite::EddsaRdfc2022];
+    #[cfg(feature = "post-quantum")]
+    suites.push(CryptoSuite::MlDsa65Jcs2024);
+    suites
+}
+
+/// The proof verifier: the [`allowed_suites`], over keys the issuer's DID
+/// document lists under `authentication` or `assertionMethod`. A `proof` that
+/// is a set is verified member by member, all or nothing; a single Ed25519
+/// proof from a classical signer is accepted as before. The published-algorithm
+/// rule stays off: no spec the mediator serves requires it of its clients.
 ///
 /// It verifies the document **as received** (`verify_raw`), not a
 /// re-serialised `TrustTask`: a round trip can normalise `issuedAt` (`+00:00`
@@ -411,10 +426,8 @@ pub(crate) fn signing_key_resolver(client: DIDCacheClient) -> CachedDidResolver 
 /// verification method to the in-band `issuer` (§4.7/§4.8), and the resolver
 /// refuses a key listed only under `keyAgreement`.
 pub(crate) fn proof_verifier(resolver: DIDCacheClient) -> Verifier {
-    Verifier::with_resolver(Arc::new(signing_key_resolver(resolver))).with_options(
-        VerifyOptions::new()
-            .with_allowed_suites(vec![CryptoSuite::EddsaJcs2022, CryptoSuite::EddsaRdfc2022]),
-    )
+    Verifier::with_resolver(Arc::new(signing_key_resolver(resolver)))
+        .with_options(VerifyOptions::new().with_allowed_suites(allowed_suites()))
 }
 
 #[cfg(test)]
@@ -601,6 +614,80 @@ mod tests {
         .await;
         let result = run(doc, &did).await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// A request whose `proof` is a set (Trust Tasks §4.7.4) verifies when
+    /// every member does.
+    #[tokio::test]
+    async fn a_proof_set_whose_members_all_verify_is_accepted() {
+        let (did, secret) = did_key();
+        let signers: [&dyn trust_tasks_proof::affinidi::AffinidiSigner; 2] = [&secret, &secret];
+        let doc = trust_tasks_proof::affinidi::sign_trust_task_set(
+            &doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &signers,
+            SignOptions::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(doc["proof"].as_array().map(Vec::len), Some(2));
+        let result = run(doc, &did).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// All or nothing: one member that fails refuses the document, even when
+    /// the other verifies.
+    #[tokio::test]
+    async fn a_proof_set_with_one_bad_member_is_proof_invalid() {
+        let (did, secret) = did_key();
+        let signers: [&dyn trust_tasks_proof::affinidi::AffinidiSigner; 2] = [&secret, &secret];
+        let mut doc = trust_tasks_proof::affinidi::sign_trust_task_set(
+            &doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &signers,
+            SignOptions::new(),
+        )
+        .await
+        .unwrap();
+        let good = doc["proof"][0]["proofValue"].as_str().unwrap().to_string();
+        let bad = doc["proof"][1]["proofValue"]
+            .as_str()
+            .unwrap()
+            .replacen('z', "z1", 1);
+        assert_ne!(good, bad);
+        doc["proof"][1]["proofValue"] = Value::String(bad);
+        let result = run(doc, &did).await;
+        assert!(
+            matches!(result, Err(Rejection::ProofInvalid(_))),
+            "{result:?}"
+        );
+    }
+
+    /// An empty set is malformed, never an absent proof: it fails to parse,
+    /// so the request is refused before any check runs.
+    #[tokio::test]
+    async fn an_empty_proof_set_does_not_parse() {
+        let (did, secret) = did_key();
+        let mut doc = signed(
+            doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &secret,
+        )
+        .await;
+        doc["proof"] = Value::Array(vec![]);
+        assert!(serde_json::from_value::<TrustTask<Value>>(doc).is_err());
+    }
+
+    #[test]
+    fn ml_dsa_65_is_an_allowed_suite_only_in_a_post_quantum_build() {
+        let suites = allowed_suites();
+        assert!(suites.contains(&CryptoSuite::EddsaJcs2022));
+        // The variant itself exists only when data-integrity's post-quantum
+        // feature is on, which this crate's `post-quantum` turns on.
+        #[cfg(feature = "post-quantum")]
+        assert!(suites.contains(&CryptoSuite::MlDsa65Jcs2024));
+        #[cfg(not(feature = "post-quantum"))]
+        assert_eq!(
+            suites,
+            vec![CryptoSuite::EddsaJcs2022, CryptoSuite::EddsaRdfc2022]
+        );
     }
 
     #[tokio::test]

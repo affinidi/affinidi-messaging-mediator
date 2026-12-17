@@ -292,6 +292,22 @@ pub(crate) fn classify_frame(frame: &[u8], protocol: Protocol) -> Option<Protect
     }
 }
 
+/// Classify a TSP message a local account will receive (`messaging/account/update`
+/// 0.3 `requirePq`): a DIDComm JSON inner by its envelope, else by its TSP
+/// payload code. `Err(())` when it is HPKE-sealed and long enough for either
+/// KEM, so only the receiver's published key type can classify it.
+#[cfg(feature = "tsp")]
+pub(crate) fn classify_tsp_stored(bytes: &[u8]) -> Result<Option<Protection>, ()> {
+    if bytes.trim_ascii_start().first() == Some(&b'{') {
+        return Ok(classify_didcomm(bytes));
+    }
+    match classify_tsp(bytes) {
+        Some(TspPayload::Known(class)) => Ok(Some(class)),
+        Some(TspPayload::Hpke) => Err(()),
+        None => Ok(None),
+    }
+}
+
 /// What a TSP frame's payload field says about its protection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "tsp"), allow(dead_code))]

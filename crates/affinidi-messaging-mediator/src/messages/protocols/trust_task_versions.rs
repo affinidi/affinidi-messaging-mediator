@@ -23,6 +23,14 @@
 //! | `audit/list` | `limit` → `pageSize` | `cursor` → `nextCursor`; `truncated` removed |
 //! | `messaging/message/status` | — | `statuses[].at` → `reachedAt` |
 //!
+//! `messaging/account/{get,list,add,update}` 0.3 are served the same way,
+//! by the same 0.1 handlers. On top of the 0.2 rewrite, a 0.3 request is
+//! first checked against its own generated `Payload` (list 0.3 bounds its
+//! cursor), and its `requirePq` (add, update) is taken off the request and
+//! handed to the handler beside it ([`NewerVersion::take_require_pq`]); every
+//! account the reply returns gains its stored `requirePq`
+//! ([`NewerVersion::to_newer_response`]).
+//!
 //! `messaging/monitor/event` is pushed, not served: at 0.2 to a subscription
 //! opened with subscribe 0.1, at 0.3 to one opened with subscribe 0.2, and at
 //! 0.4 to one opened with subscribe 0.3 (see `crate::monitor`).
@@ -31,6 +39,9 @@
 //! (`ServedTask::MonitorSubscribeV0_2`, `ServedTask::MonitorSubscribeV0_3`),
 //! not through this rewrite; so is `messaging/stats/show` 0.2
 //! (`ServedTask::StatsShowV0_2`), whose response gains members.
+
+// The 0.2 account types are deprecated by their 0.3; both are served.
+#![allow(deprecated)]
 
 use std::str::FromStr;
 
@@ -51,10 +62,18 @@ pub(crate) enum NewerVersion {
     AccountUpdate,
     AuditList,
     MessageStatus,
+    /// `messaging/account/get` 0.3.
+    AccountGetV0_3,
+    /// `messaging/account/list` 0.3.
+    AccountListV0_3,
+    /// `messaging/account/add` 0.3.
+    AccountAddV0_3,
+    /// `messaging/account/update` 0.3.
+    AccountUpdateV0_3,
 }
 
 impl NewerVersion {
-    /// Every task served at 0.2.
+    /// Every task served at a version newer than its handler's.
     pub(crate) const ALL: &'static [NewerVersion] = &[
         NewerVersion::Ping,
         NewerVersion::AccountGet,
@@ -63,9 +82,57 @@ impl NewerVersion {
         NewerVersion::AccountUpdate,
         NewerVersion::AuditList,
         NewerVersion::MessageStatus,
+        NewerVersion::AccountGetV0_3,
+        NewerVersion::AccountListV0_3,
+        NewerVersion::AccountAddV0_3,
+        NewerVersion::AccountUpdateV0_3,
     ];
 
-    /// The 0.2 request type URI.
+    /// Whether this version's account view carries `requirePq` (0.3).
+    pub(crate) fn reports_require_pq(self) -> bool {
+        matches!(
+            self,
+            NewerVersion::AccountGetV0_3
+                | NewerVersion::AccountListV0_3
+                | NewerVersion::AccountAddV0_3
+                | NewerVersion::AccountUpdateV0_3
+        )
+    }
+
+    /// Check a 0.3 request against its own generated `Payload`, and take its
+    /// `requirePq` off it (add and update), so the 0.1 handler is given a
+    /// request it can parse. `Err` names what the 0.3 schema refused.
+    pub(crate) fn take_require_pq(
+        self,
+        doc: &mut TrustTask<Value>,
+    ) -> Result<Option<bool>, String> {
+        fn check<P: serde::de::DeserializeOwned>(payload: &Value) -> Result<P, String> {
+            serde_json::from_value::<P>(payload.clone()).map_err(|e| e.to_string())
+        }
+        let require_pq = match self {
+            NewerVersion::AccountGetV0_3 => {
+                check::<account::get::v0_3::Payload>(&doc.payload)?;
+                None
+            }
+            NewerVersion::AccountListV0_3 => {
+                check::<account::list::v0_3::Payload>(&doc.payload)?;
+                None
+            }
+            NewerVersion::AccountAddV0_3 => {
+                check::<account::add::v0_3::Payload>(&doc.payload)?.require_pq
+            }
+            NewerVersion::AccountUpdateV0_3 => {
+                check::<account::update::v0_3::Payload>(&doc.payload)?.require_pq
+            }
+            _ => return Ok(None),
+        };
+        if let Some(payload) = doc.payload.as_object_mut() {
+            payload.remove("requirePq");
+        }
+        Ok(require_pq)
+    }
+
+    /// The newer request type URI.
     pub(crate) fn type_uri(self) -> TypeUri {
         match self {
             NewerVersion::Ping => uri::<ping::v0_2::Payload>(),
@@ -75,10 +142,14 @@ impl NewerVersion {
             NewerVersion::AccountUpdate => uri::<account::update::v0_2::Payload>(),
             NewerVersion::AuditList => uri::<audit::list::v0_2::Payload>(),
             NewerVersion::MessageStatus => uri::<message::status::v0_2::Payload>(),
+            NewerVersion::AccountGetV0_3 => uri::<account::get::v0_3::Payload>(),
+            NewerVersion::AccountListV0_3 => uri::<account::list::v0_3::Payload>(),
+            NewerVersion::AccountAddV0_3 => uri::<account::add::v0_3::Payload>(),
+            NewerVersion::AccountUpdateV0_3 => uri::<account::update::v0_3::Payload>(),
         }
     }
 
-    /// The 0.2 spec's presence rules (proof, `issuedAt`, recipient).
+    /// The newer spec's presence rules (proof, `issuedAt`, recipient).
     pub(crate) fn spec_policy(self) -> SpecPolicy {
         match self {
             NewerVersion::Ping => SpecPolicy::of::<ping::v0_2::Payload>(),
@@ -88,6 +159,10 @@ impl NewerVersion {
             NewerVersion::AccountUpdate => SpecPolicy::of::<account::update::v0_2::Payload>(),
             NewerVersion::AuditList => SpecPolicy::of::<audit::list::v0_2::Payload>(),
             NewerVersion::MessageStatus => SpecPolicy::of::<message::status::v0_2::Payload>(),
+            NewerVersion::AccountGetV0_3 => SpecPolicy::of::<account::get::v0_3::Payload>(),
+            NewerVersion::AccountListV0_3 => SpecPolicy::of::<account::list::v0_3::Payload>(),
+            NewerVersion::AccountAddV0_3 => SpecPolicy::of::<account::add::v0_3::Payload>(),
+            NewerVersion::AccountUpdateV0_3 => SpecPolicy::of::<account::update::v0_3::Payload>(),
         }
     }
 
@@ -95,10 +170,12 @@ impl NewerVersion {
     pub(crate) fn base(self) -> ServedTask {
         match self {
             NewerVersion::Ping => ServedTask::Ping,
-            NewerVersion::AccountGet => ServedTask::AccountGet,
-            NewerVersion::AccountList => ServedTask::AccountList,
-            NewerVersion::AccountAdd => ServedTask::AccountAdd,
-            NewerVersion::AccountUpdate => ServedTask::AccountUpdate,
+            NewerVersion::AccountGet | NewerVersion::AccountGetV0_3 => ServedTask::AccountGet,
+            NewerVersion::AccountList | NewerVersion::AccountListV0_3 => ServedTask::AccountList,
+            NewerVersion::AccountAdd | NewerVersion::AccountAddV0_3 => ServedTask::AccountAdd,
+            NewerVersion::AccountUpdate | NewerVersion::AccountUpdateV0_3 => {
+                ServedTask::AccountUpdate
+            }
             NewerVersion::AuditList => ServedTask::AuditList,
             NewerVersion::MessageStatus => ServedTask::MessageStatus,
         }
@@ -126,7 +203,35 @@ impl NewerVersion {
     /// Only a `#response` to the 0.1 request is rewritten. Anything else (a
     /// `trust-task-error` document, for one) carries no version-specific
     /// members and passes through unchanged.
-    pub(crate) fn to_v0_2_response(self, mut reply: Value) -> Result<Value, String> {
+    #[cfg(test)]
+    pub(crate) fn to_v0_2_response(self, reply: Value) -> Result<Value, String> {
+        self.to_newer_response(reply, &Default::default())
+    }
+
+    /// The DID hashes of the accounts a 0.1 handler's reply returns, for
+    /// [`to_newer_response`](Self::to_newer_response) to look up.
+    pub(crate) fn reply_accounts(reply: &Value) -> Vec<String> {
+        let payload = &reply["payload"];
+        let one = payload.get("account").into_iter();
+        let many = payload
+            .get("accounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        one.chain(many)
+            .filter_map(|a| a.get("did").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Rewrite the 0.1 handler's reply as the newer version's response. For a
+    /// 0.3 account task, each returned account gains its `requirePq` from
+    /// `require_pq` (keyed by its `did`; absent means `false`).
+    pub(crate) fn to_newer_response(
+        self,
+        mut reply: Value,
+        require_pq: &std::collections::HashMap<String, bool>,
+    ) -> Result<Value, String> {
         let v0_1 = format!("{}#response", self.base().type_uri());
         if reply.get("type").and_then(Value::as_str) != Some(v0_1.as_str()) {
             return Ok(reply);
@@ -143,17 +248,36 @@ impl NewerVersion {
             .and_then(Value::as_object_mut)
             .ok_or("the 0.1 reply has no payload object")?;
 
+        let reports_require_pq = self.reports_require_pq();
+        let account_view = |account: &mut Map<String, Value>| -> Result<(), String> {
+            activity_instants_to_rfc3339(account)?;
+            if reports_require_pq {
+                let on = account
+                    .get("did")
+                    .and_then(Value::as_str)
+                    .and_then(|did| require_pq.get(did))
+                    .copied()
+                    .unwrap_or(false);
+                account.insert("requirePq".into(), Value::Bool(on));
+            }
+            Ok(())
+        };
         match self {
             NewerVersion::Ping => rename(payload, "serverTime", "respondedAt"),
-            NewerVersion::AccountGet | NewerVersion::AccountAdd | NewerVersion::AccountUpdate => {
+            NewerVersion::AccountGet
+            | NewerVersion::AccountAdd
+            | NewerVersion::AccountUpdate
+            | NewerVersion::AccountGetV0_3
+            | NewerVersion::AccountAddV0_3
+            | NewerVersion::AccountUpdateV0_3 => {
                 if let Some(account) = payload.get_mut("account").and_then(Value::as_object_mut) {
-                    activity_instants_to_rfc3339(account)?;
+                    account_view(account)?;
                 }
             }
-            NewerVersion::AccountList => {
+            NewerVersion::AccountList | NewerVersion::AccountListV0_3 => {
                 if let Some(accounts) = payload.get_mut("accounts").and_then(Value::as_array_mut) {
                     for account in accounts.iter_mut().filter_map(Value::as_object_mut) {
-                        activity_instants_to_rfc3339(account)?;
+                        account_view(account)?;
                     }
                 }
             }
@@ -180,7 +304,7 @@ impl NewerVersion {
         fn parse<R: serde::de::DeserializeOwned>(payload: Value) -> Result<(), String> {
             serde_json::from_value::<R>(payload)
                 .map(|_| ())
-                .map_err(|e| format!("the rewritten 0.2 response does not match its schema: {e}"))
+                .map_err(|e| format!("the rewritten response does not match its schema: {e}"))
         }
         match self {
             NewerVersion::Ping => parse::<ping::v0_2::Response>(payload),
@@ -190,6 +314,10 @@ impl NewerVersion {
             NewerVersion::AccountUpdate => parse::<account::update::v0_2::Response>(payload),
             NewerVersion::AuditList => parse::<audit::list::v0_2::Response>(payload),
             NewerVersion::MessageStatus => parse::<message::status::v0_2::Response>(payload),
+            NewerVersion::AccountGetV0_3 => parse::<account::get::v0_3::Response>(payload),
+            NewerVersion::AccountListV0_3 => parse::<account::list::v0_3::Response>(payload),
+            NewerVersion::AccountAddV0_3 => parse::<account::add::v0_3::Response>(payload),
+            NewerVersion::AccountUpdateV0_3 => parse::<account::update::v0_3::Response>(payload),
         }
     }
 }
@@ -253,8 +381,13 @@ mod tests {
             let new = v.type_uri().to_string();
             let old = v.base().type_uri().to_string();
             assert!(seen.insert(new.clone()), "{v:?} duplicates a type URI");
-            assert!(new.ends_with("/0.2"), "{v:?}: {new}");
-            assert_eq!(new.trim_end_matches("/0.2"), old.trim_end_matches("/0.1"));
+            let suffix = if v.reports_require_pq() {
+                "/0.3"
+            } else {
+                "/0.2"
+            };
+            assert!(new.ends_with(suffix), "{v:?}: {new}");
+            assert_eq!(new.trim_end_matches(suffix), old.trim_end_matches("/0.1"));
             assert_eq!(NewerVersion::from_type_uri(&v.type_uri()), Some(v));
             assert_eq!(ServedTask::from_type_uri(&v.type_uri()), None);
         }
@@ -333,6 +466,125 @@ mod tests {
         assert!(!account.contains_key("lastAuthenticatedAt"));
         account.insert("lastAuthenticatedAt".into(), json!("yesterday"));
         assert!(activity_instants_to_rfc3339(&mut account).is_err());
+    }
+
+    fn account(did: &str) -> Value {
+        json!({"did": did, "accountType": "standard", "acl": {},
+               "lastReceivedAt": 1_793_095_200})
+    }
+
+    #[test]
+    fn a_v0_3_account_view_reports_require_pq() {
+        let stored =
+            std::collections::HashMap::from([("h1".to_string(), true), ("h2".to_string(), false)]);
+        for task in [
+            NewerVersion::AccountGetV0_3,
+            NewerVersion::AccountAddV0_3,
+            NewerVersion::AccountUpdateV0_3,
+        ] {
+            let r = reply(task, json!({"account": account("h1")}));
+            assert_eq!(NewerVersion::reply_accounts(&r), vec!["h1".to_string()]);
+            let out = task.to_newer_response(r, &stored).unwrap();
+            assert_eq!(out["payload"]["account"]["requirePq"], true, "{task:?}");
+            assert_eq!(
+                out["payload"]["account"]["lastReceivedAt"],
+                "2026-10-27T10:00:00Z"
+            );
+        }
+        // Every listed account carries it; one not looked up reads as false.
+        let r = reply(
+            NewerVersion::AccountListV0_3,
+            json!({"accounts": [account("h1"), account("h2"), account("h3")]}),
+        );
+        assert_eq!(NewerVersion::reply_accounts(&r).len(), 3);
+        let out = NewerVersion::AccountListV0_3
+            .to_newer_response(r, &stored)
+            .unwrap();
+        let flags: Vec<_> = out["payload"]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["requirePq"].clone())
+            .collect();
+        assert_eq!(flags, vec![json!(true), json!(false), json!(false)]);
+    }
+
+    #[test]
+    fn a_v0_2_account_view_has_no_require_pq() {
+        let out = NewerVersion::AccountGet
+            .to_v0_2_response(reply(
+                NewerVersion::AccountGet,
+                json!({"account": account("h1")}),
+            ))
+            .unwrap();
+        assert!(out["payload"]["account"].get("requirePq").is_none());
+    }
+
+    fn request(task: NewerVersion, payload: Value) -> TrustTask<Value> {
+        serde_json::from_value(json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
+            "type": task.type_uri().to_string(),
+            "payload": payload,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_v0_3_request_hands_over_require_pq() {
+        for task in [
+            NewerVersion::AccountUpdateV0_3,
+            NewerVersion::AccountAddV0_3,
+        ] {
+            let mut payload = json!({"did": "h1", "requirePq": true});
+            if task == NewerVersion::AccountAddV0_3 {
+                payload["accountType"] = json!("standard");
+            }
+            let mut doc = request(task, payload);
+            assert_eq!(task.take_require_pq(&mut doc), Ok(Some(true)), "{task:?}");
+            assert!(doc.payload.get("requirePq").is_none());
+            let doc = task.to_v0_1_request(doc);
+            assert_eq!(doc.type_uri, task.base().type_uri());
+        }
+        // Omitted: no change asked for.
+        let mut doc = request(NewerVersion::AccountUpdateV0_3, json!({"did": "h1"}));
+        assert_eq!(
+            NewerVersion::AccountUpdateV0_3.take_require_pq(&mut doc),
+            Ok(None)
+        );
+        // Not a boolean: refused under the 0.3 schema.
+        let mut doc = request(
+            NewerVersion::AccountUpdateV0_3,
+            json!({"did": "h1", "requirePq": "yes"}),
+        );
+        assert!(
+            NewerVersion::AccountUpdateV0_3
+                .take_require_pq(&mut doc)
+                .is_err()
+        );
+        // An older version never takes it.
+        let mut doc = request(NewerVersion::AccountUpdate, json!({"did": "h1"}));
+        assert_eq!(
+            NewerVersion::AccountUpdate.take_require_pq(&mut doc),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_v0_3_list_cursor_is_bounded() {
+        let mut doc = request(
+            NewerVersion::AccountListV0_3,
+            json!({"cursor": "x".repeat(1025)}),
+        );
+        assert!(
+            NewerVersion::AccountListV0_3
+                .take_require_pq(&mut doc)
+                .is_err()
+        );
+        let mut doc = request(NewerVersion::AccountListV0_3, json!({"cursor": "abc"}));
+        assert_eq!(
+            NewerVersion::AccountListV0_3.take_require_pq(&mut doc),
+            Ok(None)
+        );
     }
 
     #[test]

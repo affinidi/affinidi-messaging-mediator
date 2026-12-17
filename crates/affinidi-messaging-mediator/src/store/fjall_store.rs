@@ -607,6 +607,10 @@ struct StoredAccount {
     /// account. Records written before the field existed read as accounts.
     #[serde(default = "stored_account_default_is_account")]
     is_account: bool,
+    /// `requirePq` (`messaging/account/update` 0.3). Records written before
+    /// the field existed read as `false`.
+    #[serde(default)]
+    require_pq: bool,
 }
 
 fn stored_account_default_is_account() -> bool {
@@ -2628,6 +2632,9 @@ impl AccountStore for FjallStore {
         }
         ops::apply_queue_limit(&mut record.queue_send_limit, update.send_queue_limit);
         ops::apply_queue_limit(&mut record.queue_receive_limit, update.receive_queue_limit);
+        if let Some(require_pq) = update.require_pq {
+            record.require_pq = require_pq;
+        }
         let mut batch = self.db.batch();
         if let Some(role) = update.role {
             record.role = role;
@@ -2648,6 +2655,10 @@ impl AccountStore for FjallStore {
         Ok(self.account_record(did_hash)?.is_some())
     }
 
+    async fn account_require_pq(&self, did_hash: &str) -> Result<bool, MediatorError> {
+        Ok(self.account_record(did_hash)?.is_some_and(|r| r.require_pq))
+    }
+
     async fn account_get(&self, did_hash: &str) -> Result<Option<Account>, MediatorError> {
         let Some(acc) = self.account_record(did_hash)? else {
             return Ok(None);
@@ -2661,6 +2672,7 @@ impl AccountStore for FjallStore {
         did_hash: &str,
         acls: &MediatorACLSet,
         queue_limit: Option<u32>,
+        require_pq: bool,
     ) -> Result<Option<Account>, MediatorError> {
         let _guard = self.write_lock.lock().await;
         // Checked under the write lock, so an existing account is never
@@ -2686,6 +2698,7 @@ impl AccountStore for FjallStore {
             queue_send_limit: None,
             queue_receive_limit: None,
             is_account: true,
+            require_pq,
             ..counters
         };
         if let Some(limit) = queue_limit {
@@ -2930,7 +2943,8 @@ impl AccountStore for FjallStore {
         // Unconditional: a no-op for an existing account, and it completes a
         // record that holds only queue counters, so the role below is never
         // set on a record without ACLs.
-        self.account_create(admin_did_hash, acls, None).await?;
+        self.account_create(admin_did_hash, acls, None, false)
+            .await?;
         let _guard = self.write_lock.lock().await;
         let mut record: StoredAccount = self
             .accounts
@@ -3183,6 +3197,7 @@ impl AclStore for FjallStore {
         Ok(Some(DeliveryDecision {
             acls,
             access_list_allows,
+            require_pq: acc.require_pq,
         }))
     }
 

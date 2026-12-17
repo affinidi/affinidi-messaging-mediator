@@ -339,6 +339,20 @@ async fn consume_task(
         .await?;
     }
 
+    // A 0.3 account request's `requirePq` is taken off before the 0.1
+    // handler parses it, and handed to the handler beside the request.
+    let mut doc = doc;
+    let require_pq = match newer {
+        Some(newer) => newer.take_require_pq(&mut doc).map_err(|e| {
+            tt_problem(
+                session,
+                "malformedRequest",
+                format!("the request does not match its schema: {e}"),
+                StatusCode::BAD_REQUEST,
+            )
+        })?,
+        None => None,
+    };
     let doc = match newer {
         Some(newer) => newer.to_v0_1_request(doc),
         None => doc,
@@ -370,6 +384,7 @@ async fn consume_task(
         ServedTask::AccountUpdate => {
             consume_account_update(
                 downcast(&doc, session)?,
+                require_pq,
                 state,
                 session,
                 &sk,
@@ -390,8 +405,15 @@ async fn consume_task(
             .await?
         }
         ServedTask::AccountAdd => {
-            consume_account_add(downcast(&doc, session)?, state, session, &mediator_did, now)
-                .await?
+            consume_account_add(
+                downcast(&doc, session)?,
+                require_pq,
+                state,
+                session,
+                &mediator_did,
+                now,
+            )
+            .await?
         }
         ServedTask::AclGet => {
             consume_acl_get(
@@ -625,9 +647,19 @@ async fn consume_task(
 
     // Answer in the version that was asked for, before signing.
     let response_value = match newer {
-        Some(newer) => newer
-            .to_v0_2_response(response_value)
-            .map_err(serialize_err_msg)?,
+        Some(newer) => {
+            // A 0.3 account view reports each account's stored `requirePq`.
+            let mut stored_pq = std::collections::HashMap::new();
+            if newer.reports_require_pq() {
+                for did_hash in NewerVersion::reply_accounts(&response_value) {
+                    let on = state.database.account_require_pq(&did_hash).await?;
+                    stored_pq.insert(did_hash, on);
+                }
+            }
+            newer
+                .to_newer_response(response_value, &stored_pq)
+                .map_err(serialize_err_msg)?
+        }
         None => response_value,
     };
 

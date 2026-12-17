@@ -52,17 +52,17 @@ affinidi-messaging-core = "0.1.15"
 affinidi-messaging-didcomm = "0.17.3"
 affinidi-messaging-didcomm-v1 = "0.4.0"
 affinidi-messaging-mediator-types = "0.2.0"
-affinidi-messaging-sdk = "0.55.3"
+affinidi-messaging-sdk = "0.57"
 affinidi-secrets-resolver = "0.7.5"
-affinidi-tdk = { version = "0.55.0", default-features = false }
-affinidi-tdk-common = "0.10"
+affinidi-tdk = { version = "0.59.0", default-features = false }
+affinidi-tdk-common = "0.11"
 # RFC 3339 timestamps over std time types: the date-time type trust-tasks-rs
 # 0.46 generates (`Rfc3339Timestamp`) and the clock it is read against.
 affinidi-time = "0.1.1"
 affinidi-tsp = "0.7.3"
 didwebvh-rs = "0.11"
-trust-tasks-proof = { version = "0.48.0", default-features = false }
-trust-tasks-rs = { version = "0.46.0", default-features = false }
+trust-tasks-proof = { version = "0.49.0", default-features = false }
+trust-tasks-rs = { version = "0.47.0", default-features = false }
 # affinidi-messaging-sdk 0.55 and this workspace are on the affinidi-tdk 0.55
 # generation, the chrono-free one. The mediator's task types come from the SDK,
 # so trust-tasks must move in step with it: SDK 0.55.1 is on trust-tasks-rs 0.46,
@@ -71,7 +71,7 @@ trust-tasks-rs = { version = "0.46.0", default-features = false }
 # 0.47 / 0.10.0 releases accepted 0.10 as well, so with vta-sdk's 0.10 copies in
 # the graph cargo could put them on the old line and SDK 0.55.0 stopped compiling.
 #
-# vta-sdk 0.111 (on didwebvh-rs 0.11 and vti-specs 0.31) is on this same
+# vta-sdk 0.112 (on didwebvh-rs 0.11 and vti-specs 0.32) is on this same
 # generation: affinidi-tdk 0.55,
 # trust-tasks-rs 0.46, affinidi-did-webs 0.17 / keri 0.11 (the resolver-cache
 # 0.11.1 line) and affinidi-vc 0.4. So the `vta` feature and mediator-setup's
@@ -82,7 +82,7 @@ trust-tasks-rs = { version = "0.46.0", default-features = false }
 # and did-webs lines above; do not take one built for affinidi-tdk 0.56 until
 # this workspace moves too. scripts/check-workspace-duplicates.sh fails if it
 # drifts.
-vta-sdk = "0.111"
+vta-sdk = "0.113"
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────
 aws-config = "1.13"
@@ -150,11 +150,11 @@ tracing-subscriber = { version = "0.3", default-features = false }
 ahash = "0.8"
 clap = "4"
 ipnet = "2"
-itertools = "0.15"
+itertools = "0.16"
 # Duration strings and RFC 3339 timestamps (mediator-config's `time` module),
 # and the console's local-time columns (the system time zone).
 # Already in the graph through the cloud SDKs.
-jiff = { version = "0.2", default-features = false }
+jiff = { version = "1.1", default-features = false }
 num-format = "0.4"
 rand = "0.10"
 semver = "1"
@@ -187,3 +187,5 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 uninlined_format_args = "warn"
+
+# DO NOT PUSH: the unreleased vta-sdk 0.112 (VTI main).

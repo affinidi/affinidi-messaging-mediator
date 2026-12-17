@@ -666,14 +666,12 @@ fn extract_jws_alg(jws: &serde_json::Value) -> Option<String> {
 /// RFC 9964 ML-DSA `alg`s. Checked before the signer's DID is resolved, so an
 /// unknown `alg` (`none` included) costs no resolution.
 fn is_verifiable_jws_alg(alg: &str) -> bool {
-    if matches!(alg, "EdDSA" | "Ed25519" | "ES256" | "ES256K") {
-        return true;
-    }
+    let classical = matches!(alg, "EdDSA" | "Ed25519" | "ES256" | "ES256K");
     #[cfg(feature = "post-quantum")]
-    if MlDsaParameterSet::from_alg(alg).is_some() {
-        return true;
-    }
-    false
+    let classical_or_pq = classical || MlDsaParameterSet::from_alg(alg).is_some();
+    #[cfg(not(feature = "post-quantum"))]
+    let classical_or_pq = classical;
+    classical_or_pq
 }
 
 /// Verify an inner/top-level JWS under the signer's key, resolved from their

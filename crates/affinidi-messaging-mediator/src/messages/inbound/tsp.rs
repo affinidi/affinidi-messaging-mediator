@@ -715,6 +715,16 @@ pub(super) async fn deliver_opaque(
     // Only now, for a recipient the gate admitted: a lookup before it would
     // let any sender make the mediator resolve a DID of its choosing.
     classify_by_receiver_key(state, to_vid).await;
+    if delivery.require_pq {
+        // The message the account receives: on a relay arm the inner layer,
+        // not the envelope addressed to the mediator. An HPKE ciphertext is
+        // classified by the receiver's published key type, or not at all.
+        let class = match crate::monitor::classify_tsp_stored(bytes) {
+            Ok(class) => class,
+            Err(()) => receiver_key_class(state, to_vid).await,
+        };
+        delivery.check_pq(session, class, None)?;
+    }
     crate::monitor::envelope_unopened();
 
     // Store in the form the recipient's protocol expects, so a pickup client can
@@ -787,6 +797,32 @@ async fn classify_by_receiver_key(state: &SharedData, receiver: &str) {
         Ok(Ok(types)) => sealed_hybrid(&types),
         _ => None,
     });
+}
+
+/// The class of an HPKE-sealed TSP message for `receiver`, by the one TSP
+/// encryption key type its document publishes; `None` when it publishes more
+/// than one, or the lookup fails (`messaging/account/update` 0.3 rule 3).
+#[cfg(feature = "tsp")]
+async fn receiver_key_class(
+    state: &SharedData,
+    receiver: &str,
+) -> Option<crate::monitor::Protection> {
+    let types = tokio::time::timeout(
+        RECEIVER_KEY_LOOKUP,
+        affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
+            .encryption_key_types(receiver),
+    )
+    .await;
+    match types {
+        Ok(Ok(types)) => sealed_hybrid(&types).map(|pq| {
+            if pq {
+                crate::monitor::Protection::PqHybrid(crate::monitor::Kem::MlKem768)
+            } else {
+                crate::monitor::Protection::Classical
+            }
+        }),
+        _ => None,
+    }
 }
 
 /// How long classifying an HPKE-sealed TSP message may wait on its
