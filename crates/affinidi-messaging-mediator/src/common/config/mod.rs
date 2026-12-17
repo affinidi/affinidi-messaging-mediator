@@ -935,16 +935,31 @@ impl ValidatedConfig {
         let authority_did: Option<String> = None;
 
         #[cfg(feature = "vta")]
-        let operating_secrets: Option<Vec<OperatingSecret>> = vta_startup.as_ref().map(|(r, _)| {
-            r.bundle
-                .secrets
-                .iter()
-                .map(|entry| OperatingSecret {
-                    key_id: entry.key_id.clone(),
-                    private_key_multibase: entry.private_key_multibase.clone(),
-                })
-                .collect()
-        });
+        let operating_secrets: Option<Vec<OperatingSecret>> = vta_startup
+            .as_ref()
+            .map(|(r, _)| {
+                r.bundle
+                    .secrets
+                    .iter()
+                    .map(|entry| {
+                        // The TSP MLKEM768-X25519 key is a raw seed, chosen by
+                        // its key type (vta-sdk 0.112).
+                        let seed = entry.mlkem768_x25519_seed().map_err(|e| {
+                            MediatorError::ConfigError(
+                                error_codes::CONFIG_ERROR,
+                                "NA".into(),
+                                format!("Could not decode VTA operating secret: {e}"),
+                            )
+                        })?;
+                        Ok(OperatingSecret {
+                            key_id: entry.key_id.clone(),
+                            private_key_multibase: entry.private_key_multibase.clone(),
+                            mlkem768_x25519_seed: seed.map(zeroize::Zeroizing::new),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, MediatorError>>()
+            })
+            .transpose()?;
         #[cfg(not(feature = "vta"))]
         let operating_secrets: Option<Vec<OperatingSecret>> = None;
 
