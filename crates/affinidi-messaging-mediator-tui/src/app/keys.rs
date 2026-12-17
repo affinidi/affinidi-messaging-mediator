@@ -13,7 +13,7 @@ use super::popup::Popup;
 use super::screens::config::is_override;
 use super::state::{GrantQuery, MessageRow, SORTS, grant_key};
 use super::{App, Control, List, Tab, Update};
-use crate::account_edit::AccountEdit;
+use crate::account_edit::{AccountChanges, AccountEdit};
 use crate::requests::Job;
 
 impl App {
@@ -276,7 +276,8 @@ impl App {
                         self.s.account_hash().to_string(),
                         info,
                         self.s.session.root(),
-                    );
+                    )
+                    .with_require_pq(self.s.account_require_pq);
                     self.s.popup = Some(Popup::EditAccount(edit));
                 }
                 None => self
@@ -825,11 +826,23 @@ impl App {
         let changes = edit.changes();
         let target = (edit.target != self.s.session.did_hash).then(|| edit.target.clone());
         self.spawn(move |c| async move {
-            Update::Done(
-                c.update_account(target, changes.role, changes.acl, changes.limits)
-                    .await
-                    .map(|_| "account updated".to_string()),
-            )
+            let AccountChanges {
+                role,
+                acl,
+                limits,
+                require_pq,
+            } = changes;
+            let result = async {
+                if role.is_some() || acl.is_some() || limits.is_some() {
+                    c.update_account(target.clone(), role, acl, limits).await?;
+                }
+                if let Some(on) = require_pq {
+                    c.set_require_pq(target, on).await?;
+                }
+                Ok("account updated".to_string())
+            }
+            .await;
+            Update::Done(result)
         });
     }
 

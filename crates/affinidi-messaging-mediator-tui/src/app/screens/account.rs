@@ -172,12 +172,30 @@ fn settings(f: &mut Frame, area: Rect, s: &State) {
         f.render_widget(Paragraph::new("loading…").block(block), area);
         return;
     };
+    let mut lines = settings_lines(a);
+    if let Some(line) = require_pq_line(s.account_require_pq) {
+        lines.push(line);
+    }
     f.render_widget(
-        Paragraph::new(settings_lines(a))
+        Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .block(block),
         area,
     );
+}
+
+/// The settings panel's `requirePq` line; none against a mediator that
+/// doesn't serve `messaging/account` 0.3.
+pub(crate) fn require_pq_line(require_pq: Option<bool>) -> Option<Line<'static>> {
+    let on = require_pq?;
+    Some(Line::from(vec![
+        Span::raw("requirePq "),
+        if on {
+            Span::styled("✓ post-quantum only", Style::default().fg(Color::Green))
+        } else {
+            Span::styled("✗ classical accepted", Style::default().fg(Color::DarkGray))
+        },
+    ]))
 }
 
 /// What the settings panel says of account `a`.

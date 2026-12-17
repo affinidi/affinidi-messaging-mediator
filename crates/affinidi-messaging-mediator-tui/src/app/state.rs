@@ -354,6 +354,12 @@ pub(crate) struct State {
     pub message_send: bool,
     /// The Account tab's account: role, ACL, limits.
     pub account_info: Option<AccountInfo>,
+    /// The Account tab's account's `requirePq`, from `messaging/account/get`
+    /// 0.3; `None` against a mediator that doesn't serve 0.3.
+    pub account_require_pq: Option<bool>,
+    /// Each listed account's `requirePq` by hash, from
+    /// `messaging/account/list` 0.3; empty against an older mediator.
+    pub accounts_require_pq: std::collections::HashMap<String, bool>,
 
     pub audit: Paged<AuditRow>,
     pub accounts: Paged<AccountRow>,
@@ -402,6 +408,8 @@ impl State {
             messages: Paged::default(),
             message_send: false,
             account_info: None,
+            account_require_pq: None,
+            accounts_require_pq: Default::default(),
             audit: Paged::default(),
             accounts: Paged::default(),
             accounts_loaded: None,

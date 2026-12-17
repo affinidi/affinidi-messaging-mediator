@@ -161,6 +161,9 @@ pub enum Update {
         more: bool,
         /// The page, or why it could not be read.
         result: Result<specs::account::list::v0_2::Response, ConsoleError>,
+        /// The same page's `requirePq` per account (account/list 0.3), when
+        /// the mediator serves it.
+        require_pq: Option<Vec<(String, bool)>>,
     },
     /// The console's connection to the mediator changed state.
     Connection(ConnState),
@@ -191,7 +194,9 @@ pub enum Update {
         result: Result<u64, ConsoleError>,
     },
     /// The account on the Account tab, as `account/get` reports it.
-    AccountInfo(Box<Result<specs::account::get::v0_2::Account, ConsoleError>>),
+    /// The Account tab's account, and its `requirePq` when the mediator
+    /// serves `messaging/account` 0.3.
+    AccountInfo(Box<Result<(specs::account::get::v0_2::Account, Option<bool>), ConsoleError>>),
     /// The mediator's answer to a configuration change.
     Patched(Result<config_specs::patch::v0_1::Response, ConsoleError>),
     /// A message fetched (and opened, when it can be) for the message view.
@@ -370,6 +375,7 @@ impl App {
         if did_hash != self.s.target {
             self.s.status = None;
             self.s.account_info = None;
+            self.s.account_require_pq = None;
         }
         self.s.target = did_hash;
         self.s.messages.clear();
@@ -462,7 +468,12 @@ impl App {
                     Update::Status(c.queue_status(t, Some(10)).await)
                 });
                 self.request(Job::AccountInfo, false, move |c| async move {
-                    Update::AccountInfo(Box::new(c.account_of(target).await))
+                    let info = c.account_of(target.clone()).await;
+                    let require_pq = match &info {
+                        Ok(_) => c.require_pq_of(target).await.ok().flatten(),
+                        Err(_) => None,
+                    };
+                    Update::AccountInfo(Box::new(info.map(|a| (a, require_pq))))
                 });
                 // Paged past the first page, the list stays as loaded until
                 // `r`: a refresh would drop what was paged in.
@@ -635,8 +646,17 @@ impl App {
             Job::Accounts
         };
         self.request(job, more, move |c| async move {
+            let require_pq = c
+                .accounts_require_pq(cursor.clone(), Some(ACCOUNT_PAGE))
+                .await
+                .ok()
+                .flatten();
             let result = c.accounts(cursor, Some(ACCOUNT_PAGE)).await;
-            Update::Accounts { more, result }
+            Update::Accounts {
+                more,
+                result,
+                require_pq,
+            }
         });
     }
 
@@ -736,8 +756,17 @@ impl App {
                 }
                 Err(e) => self.error(e),
             },
-            Update::Accounts { more, result } => match result {
+            Update::Accounts {
+                more,
+                result,
+                require_pq,
+            } => match result {
                 Ok(page) => {
+                    if !more {
+                        s.accounts_require_pq.clear();
+                    }
+                    s.accounts_require_pq
+                        .extend(require_pq.into_iter().flatten());
                     let next = page.next_cursor.map(String::from);
                     let book = &s.book;
                     s.accounts.take(page.accounts, next, more, |rows| {
@@ -805,8 +834,9 @@ impl App {
                 Err(e) => self.error(e),
             },
             Update::AccountInfo(r) => match *r {
-                Ok(v) => {
+                Ok((v, require_pq)) => {
                     s.account_info = Some(v);
+                    s.account_require_pq = require_pq;
                     ok(s)
                 }
                 Err(e) => self.error(e),

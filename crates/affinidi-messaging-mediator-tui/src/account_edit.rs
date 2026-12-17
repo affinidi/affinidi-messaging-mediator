@@ -52,6 +52,10 @@ pub enum Setting {
     /// A queue limit; `-1` is unlimited, `None` is not set on the account
     /// (the mediator default).
     Limit(LimitKind, Option<i64>),
+    /// Whether the account refuses classical or unencrypted messages
+    /// (`requirePq`, `messaging/account` 0.3). Offered only when the mediator
+    /// serves 0.3.
+    RequirePq(bool),
 }
 
 impl Setting {
@@ -62,6 +66,7 @@ impl Setting {
             Setting::Flag(k, _) => (*k).into(),
             Setting::AccessListMode(_) => "accessListMode".into(),
             Setting::Limit(k, _) => k.name().into(),
+            Setting::RequirePq(_) => "requirePq".into(),
         }
     }
 
@@ -70,7 +75,9 @@ impl Setting {
         match self {
             Setting::Role(r) => r.to_string(),
             Setting::AccessListMode(m) => m.to_string(),
-            Setting::Flag(_, on) => if *on { "✓ on" } else { "✗ off" }.into(),
+            Setting::Flag(_, on) | Setting::RequirePq(on) => {
+                if *on { "✓ on" } else { "✗ off" }.into()
+            }
             Setting::Limit(_, Some(-1)) => "unlimited".into(),
             Setting::Limit(_, Some(n)) => n.to_string(),
             Setting::Limit(_, None) => "default".into(),
@@ -169,6 +176,9 @@ pub struct AccountChanges {
     pub acl: Option<update::MediatorAcl>,
     /// The changed queue limits only.
     pub limits: Option<update::QueueLimits>,
+    /// The new `requirePq`, when that row changed: sent as
+    /// `messaging/account/update` 0.3, apart from the 0.2 members.
+    pub require_pq: Option<bool>,
 }
 
 /// An account being edited.
@@ -221,6 +231,16 @@ impl AccountEdit {
         }
     }
 
+    /// Add the `requirePq` row, from `messaging/account/get` 0.3; nothing
+    /// when `require_pq` is `None` (a mediator that doesn't serve 0.3).
+    pub fn with_require_pq(mut self, require_pq: Option<bool>) -> Self {
+        if let Some(on) = require_pq {
+            self.rows.push(Setting::RequirePq(on));
+            self.original.push(Setting::RequirePq(on));
+        }
+        self
+    }
+
     /// Select the previous row, applying any digits typed into the current
     /// one first.
     pub fn up(&mut self) {
@@ -242,7 +262,7 @@ impl AccountEdit {
             all[i % all.len()]
         }
         match self.rows.get_mut(self.selected) {
-            Some(Setting::Flag(_, on)) => *on = !*on,
+            Some(Setting::Flag(_, on)) | Some(Setting::RequirePq(on)) => *on = !*on,
             Some(Setting::Role(r)) => *r = next(&ROLES, *r),
             Some(Setting::AccessListMode(m)) => *m = next(&MODES, *m),
             _ => {}
@@ -322,6 +342,7 @@ impl AccountEdit {
         let mut role = None;
         let mut acl: Option<update::MediatorAcl> = None;
         let mut limits: Option<update::QueueLimits> = None;
+        let mut require_pq = None;
         for (now, was) in self.rows.iter().zip(&self.original) {
             if now == was {
                 continue;
@@ -340,9 +361,15 @@ impl AccountEdit {
                     }
                 }
                 Setting::Limit(_, None) => {}
+                Setting::RequirePq(on) => require_pq = Some(*on),
             }
         }
-        AccountChanges { role, acl, limits }
+        AccountChanges {
+            role,
+            acl,
+            limits,
+            require_pq,
+        }
     }
 }
 
@@ -467,5 +494,37 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn the_require_pq_row_is_offered_only_when_the_mediator_serves_it() {
+        let older = AccountEdit::new("h".into(), &account("standard"), false).with_require_pq(None);
+        assert!(
+            !older
+                .rows
+                .iter()
+                .any(|r| matches!(r, Setting::RequirePq(_)))
+        );
+
+        let mut e =
+            AccountEdit::new("h".into(), &account("standard"), false).with_require_pq(Some(false));
+        e.selected = e
+            .rows
+            .iter()
+            .position(|r| matches!(r, Setting::RequirePq(_)))
+            .expect("a requirePq row");
+        assert!(!e.changed());
+        e.toggle();
+        assert_eq!(
+            e.diff(),
+            vec![(
+                "requirePq".to_string(),
+                "✗ off".to_string(),
+                "✓ on".to_string()
+            )]
+        );
+        let c = e.changes();
+        assert_eq!(c.require_pq, Some(true));
+        assert!(c.role.is_none() && c.acl.is_none() && c.limits.is_none());
     }
 }
