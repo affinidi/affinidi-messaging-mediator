@@ -150,11 +150,11 @@ tracing-subscriber = { version = "0.3", default-features = false }
 ahash = "0.8"
 clap = "4"
 ipnet = "2"
-itertools = "0.15"
+itertools = "0.16"
 # Duration strings and RFC 3339 timestamps (mediator-config's `time` module),
 # and the console's local-time columns (the system time zone).
 # Already in the graph through the cloud SDKs.
-jiff = { version = "0.2", default-features = false }
+jiff = { version = "1.1", default-features = false }
 num-format = "0.4"
 rand = "0.10"
 semver = "1"

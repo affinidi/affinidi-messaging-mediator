@@ -43,7 +43,7 @@ fn instant(at: &Rfc3339Timestamp) -> Timestamp {
 /// `at` in this machine's time zone, formatted with `strftime` directives.
 fn local(at: &Rfc3339Timestamp, format: &str) -> String {
     instant(at)
-        .to_zoned(TimeZone::system())
+        .to_zoned_datetime(TimeZone::system())
         .strftime(format)
         .to_string()
 }
