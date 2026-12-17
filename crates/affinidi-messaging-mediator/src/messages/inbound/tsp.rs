@@ -156,21 +156,26 @@ pub(crate) async fn handle_inbound_tsp(
     }
 
     let identity = state.tsp_identity().await?;
-    let sender = resolve_tsp_vid(state, &meta.sender, &session.session_id).await?;
-    let unpacked =
-        affinidi_tsp::message::direct::unpack(raw, &identity.decryption_key, &sender.signing_key)
-            .map_err(|e| {
-            tsp_problem(
+    // Under the mediator's own posture (`tsp_identity`): the classical path
+    // unchanged when it holds no post-quantum key, otherwise every active key
+    // hybrid-first, and under `pq` nothing classical or unencrypted.
+    let (unpacked, opened) = identity
+        .open(&state.did_resolver, raw, &meta.sender)
+        .await
+        .map_err(|e| match e {
+            crate::tsp_identity::TspPathError::Resolve(e) => {
+                tsp_resolve_problem(&meta.sender, &session.session_id, &e)
+            }
+            crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(
                 session,
                 error_codes::MESSAGE_ENVELOPE_READ,
                 "message.tsp.unpack",
                 format!("couldn't unpack TSP layer addressed to mediator: {e}"),
                 StatusCode::BAD_REQUEST,
-            )
+            ),
         })?;
-    // Opened with the mediator's own key, which is X25519: the layer is
-    // classical whatever its length.
-    crate::monitor::tsp_receiver_key(Some(false));
+    // The key that opened it says the class, whatever the layer's length.
+    crate::monitor::tsp_receiver_key(Some(opened.is_post_quantum()));
     if !matches!(
         unpacked.message_type,
         TspMessageType::Routed | TspMessageType::Nested
@@ -346,6 +351,20 @@ pub(crate) async fn handle_inbound_tsp(
                     remaining,
                     inner,
                 } => {
+                    // A routed layer is packed with Ed25519 and X25519 only
+                    // (`pack_routed` takes no other keys), so a `pq` mediator
+                    // cannot relay one without a classical hop.
+                    if identity.require_pq() {
+                        return Err(tsp_problem(
+                            session,
+                            error_codes::MESSAGE_PACK_ERROR,
+                            "message.tsp.reseal",
+                            "this mediator's posture is pq, and a routed TSP hop can only be \
+                             re-sealed classically"
+                                .to_string(),
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                        ));
+                    }
                     let next_vid = resolve_tsp_vid(state, &next, &session.session_id).await?;
                     let resealed = pack_routed(
                         &inner,
@@ -458,7 +477,15 @@ pub(crate) async fn handle_inbound_tsp(
                             e.to_string(),
                         )
                     })?;
-                return dispatch_tsp_trust_task(state, session, &meta.sender, doc, &raw).await;
+                return dispatch_tsp_trust_task(
+                    state,
+                    session,
+                    &meta.sender,
+                    doc,
+                    &raw,
+                    opened.is_post_quantum(),
+                )
+                .await;
             }
             deliver_tsp_local(state, session, &meta.sender, raw).await
         }
@@ -500,6 +527,7 @@ async fn dispatch_tsp_trust_task(
     sender_vid: &str,
     doc: trust_tasks_rs::TrustTask<serde_json::Value>,
     raw: &serde_json::Value,
+    opened_pq: bool,
 ) -> Result<InboundMessageResponse, MediatorError> {
     let now_secs = state.clock.unix_secs();
     // A refusal is threaded to the task, as the DIDComm dispatcher threads
@@ -538,7 +566,6 @@ async fn dispatch_tsp_trust_task(
     };
 
     let identity = state.tsp_identity().await?;
-    let recipient = resolve_tsp_vid(state, sender_vid, &session.session_id).await?;
 
     let payload = serde_json::to_vec(&response).map_err(|e| {
         tsp_problem(
@@ -551,25 +578,30 @@ async fn dispatch_tsp_trust_task(
     })?;
 
     // Rev 3 seals under HPKE-**Base**, so the sender's own X25519 secret does
-    // not enter the KEM and `pack` does not take it. Sender authenticity is the
-    // ESSR sender field plus the outer Ed25519 signature instead.
-    let packed = affinidi_tsp::message::direct::pack(
-        &payload,
-        affinidi_tsp::MessageType::Direct,
-        &identity.vid,
-        sender_vid,
-        &identity.signing_key,
-        &recipient.encryption_key,
-    )
-    .map_err(|e| {
-        tsp_problem(
-            session,
-            error_codes::MESSAGE_PACK_ERROR,
-            "message.tsp.trust_task.seal",
-            format!("could not seal the Trust Task response: {e}"),
-            StatusCode::INTERNAL_SERVER_ERROR,
+    // not enter the KEM. Sender authenticity is the ESSR sender field plus the
+    // outer signature instead. A request opened with the hybrid key is answered
+    // under the hybrid too (§10.3), never downgraded to X25519.
+    let packed = identity
+        .seal(
+            &state.did_resolver,
+            sender_vid,
+            &payload,
+            affinidi_tsp::MessageType::Direct,
+            opened_pq,
         )
-    })?;
+        .await
+        .map_err(|e| match e {
+            crate::tsp_identity::TspPathError::Resolve(e) => {
+                tsp_resolve_problem(sender_vid, &session.session_id, &e)
+            }
+            crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(
+                session,
+                error_codes::MESSAGE_PACK_ERROR,
+                "message.tsp.trust_task.seal",
+                format!("could not seal the Trust Task response: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        })?;
 
     // The answer to `messaging/mux/ack`, or its refusal, is pushed to the
     // connection only, not stored: acknowledging is idempotent, so a lost answer is recovered by
@@ -784,19 +816,27 @@ pub(crate) async fn resolve_tsp_vid(
     affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
         .resolve_did(did)
         .await
-        .map_err(|e| {
-            MediatorError::problem(
-                error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
-                session_id,
-                None,
-                ProblemReportSorter::Error,
-                ProblemReportScope::Protocol,
-                "message.tsp.resolve",
-                "couldn't resolve TSP VID: {1}",
-                vec![format!("{did}: {e}")],
-                StatusCode::BAD_GATEWAY,
-            )
-        })
+        .map_err(|e| tsp_resolve_problem(did, session_id, &e))
+}
+
+/// The problem report for a TSP VID that does not resolve to usable keys.
+#[cfg(feature = "tsp")]
+pub(crate) fn tsp_resolve_problem(
+    did: &str,
+    session_id: &str,
+    e: &affinidi_tsp::TspError,
+) -> MediatorError {
+    MediatorError::problem(
+        error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
+        session_id,
+        None,
+        ProblemReportSorter::Error,
+        ProblemReportScope::Protocol,
+        "message.tsp.resolve",
+        "couldn't resolve TSP VID: {1}",
+        vec![format!("{did}: {e}")],
+        StatusCode::BAD_GATEWAY,
+    )
 }
 
 /// Build a TSP protocol problem report with a single human-readable message.

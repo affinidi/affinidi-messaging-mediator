@@ -25,6 +25,8 @@
 use affinidi_crypto::{ml_dsa, ml_kem};
 use affinidi_did_common::document::DocumentExt;
 use affinidi_did_common::key_negotiation::{advertises_pq_hybrid, select_ml_kem_key};
+pub use affinidi_did_common::posture::CryptoPosture;
+use affinidi_did_common::posture::{TspEncryptionKey, crypto_posture};
 use affinidi_did_common::{Document, verification_method::VerificationRelationship};
 
 /// The `accept` profile that opts a DIDComm endpoint in to hybrid envelopes.
@@ -59,6 +61,21 @@ pub struct DidPqc {
     /// Its ML-DSA signing keys (authentication or assertion), as
     /// `(id, parameter set)`.
     pub ml_dsa: Vec<(String, ml_dsa::ParameterSet)>,
+    /// Its effective cryptographic posture (`vta/dids/_shared/0.5` §21): the
+    /// declaration capped at what the document publishes. `None` only before
+    /// [`DidPqc::assess`].
+    pub posture: Option<CryptoPosture>,
+    /// Whether a sender seals TSP to it under the `MLKEM768-X25519` hybrid: the
+    /// key `keys/_shared/0.5` §10.3 chooses is that one.
+    pub tsp_hybrid_key: bool,
+    /// Whether it publishes an ML-DSA-65 key under `authentication`, which a
+    /// TSP message to a hybrid or `pq` peer is signed with.
+    pub tsp_ml_dsa_65: bool,
+    /// Verification methods under `keyAgreement`, `authentication` or
+    /// `assertionMethod` whose public key does not decode. A corrupted or
+    /// tampered post-quantum key would otherwise read as "no key", so the
+    /// document would look classical rather than broken.
+    pub undecodable_keys: Vec<String>,
 }
 
 /// The verdict on a DID's post-quantum readiness for DIDComm.
@@ -134,12 +151,23 @@ impl DidPqc {
             KemSet::MlKem768.public_codec(),
             KemSet::MlKem1024.public_codec(),
         ];
-        let classical_key_agreement = ka.iter().any(|kid| {
-            doc.get_verification_method(kid)
+        let mut undecodable_keys: Vec<String> = Vec::new();
+        let mut classical_key_agreement = false;
+        for kid in &ka {
+            let Some(vm) = doc
+                .get_verification_method(kid)
                 .or_else(|| embedded(&doc.key_agreement, kid))
-                .and_then(|vm| vm.decode_public_key().ok())
-                .is_some_and(|(codec, _)| !ml_kem_codecs.contains(&codec))
-        });
+            else {
+                continue;
+            };
+            match vm.decode_public_key() {
+                Ok((codec, _)) if !ml_kem_codecs.contains(&codec) => {
+                    classical_key_agreement = true;
+                }
+                Ok(_) => {}
+                Err(_) => undecodable_keys.push(kid.to_string()),
+            }
+        }
 
         let mut ml_dsa = Vec::new();
         let signing = doc
@@ -154,7 +182,13 @@ impl DidPqc {
                 .get_verification_method(kid)
                 .or_else(|| embedded(&doc.authentication, kid))
                 .or_else(|| embedded(&doc.assertion_method, kid));
-            let Some((codec, _)) = vm.and_then(|vm| vm.decode_public_key().ok()) else {
+            let Some(vm) = vm else {
+                continue;
+            };
+            let Ok((codec, _)) = vm.decode_public_key() else {
+                if !undecodable_keys.iter().any(|k| k == kid) {
+                    undecodable_keys.push(kid.to_string());
+                }
                 continue;
             };
             if let Some(set) = ml_dsa::ParameterSet::ALL
@@ -165,13 +199,28 @@ impl DidPqc {
             }
         }
 
+        let report = crypto_posture(doc);
+        let tsp_hybrid_key = matches!(
+            report.tsp_encryption_key,
+            Some(TspEncryptionKey::MlKem768X25519 { .. })
+        );
+        let tsp_ml_dsa_65 = doc.find_authentication(None).into_iter().any(|kid| {
+            ml_dsa
+                .iter()
+                .any(|(k, set)| k == kid && *set == ml_dsa::ParameterSet::MlDsa65)
+        });
+
         Self {
+            posture: Some(report.effective),
+            tsp_hybrid_key,
+            tsp_ml_dsa_65,
             did: did.to_string(),
             ml_kem_1024: key_of(KemSet::MlKem1024),
             ml_kem_768: key_of(KemSet::MlKem768),
             accepts_hybrid: advertises_pq_hybrid(doc),
             classical_key_agreement,
             ml_dsa,
+            undecodable_keys,
         }
     }
 
@@ -278,6 +327,9 @@ pub struct MediatorPqc {
 /// Something wrong with a mediator's post-quantum set-up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediatorIssue {
+    /// Its DID publishes a key that does not decode, by id: a corrupted or
+    /// tampered document. The readiness shown may understate what it intends.
+    UndecodableKey(String),
     /// Its DID advertises a parameter set its release cannot open: senders
     /// that opt in will be refused. Upgrade the mediator.
     ReleaseTooOld(KemSet),
@@ -292,7 +344,13 @@ impl MediatorPqc {
     /// What needs attention, most serious first.
     pub fn issues(&self) -> Vec<MediatorIssue> {
         let readiness = self.did.readiness();
-        let mut out = Vec::new();
+        let mut out: Vec<MediatorIssue> = self
+            .did
+            .undecodable_keys
+            .iter()
+            .cloned()
+            .map(MediatorIssue::UndecodableKey)
+            .collect();
         if let Some(release) = self.release {
             for (published, set) in [
                 (self.did.ml_kem_1024.is_some(), KemSet::MlKem1024),
@@ -349,7 +407,70 @@ mod tests {
             accepts_hybrid: profile,
             classical_key_agreement: true,
             ml_dsa: vec![],
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn assess_reads_the_tsp_posture() {
+        // A classical document, as most are today.
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "id": "did:web:classical.example",
+            "verificationMethod": [{
+                "id": "did:web:classical.example#x",
+                "type": "Multikey",
+                "controller": "did:web:classical.example",
+                "publicKeyMultibase": "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc",
+            }],
+            "keyAgreement": ["did:web:classical.example#x"],
+            "service": [{
+                "id": "did:web:classical.example#tsp",
+                "type": "TSPTransport",
+                "serviceEndpoint": "https://classical.example/tsp",
+            }],
+        }))
+        .unwrap();
+        let d = DidPqc::assess("did:web:classical.example", &doc);
+        assert_eq!(d.posture, Some(CryptoPosture::Classical));
+        assert!(!d.tsp_hybrid_key);
+        assert!(!d.tsp_ml_dsa_65);
+    }
+
+    #[test]
+    fn an_undecodable_key_is_reported_not_skipped() {
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "id": "did:web:broken.example",
+            "verificationMethod": [{
+                "id": "did:web:broken.example#x",
+                "type": "Multikey",
+                "controller": "did:web:broken.example",
+                "publicKeyMultibase": "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc",
+            }, {
+                "id": "did:web:broken.example#pq",
+                "type": "Multikey",
+                "controller": "did:web:broken.example",
+                "publicKeyMultibase": "z0OIl",
+            }],
+            "keyAgreement": ["did:web:broken.example#x", "did:web:broken.example#pq"],
+            "authentication": ["did:web:broken.example#pq"],
+        }))
+        .unwrap();
+        let d = DidPqc::assess("did:web:broken.example", &doc);
+        assert_eq!(
+            d.undecodable_keys,
+            vec!["did:web:broken.example#pq".to_string()]
+        );
+        assert!(d.classical_key_agreement);
+        let m = MediatorPqc {
+            did: d,
+            release: None,
+        };
+        assert_eq!(
+            m.issues().first(),
+            Some(&MediatorIssue::UndecodableKey(
+                "did:web:broken.example#pq".into()
+            ))
+        );
     }
 
     #[test]

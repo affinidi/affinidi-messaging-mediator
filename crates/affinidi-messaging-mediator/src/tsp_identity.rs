@@ -10,9 +10,19 @@
 //! through a TSP lens: the Ed25519 key from `authentication` and the X25519 key
 //! from `keyAgreement`. No new key management — we derive it on first use from
 //! the configured DID document + secrets resolver.
+//!
+//! **Post-quantum** (`post-quantum` with `tsp`): where the document also
+//! publishes an ML-DSA-65 key under `authentication` or an `MLKEM768-X25519`
+//! key under `keyAgreement`, and the operating secrets hold its private half,
+//! the identity carries it too. The mediator has no posture setting of its
+//! own: it follows its DID's effective posture (`vta/dids/_shared/0.5` §21),
+//! and under `pq` refuses classical or unencrypted TSP. Holding no
+//! post-quantum key and not `pq`, every TSP path is exactly what it was before
+//! post-quantum TSP existed (see [`MediatorTspIdentity::pq_active`]).
 
 use crate::error_codes;
 use affinidi_did_common::document::DocumentExt;
+use affinidi_did_common::posture::CryptoPosture;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_secrets_resolver::{SecretsResolver, secrets::KeyType};
@@ -25,6 +35,17 @@ pub struct MediatorTspIdentity {
     pub signing_key: [u8; 32],
     /// X25519 decryption/encryption private key (from `keyAgreement`).
     pub decryption_key: [u8; 32],
+    /// The DID's *effective* posture, as `crypto_posture` reads its document:
+    /// a declaration is capped at the keys it actually publishes.
+    pub posture: CryptoPosture,
+    /// The ML-DSA-65 seed of the first such key under `authentication` whose
+    /// private half the mediator holds.
+    #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+    pub ml_dsa_65_seed: Option<[u8; 32]>,
+    /// The seed of the first `MLKEM768-X25519` key under `keyAgreement` whose
+    /// private half the mediator holds.
+    #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+    pub hybrid_decryption_key: Option<[u8; 32]>,
 }
 
 impl MediatorTspIdentity {
@@ -72,13 +93,265 @@ impl MediatorTspIdentity {
                     )
                 })?;
 
-        Ok(Self {
+        let posture = affinidi_did_common::posture::crypto_posture(&doc).effective;
+
+        // The keys the document lists are the active ones: a retired key is
+        // gone from it, so it is never loaded, and so never tried (§10.3).
+        #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+        let ml_dsa_65_seed =
+            first_private_key(doc.find_authentication(None), secrets, KeyType::MlDsa65).await;
+        #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+        let hybrid_decryption_key = first_private_key(
+            doc.find_key_agreement(None),
+            secrets,
+            KeyType::MlKem768X25519,
+        )
+        .await;
+
+        let identity = Self {
             vid: did.to_string(),
             signing_key,
             decryption_key,
-        })
+            posture,
+            #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+            ml_dsa_65_seed,
+            #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+            hybrid_decryption_key,
+        };
+        if identity.require_pq() && !identity.holds_pq_keys() {
+            tracing::warn!(
+                "mediator DID {did} is pq but the mediator holds none of its post-quantum TSP \
+                 secrets: every TSP message to or from the mediator will be refused"
+            );
+        }
+        Ok(identity)
+    }
+
+    /// Whether the DID's effective posture is `pq`: post-quantum protection is
+    /// required on every TSP message the mediator opens or seals.
+    pub fn require_pq(&self) -> bool {
+        matches!(self.posture, CryptoPosture::Pq)
+    }
+
+    /// Whether the mediator holds any post-quantum TSP key.
+    pub fn holds_pq_keys(&self) -> bool {
+        #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+        return self.ml_dsa_65_seed.is_some() || self.hybrid_decryption_key.is_some();
+        #[cfg(not(all(feature = "tsp", feature = "post-quantum")))]
+        false
+    }
+
+    /// Whether the post-quantum TSP paths apply. When false, the mediator opens
+    /// and seals exactly as it did before post-quantum TSP: Ed25519 and X25519,
+    /// through [`affinidi_tsp::ResolvedVid`].
+    pub fn pq_active(&self) -> bool {
+        self.holds_pq_keys() || self.require_pq()
     }
 }
+
+/// Opening and sealing TSP as the mediator, under its posture.
+#[cfg(feature = "tsp")]
+mod tsp_paths {
+    use super::MediatorTspIdentity;
+    use affinidi_did_common::posture::CryptoPosture;
+    use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+    use affinidi_tsp::message::direct::{
+        self, DecryptionKey, EncryptionKey, OpenedWith, PackedMessage, SigningKey, UnpackedMessage,
+    };
+    use affinidi_tsp::vid::VidKeys;
+    use affinidi_tsp::{DidVidResolver, MessageType, TspError};
+
+    /// Why the mediator could not open or seal a TSP message.
+    #[derive(Debug)]
+    pub enum TspPathError {
+        /// The peer's DID did not resolve, or publishes no usable key.
+        Resolve(TspError),
+        /// The message would not open, or would not seal.
+        Crypto(TspError),
+    }
+
+    impl std::fmt::Display for TspPathError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Resolve(e) | Self::Crypto(e) => e.fmt(f),
+            }
+        }
+    }
+
+    impl MediatorTspIdentity {
+        /// The mediator's active decryption keys, in the order §10.3 tries
+        /// them: the hybrid first, then X25519.
+        pub fn decryption_keys(&self) -> Vec<DecryptionKey<'_>> {
+            #[allow(unused_mut)]
+            let mut keys = Vec::with_capacity(2);
+            #[cfg(feature = "post-quantum")]
+            if let Some(k) = &self.hybrid_decryption_key {
+                keys.push(DecryptionKey::MlKem768X25519(k));
+            }
+            keys.push(DecryptionKey::X25519(&self.decryption_key));
+            keys
+        }
+
+        fn ml_dsa_65_seed(&self) -> Option<&[u8; 32]> {
+            #[cfg(feature = "post-quantum")]
+            return self.ml_dsa_65_seed.as_ref();
+            #[cfg(not(feature = "post-quantum"))]
+            None
+        }
+
+        /// Open `raw`, a TSP message addressed to the mediator from
+        /// `sender_did`, returning which key opened it.
+        ///
+        /// Not [`Self::pq_active`]: the mediator's X25519 key and the sender's
+        /// Ed25519 key, through `ResolvedVid`, as before post-quantum TSP —
+        /// unless the message is ML-DSA-signed, which that path cannot verify.
+        /// Otherwise: the scheme the signature names, the sender's key of that
+        /// scheme, then every active key hybrid-first, and under `pq` neither an
+        /// Ed25519 signature nor a classical or unencrypted message.
+        pub async fn open(
+            &self,
+            did_resolver: &DIDCacheClient,
+            raw: &[u8],
+            sender_did: &str,
+        ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
+            let resolver = DidVidResolver::new(did_resolver.clone());
+            let scheme = direct::signature_scheme(raw).map_err(TspPathError::Crypto)?;
+            if !self.pq_active() && scheme == direct::SignatureScheme::Ed25519 {
+                let sender = resolver
+                    .resolve_did(sender_did)
+                    .await
+                    .map_err(TspPathError::Resolve)?;
+                return direct::unpack(raw, &self.decryption_key, &sender.signing_key)
+                    .map(|m| (m, OpenedWith::X25519 { index: 0 }))
+                    .map_err(TspPathError::Crypto);
+            }
+            let sender = resolver
+                .vid_keys(sender_did)
+                .await
+                .map_err(TspPathError::Resolve)?;
+            self.open_from(raw, &sender)
+        }
+
+        /// [`Self::open`]'s post-quantum path, for a sender already resolved.
+        pub fn open_from(
+            &self,
+            raw: &[u8],
+            sender: &VidKeys,
+        ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
+            let scheme = direct::signature_scheme(raw).map_err(TspPathError::Crypto)?;
+            let verifying_key = sender.verifying_key(scheme).ok_or_else(|| {
+                TspPathError::Resolve(TspError::DidResolution(format!(
+                    "{} publishes no {scheme:?} key under authentication",
+                    sender.id
+                )))
+            })?;
+            direct::unpack_trying(
+                raw,
+                &self.decryption_keys(),
+                verifying_key,
+                self.require_pq(),
+            )
+            .map_err(TspPathError::Crypto)
+        }
+
+        /// Seal `payload` from the mediator to `recipient_did`.
+        ///
+        /// `require_pq` adds a requirement for this one message: a reply to a
+        /// message that was opened with the hybrid key is sealed under the
+        /// hybrid too (§10.3), never downgraded to X25519.
+        ///
+        /// Not [`Self::pq_active`], and nothing required: Ed25519 and X25519
+        /// through `ResolvedVid`, as before post-quantum TSP. Otherwise the
+        /// recipient's own key choice (`tsp_encryption_key`), the signer
+        /// `sender_signing_key` chooses for the recipient's posture, and a
+        /// refusal rather than a classical seal or signature whenever the
+        /// mediator, the recipient or this message requires `pq`.
+        pub async fn seal(
+            &self,
+            did_resolver: &DIDCacheClient,
+            recipient_did: &str,
+            payload: &[u8],
+            message_type: MessageType,
+            require_pq: bool,
+        ) -> Result<PackedMessage, TspPathError> {
+            let resolver = DidVidResolver::new(did_resolver.clone());
+            if !self.pq_active() && !require_pq {
+                let recipient = resolver
+                    .resolve_did(recipient_did)
+                    .await
+                    .map_err(TspPathError::Resolve)?;
+                return direct::pack(
+                    payload,
+                    message_type,
+                    &self.vid,
+                    recipient_did,
+                    &self.signing_key,
+                    &recipient.encryption_key,
+                )
+                .map_err(TspPathError::Crypto);
+            }
+
+            let recipient = resolver
+                .vid_keys(recipient_did)
+                .await
+                .map_err(TspPathError::Resolve)?;
+            self.seal_to(&recipient, payload, message_type, require_pq)
+        }
+
+        /// [`Self::seal`]'s post-quantum path, for a recipient already resolved.
+        pub fn seal_to(
+            &self,
+            recipient: &VidKeys,
+            payload: &[u8],
+            message_type: MessageType,
+            require_pq: bool,
+        ) -> Result<PackedMessage, TspPathError> {
+            let recipient_did = recipient.id.as_str();
+            let require_pq =
+                require_pq || self.require_pq() || matches!(recipient.posture, CryptoPosture::Pq);
+            let Some(published) = recipient.encryption_key.as_ref() else {
+                return Err(TspPathError::Resolve(TspError::DidResolution(format!(
+                    "{recipient_did} publishes no TSP encryption key"
+                ))));
+            };
+            if require_pq && !published.is_post_quantum() {
+                return Err(TspPathError::Crypto(TspError::PqRequired(format!(
+                    "{recipient_did} publishes no MLKEM768-X25519 key, and a post-quantum \
+                     key is required"
+                ))));
+            }
+            let signer = affinidi_tsp::vid::sender_signing_key(
+                recipient.posture,
+                Some(&self.signing_key),
+                self.ml_dsa_65_seed(),
+            )
+            .map_err(TspPathError::Crypto)?;
+            if require_pq && matches!(signer, SigningKey::Ed25519(_)) {
+                return Err(TspPathError::Crypto(TspError::PqRequired(
+                    "the mediator holds no ML-DSA-65 key, and a post-quantum signature is \
+                     required"
+                        .into(),
+                )));
+            }
+            match (signer, published.as_encryption_key()) {
+                (SigningKey::Ed25519(sk), EncryptionKey::X25519(pk)) => {
+                    direct::pack(payload, message_type, &self.vid, recipient_did, sk, pk)
+                }
+                (signer, key) => direct::pack_with_keys(
+                    payload,
+                    message_type,
+                    &self.vid,
+                    recipient_did,
+                    signer,
+                    key,
+                ),
+            }
+            .map_err(TspPathError::Crypto)
+        }
+    }
+}
+#[cfg(feature = "tsp")]
+pub use tsp_paths::TspPathError;
 
 /// First verification-method `kid` whose secret is of `want` type, as a raw
 /// 32-byte private key.
@@ -165,6 +438,268 @@ mod tests {
                 .await
                 .is_err(),
             "no operating secrets → derivation fails"
+        );
+    }
+}
+
+/// The post-quantum TSP paths, against documents built here: a classical peer,
+/// a hybrid peer and a `pq` mediator.
+#[cfg(all(test, feature = "tsp", feature = "post-quantum"))]
+mod pq_tests {
+    use super::*;
+    use affinidi_secrets_resolver::secrets::Secret;
+    use affinidi_tsp::message::direct::{self, DecryptionKey, OpenedWith, SignatureScheme};
+    use affinidi_tsp::vid::{VidKeys, vid_keys};
+    use affinidi_tsp::{MessageType, TspError};
+
+    /// One party's keys, private halves included.
+    struct Party {
+        did: &'static str,
+        ed: Secret,
+        x: Secret,
+        ml_dsa: Option<Secret>,
+        hybrid: Option<Secret>,
+    }
+
+    impl Party {
+        fn new(did: &'static str, seed: u8, pq: bool) -> Self {
+            Self {
+                did,
+                ed: Secret::generate_ed25519(Some(&format!("{did}#ed")), Some(&[seed; 32])),
+                x: Secret::generate_x25519(Some(&format!("{did}#x")), Some(&[seed + 1; 32]))
+                    .unwrap(),
+                ml_dsa: pq.then(|| {
+                    Secret::generate_ml_dsa_65(Some(&format!("{did}#mldsa")), Some(&[seed + 2; 32]))
+                }),
+                hybrid: pq.then(|| {
+                    Secret::generate_mlkem768_x25519(
+                        Some(&format!("{did}#hyb")),
+                        Some(&[seed + 3; 32]),
+                    )
+                }),
+            }
+        }
+
+        /// Its DID document, declaring `posture` (none for classical).
+        fn doc(&self, posture: Option<&str>) -> affinidi_did_common::Document {
+            let vm = |s: &Secret, frag: &str| {
+                serde_json::json!({
+                    "id": format!("{}#{frag}", self.did),
+                    "type": "Multikey",
+                    "controller": self.did,
+                    "publicKeyMultibase": s.get_public_keymultibase().unwrap(),
+                })
+            };
+            let mut vms = vec![vm(&self.ed, "ed"), vm(&self.x, "x")];
+            let mut auth = vec![format!("{}#ed", self.did)];
+            let mut ka = vec![format!("{}#x", self.did)];
+            let mut service = serde_json::json!({
+                "id": format!("{}#tsp", self.did),
+                "type": affinidi_tsp::TSP_SERVICE_TYPE,
+                "serviceEndpoint": "https://example.org/tsp",
+            });
+            if let Some(m) = &self.ml_dsa {
+                vms.push(vm(m, "mldsa"));
+                auth.push(format!("{}#mldsa", self.did));
+            }
+            if let Some(h) = &self.hybrid {
+                vms.push(vm(h, "hyb"));
+                ka.push(format!("{}#hyb", self.did));
+                service["encryptionKey"] = serde_json::json!("#hyb");
+            }
+            let mut doc = serde_json::json!({
+                "id": self.did,
+                "verificationMethod": vms,
+                "authentication": auth,
+                "keyAgreement": ka,
+                "service": [service],
+            });
+            if let Some(p) = posture {
+                doc["cryptoPosture"] = serde_json::json!(p);
+                doc["keyRoles"] = serde_json::json!({});
+            }
+            serde_json::from_value(doc).expect("document parses")
+        }
+
+        fn keys(&self, posture: Option<&str>) -> VidKeys {
+            vid_keys(self.did, &self.doc(posture)).expect("keys read")
+        }
+
+        /// The mediator's identity for this party, as `derive` would build it.
+        fn identity(&self, posture: Option<&str>) -> MediatorTspIdentity {
+            let raw = |s: &Secret| <[u8; 32]>::try_from(s.get_private_bytes()).unwrap();
+            MediatorTspIdentity {
+                vid: self.did.to_string(),
+                signing_key: raw(&self.ed),
+                decryption_key: raw(&self.x),
+                posture: affinidi_did_common::posture::crypto_posture(&self.doc(posture)).effective,
+                ml_dsa_65_seed: self.ml_dsa.as_ref().map(raw),
+                hybrid_decryption_key: self.hybrid.as_ref().map(raw),
+            }
+        }
+    }
+
+    fn private(s: &Secret) -> [u8; 32] {
+        <[u8; 32]>::try_from(s.get_private_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_declared_postures_are_effective() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        assert_eq!(m.identity(Some("hybrid")).posture, CryptoPosture::Hybrid);
+        assert_eq!(m.identity(Some("pq")).posture, CryptoPosture::Pq);
+        // Declared hybrid without the keys is capped at classical.
+        let c = Party::new("did:web:classical.example", 40, false);
+        assert_eq!(c.identity(Some("hybrid")).posture, CryptoPosture::Classical);
+    }
+
+    #[test]
+    fn holding_no_pq_key_keeps_the_classical_paths() {
+        let classical = Party::new("did:web:mediator.example", 10, false).identity(None);
+        assert!(!classical.pq_active());
+        assert_eq!(classical.decryption_keys().len(), 1);
+    }
+
+    #[test]
+    fn a_classical_peer_gets_ed25519_and_x25519() {
+        // A post-quantum mediator, a classical peer: nothing post-quantum to
+        // use, so the message is the classical one, and opens classically.
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let peer = Party::new("did:web:classical.example", 40, false);
+        let packed = m
+            .identity(Some("hybrid"))
+            .seal_to(&peer.keys(None), b"hi", MessageType::Direct, false)
+            .expect("seals");
+        assert_eq!(
+            direct::signature_scheme(&packed.bytes).unwrap(),
+            SignatureScheme::Ed25519
+        );
+        let ed_pub: [u8; 32] = m.ed.get_public_bytes().try_into().unwrap();
+        let opened = direct::unpack(&packed.bytes, &private(&peer.x), &ed_pub).expect("opens");
+        assert_eq!(opened.payload, b"hi");
+    }
+
+    #[test]
+    fn a_hybrid_peer_gets_ml_dsa_65_and_the_hybrid_kem() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let peer = Party::new("did:web:hybrid.example", 40, true);
+        let packed = m
+            .identity(Some("hybrid"))
+            .seal_to(
+                &peer.keys(Some("hybrid")),
+                b"hi",
+                MessageType::Direct,
+                false,
+            )
+            .expect("seals");
+        assert_eq!(
+            direct::signature_scheme(&packed.bytes).unwrap(),
+            SignatureScheme::MlDsa65
+        );
+        let mediator = m.keys(Some("hybrid"));
+        let (msg, opened) = direct::unpack_trying(
+            &packed.bytes,
+            &[
+                DecryptionKey::MlKem768X25519(&private(peer.hybrid.as_ref().unwrap())),
+                DecryptionKey::X25519(&private(&peer.x)),
+            ],
+            mediator.verifying_key(SignatureScheme::MlDsa65).unwrap(),
+            true,
+        )
+        .expect("the peer opens it with its hybrid key");
+        assert_eq!(msg.payload, b"hi");
+        assert_eq!(opened, OpenedWith::MlKem768X25519 { index: 0 });
+    }
+
+    #[test]
+    fn a_hybrid_peer_s_message_opens_with_the_hybrid_key_and_says_so() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let peer = Party::new("did:web:hybrid.example", 40, true);
+        let packed = peer
+            .identity(Some("hybrid"))
+            .seal_to(&m.keys(Some("hybrid")), b"hi", MessageType::Direct, false)
+            .unwrap();
+        let (msg, opened) = m
+            .identity(Some("hybrid"))
+            .open_from(&packed.bytes, &peer.keys(Some("hybrid")))
+            .expect("opens");
+        assert_eq!(msg.payload, b"hi");
+        assert!(opened.is_post_quantum());
+    }
+
+    #[test]
+    fn a_pq_mediator_refuses_a_classical_message() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let peer = Party::new("did:web:classical.example", 40, false);
+        let x_pub: [u8; 32] = m.x.get_public_bytes().try_into().unwrap();
+        let packed = direct::pack(
+            b"hi",
+            MessageType::Direct,
+            peer.did,
+            m.did,
+            &private(&peer.ed),
+            &x_pub,
+        )
+        .unwrap();
+        let err = m
+            .identity(Some("pq"))
+            .open_from(&packed.bytes, &peer.keys(None))
+            .unwrap_err();
+        assert!(
+            matches!(err, TspPathError::Crypto(TspError::PqRequired(_))),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_pq_mediator_refuses_an_unencrypted_message() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let peer = Party::new("did:web:classical.example", 40, false);
+        let packed = affinidi_tsp::pack_signed_only(
+            b"hi",
+            MessageType::Direct,
+            peer.did,
+            m.did,
+            &private(&peer.ed),
+        )
+        .unwrap();
+        let err = m
+            .identity(Some("pq"))
+            .open_from(&packed.bytes, &peer.keys(None))
+            .unwrap_err();
+        assert!(
+            matches!(err, TspPathError::Crypto(TspError::PqRequired(_))),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_pq_mediator_will_not_seal_to_a_classical_peer() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let peer = Party::new("did:web:classical.example", 40, false);
+        let err = m
+            .identity(Some("pq"))
+            .seal_to(&peer.keys(None), b"hi", MessageType::Direct, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, TspPathError::Crypto(TspError::PqRequired(_))),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_a_hybrid_message_is_never_downgraded() {
+        // Opened with the hybrid key (`require_pq` for this one message), the
+        // reply cannot fall back to a peer's X25519 key.
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let peer = Party::new("did:web:classical.example", 40, false);
+        let err = m
+            .identity(Some("hybrid"))
+            .seal_to(&peer.keys(None), b"hi", MessageType::Direct, true)
+            .unwrap_err();
+        assert!(
+            matches!(err, TspPathError::Crypto(TspError::PqRequired(_))),
+            "{err}"
         );
     }
 }
