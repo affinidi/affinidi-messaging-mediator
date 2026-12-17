@@ -6,9 +6,117 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.67.0 (2026-12-17)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Breaking — A `pq` mediator refuses classical and unencrypted TSP
+
+- When the mediator's DID's effective posture is `pq`, a TSP message addressed
+  to it that is Ed25519-signed, sealed to X25519, sealed-box or signed-only is
+  refused (`message.tsp.unpack`), it will not seal to a recipient without an
+  `MLKEM768-X25519` key, and it refuses to re-seal a routed hop (routed layers
+  are classical only). Opaque pass-through to local accounts is unaffected. No
+  posture is `pq` unless its DID declares it with the full suite; a VTA
+  refuses to set `pq` today.
+
+### Breaking — refusing deliveries for a `requirePq` account
+
+- A sender to an account that sets `requirePq` now gets a problem report for
+  a classical or unencrypted message that was queued before (R3.6). Nothing
+  changes for an account that does not set it.
+
+### Fixed — the console reports a post-quantum key that does not decode
+
+`DidPqc` lists the DID's keys whose public key does not decode
+(`undecodable_keys`), and `MediatorPqc::issues` reports each one first as
+`MediatorIssue::UndecodableKey`. A corrupted or tampered key used to read as
+"no key", so the DID looked classical rather than broken.
+
+### Added — Post-quantum TSP: ML-DSA-65 signatures and the MLKEM768-X25519 hybrid KEM
+
+- With `post-quantum` and `tsp` (both on by default), the mediator loads its
+  own ML-DSA-65 key (under `authentication`) and `MLKEM768-X25519` key (under
+  `keyAgreement`) when its DID publishes them and its operating secrets hold
+  their private halves. It has no posture setting of its own: it follows its
+  DID's effective `cryptoPosture` (`vta/dids/_shared/0.5` §21).
+- Holding neither key, and not `pq`, every TSP path is unchanged: Ed25519 and
+  X25519, as before.
+- Otherwise, a message addressed to the mediator is opened with its active
+  keys hybrid-first and verified with the sender's key of the scheme its
+  signature names (ML-DSA-65 now verifies too). A message the mediator seals
+  (Trust Task replies, mux events) goes to the key the recipient's document
+  chooses, signed with ML-DSA-65 when the recipient is `hybrid` or `pq`. A
+  reply to a message opened with the hybrid key is sealed under the hybrid
+  too, never downgraded.
+- The console's post-quantum screen shows the mediator's TSP posture and its
+  `MLKEM768-X25519` and ML-DSA-65 keys.
+- Requires affinidi-tsp 0.7.3, affinidi-crypto 0.5.5, affinidi-secrets-resolver
+  0.7.5 and affinidi-did-common 0.6.6.
+
+### Added — `messaging/account` 0.3: an account's post-quantum requirement
+
+- The mediator serves `messaging/account/{add,get,list,update}` 0.3 beside
+  0.1 and 0.2. `add` and `update` take `requirePq`; every account view at 0.3
+  returns it. It is stored per account and off unless set; an `update` that
+  leaves it out keeps it.
+- The account's own controller may set or clear `requirePq` without any
+  self-manage capability, and is never refused `selfChangeDenied` for it. An
+  administrator may set it on any account it may modify.
+- While it is on, a message for the account classified `classical` or
+  `unencrypted` (`messaging/monitor/event` 0.4 rule 11, at the layer
+  addressed to the account) is refused with `e.p.trust.crypto.pq-required`
+  (error code 112) and a `refused` monitor event. Refused: DIDComm v1, a JWE
+  without a hybrid ML-KEM `alg`, JWS and plaintext, a TSP sealed box, a TSP
+  message HPKE-sealed to a receiver that publishes only an X25519 key, and
+  signed-only TSP. A message that cannot be classified (a TSP HPKE message
+  for a receiver publishing more than one TSP key, or whose document cannot
+  be read) is never refused. Messages already queued are not touched.
+- Stored in Redis as the `REQUIRE_PQ` field of the account's `DID:<hash>`
+  hash, and in the fjall and memory stores beside the account; fjall records
+  written before this release read as off. `AccountUpdate` and
+  `DeliveryDecision` gain `require_pq`, and `AccountStore` gains
+  `account_require_pq`.
+- `account/add` with `requirePq` writes it in the same atomic step that
+  creates the account, so the account is never visible without it.
+  `AccountStore::account_create` gains a `require_pq` argument (breaking for
+  a store implemented outside this workspace).
+
+### Added — The console shows and toggles each account's `requirePq`
+
+Against a mediator that serves `messaging/account` 0.3 (0.67.0 and later), the
+Accounts tab gains a `pq` column while any listed account requires it
+(`account/list` 0.3), the Account tab's
+settings panel shows it (`account/get` 0.3), and the account editor (`e`) has a
+`requirePq` row that saves through `account/update` 0.3. Against an older or
+unidentified mediator the console keeps its 0.2 view and offers no row.
+`MediatorConsole` adds `serves_require_pq`, `require_pq_of`,
+`accounts_require_pq` and `set_require_pq`.
+
+An edit saves `requirePq` on its own: it is sent as `account/update` 0.3 and the
+role, flags and limits as 0.2, so the editor refuses an edit changing both
+rather than send two requests the mediator could apply only in part.
+
+### Added — Trust Task proof sets: the mediator verifies them, and signs with one when its DID is hybrid or pq
+
+A request whose `proof` is a set (Trust Tasks §4.7.4) is verified member by
+member, all or nothing; with `post-quantum`, `mldsa65-jcs-2024` is an allowed
+suite beside `eddsa`. A single Ed25519 proof from a classical client is
+accepted as before, and the published-algorithm rule stays off.
+
+A mediator whose DID's effective posture is `hybrid` or `pq`, and whose
+secrets hold its `authentication` Ed25519 and ML-DSA-65 keys, signs its Trust
+Task responses with an Ed25519 + ML-DSA-65 proof set (`proofPurpose`
+`authentication`). A classical mediator keeps the single Ed25519 proof.
+Requires trust-tasks-proof 0.49 (its `ml-dsa` feature is on under
+`post-quantum`).
+
+### Added — the TSP MLKEM768-X25519 key from a VTA bundle
+
+- With the `vta` feature, an operating secret of key type `mlkem768x25519`
+  (vta-sdk 0.112) is loaded from its 32-byte seed, chosen by its key type and
+  never by its multibase prefix. A build without `post-quantum` skips it with
+  a warning. The operational ML-DSA-65 key loads as before, from its seed
+  multicodec.
+- Requires vta-sdk 0.112.
 
 ## 0.66.0 (release/0.66)
 
