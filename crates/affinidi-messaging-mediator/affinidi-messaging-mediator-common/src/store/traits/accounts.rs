@@ -24,18 +24,20 @@ pub trait AccountStore: Send + Sync + std::fmt::Debug {
     /// account. Set through [`account_update`](Self::account_update).
     async fn account_require_pq(&self, did_hash: &str) -> Result<bool, MediatorError>;
 
-    /// Create an account with the given ACLs and optional queue limit, but
-    /// only when the DID has none. Returns the created account, or `None` —
+    /// Create an account with the given ACLs, optional queue limit and
+    /// post-quantum requirement, but only when the DID has none. Returns the created account, or `None` —
     /// having written nothing — when an account already exists.
     ///
     /// The existence check and the write are one atomic step, so an existing
     /// account's role, ACLs, limits, counters and activity are never reset,
-    /// however callers interleave.
+    /// however callers interleave. `require_pq` is written in the same step,
+    /// so an account asked for with it is never visible without it.
     async fn account_create(
         &self,
         did_hash: &str,
         acls: &MediatorACLSet,
         queue_limit: Option<u32>,
+        require_pq: bool,
     ) -> Result<Option<Account>, MediatorError>;
 
     /// Remove an account from the mediator.

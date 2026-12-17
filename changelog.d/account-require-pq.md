@@ -21,6 +21,10 @@
   written before this release read as off. `AccountUpdate` and
   `DeliveryDecision` gain `require_pq`, and `AccountStore` gains
   `account_require_pq`.
+- `account/add` with `requirePq` writes it in the same atomic step that
+  creates the account, so the account is never visible without it.
+  `AccountStore::account_create` gains a `require_pq` argument (breaking for
+  a store implemented outside this workspace).
 
 ### Breaking — refusing deliveries for a `requirePq` account
 

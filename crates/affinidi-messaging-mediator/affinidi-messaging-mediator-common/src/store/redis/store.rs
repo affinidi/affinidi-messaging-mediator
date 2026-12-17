@@ -1555,8 +1555,12 @@ impl AccountStore for RedisStore {
         did_hash: &str,
         acls: &MediatorACLSet,
         queue_limit: Option<u32>,
+        require_pq: bool,
     ) -> Result<Option<Account>, MediatorError> {
-        let Some(account) = self.account_create(did_hash, acls, queue_limit).await? else {
+        let Some(account) = self
+            .account_create(did_hash, acls, queue_limit, require_pq)
+            .await?
+        else {
             return Ok(None);
         };
         // A fresh account starts with no activity. This also collects a record

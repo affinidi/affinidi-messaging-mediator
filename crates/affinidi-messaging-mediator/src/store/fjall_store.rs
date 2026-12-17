@@ -2672,6 +2672,7 @@ impl AccountStore for FjallStore {
         did_hash: &str,
         acls: &MediatorACLSet,
         queue_limit: Option<u32>,
+        require_pq: bool,
     ) -> Result<Option<Account>, MediatorError> {
         let _guard = self.write_lock.lock().await;
         // Checked under the write lock, so an existing account is never
@@ -2697,6 +2698,7 @@ impl AccountStore for FjallStore {
             queue_send_limit: None,
             queue_receive_limit: None,
             is_account: true,
+            require_pq,
             ..counters
         };
         if let Some(limit) = queue_limit {
@@ -2941,7 +2943,8 @@ impl AccountStore for FjallStore {
         // Unconditional: a no-op for an existing account, and it completes a
         // record that holds only queue counters, so the role below is never
         // set on a record without ACLs.
-        self.account_create(admin_did_hash, acls, None).await?;
+        self.account_create(admin_did_hash, acls, None, false)
+            .await?;
         let _guard = self.write_lock.lock().await;
         let mut record: StoredAccount = self
             .accounts

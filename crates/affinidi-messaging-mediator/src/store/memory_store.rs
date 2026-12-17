@@ -1456,6 +1456,7 @@ impl AccountStore for MemoryStore {
         did_hash: &str,
         acls: &MediatorACLSet,
         queue_limit: Option<u32>,
+        require_pq: bool,
     ) -> Result<Option<Account>, MediatorError> {
         let mut state = self.state.lock().await;
         if !state.known_dids.iter().any(|d| d == did_hash) {
@@ -1475,6 +1476,7 @@ impl AccountStore for MemoryStore {
             ..counters
         };
         record.role = AccountType::Standard;
+        record.require_pq = require_pq;
         record.queue_send_limit = None;
         record.queue_receive_limit = None;
         if let Some(limit) = queue_limit {
@@ -1627,7 +1629,8 @@ impl AccountStore for MemoryStore {
         // Unconditional: a no-op for an existing account, and it completes a
         // record that holds only queue counters, so the role below is never
         // set on a record without ACLs.
-        self.account_create(admin_did_hash, acls, None).await?;
+        self.account_create(admin_did_hash, acls, None, false)
+            .await?;
         let mut state = self.state.lock().await;
         if let Some(record) = state.accounts.get_mut(admin_did_hash) {
             record.role = admin_type;

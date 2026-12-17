@@ -786,7 +786,7 @@ pub(super) async fn consume_account_add(
 
     let account = state
         .database
-        .account_create(&target_hash, &acls, None)
+        .account_create(&target_hash, &acls, None, require_pq == Some(true))
         .await?
         .ok_or_else(|| {
             tt_problem(
@@ -796,17 +796,6 @@ pub(super) async fn consume_account_add(
                 StatusCode::CONFLICT,
             )
         })?;
-    // Set the post-quantum requirement before anything else is read back. The
-    // account exists without it for the moment between the two writes; a
-    // message queued in that moment is one the owner could equally have
-    // received before asking for the account.
-    if require_pq == Some(true) {
-        let update = AccountUpdate {
-            require_pq: Some(true),
-            ..Default::default()
-        };
-        state.database.account_update(&target_hash, &update).await?;
-    }
     // Apply a non-standard role if requested (the guards above already authorized it).
     let account = if new_type != AccountType::Standard {
         state

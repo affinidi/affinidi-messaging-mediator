@@ -113,6 +113,7 @@ impl Database {
     /// - `did_hash` - SHA256 hash of the DID
     /// - `acls` - ACLs to apply to the account
     /// - `queue_limit` - Optional queue limit for the account
+    /// - `require_pq` - The account's post-quantum requirement, set in the same script
     ///
     /// Returns `None`, writing nothing, when the account already exists.
     pub(crate) async fn account_create(
@@ -120,6 +121,7 @@ impl Database {
         did_hash: &str,
         acls: &MediatorACLSet,
         queue_limit: Option<u32>,
+        require_pq: bool,
     ) -> Result<Option<Account>, MediatorError> {
         let _span = span!(Level::DEBUG, "add_account", "did_hash" = did_hash,);
 
@@ -150,6 +152,11 @@ end
 if ARGV[3] ~= '' then
     redis.call('HSET', KEYS[1], 'SEND_QUEUE_LIMIT', ARGV[3], 'RECEIVE_QUEUE_LIMIT', ARGV[3])
 end
+if ARGV[4] == '1' then
+    redis.call('HSET', KEYS[1], 'REQUIRE_PQ', '1')
+else
+    redis.call('HDEL', KEYS[1], 'REQUIRE_PQ')
+end
 return 1
 "#,
             )
@@ -157,6 +164,7 @@ return 1
             .arg::<String>(AccountType::Standard.into())
             .arg(acls.to_hex_string())
             .arg(queue_limit.map(|l| l.to_string()).unwrap_or_default())
+            .arg(if require_pq { "1" } else { "0" })
             .invoke_async(&mut con)
             .await
             .map_err(|err| {

@@ -458,7 +458,10 @@ pub trait MediatorStoreExt: MediatorStore {
         acls: &MediatorACLSet,
         queue_limit: Option<u32>,
     ) -> Result<Account, MediatorError> {
-        if let Some(created) = self.account_create(did_hash, acls, queue_limit).await? {
+        if let Some(created) = self
+            .account_create(did_hash, acls, queue_limit, false)
+            .await?
+        {
             return Ok(created);
         }
         self.account_get(did_hash).await?.ok_or_else(|| {
