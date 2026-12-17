@@ -82,7 +82,7 @@ trust-tasks-rs = { version = "0.47.0", default-features = false }
 # and did-webs lines above; do not take one built for affinidi-tdk 0.56 until
 # this workspace moves too. scripts/check-workspace-duplicates.sh fails if it
 # drifts.
-vta-sdk = "0.112"
+vta-sdk = "0.113"
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────
 aws-config = "1.13"
