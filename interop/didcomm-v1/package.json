@@ -9,7 +9,7 @@
     "@credo-ts/askar": "^0.7.5",
     "@credo-ts/core": "^0.7.5",
     "@credo-ts/didcomm": "^0.7.5",
-    "@credo-ts/node": "^0.7.0",
+    "@credo-ts/node": "^0.7.5",
     "@openwallet-foundation/askar-nodejs": "^0.7.1"
   },
   "overrides": {
