@@ -13,6 +13,8 @@ use redis::{Cmd, Pipeline, Value, from_redis_value};
 use tracing::{Instrument, Level, debug, span, warn};
 
 // Redis-backend implementation behind `RedisStore`.
+use super::accounts::REQUIRE_PQ_FIELD;
+
 impl Database {
     /// Replace the ACL for a given DID
     /// Assumes that the checks on can you change the ACL have already been done
@@ -191,15 +193,16 @@ impl Database {
     ) -> Result<Option<DeliveryDecision>, MediatorError> {
         let mut con = self.get_connection().await?;
 
-        let (acl, sender) = if let Some(from_hash) = from_hash {
-            let (on_access_list, acl): (bool, Option<String>) = redis::pipe()
+        let ((acl, require_pq), sender) = if let Some(from_hash) = from_hash {
+            let (on_access_list, fields): (bool, (Option<String>, Option<String>)) = redis::pipe()
                 .atomic()
                 .cmd("SISMEMBER")
                 .arg(self.keys().access_list(to_hash))
                 .arg(from_hash)
-                .cmd("HGET")
+                .cmd("HMGET")
                 .arg(self.keys().did(to_hash))
                 .arg("ACLS")
+                .arg(REQUIRE_PQ_FIELD)
                 .query_async(&mut con)
                 .await
                 .map_err(|err| {
@@ -211,12 +214,15 @@ impl Database {
                     )
                 })?;
 
-            (acl, ops::Sender::Known { on_access_list })
+            (fields, ops::Sender::Known { on_access_list })
         } else {
             // Anonymous sender: the access list is irrelevant, only the
             // recipient's anon_receive bit matters — so skip the membership
             // probe and read the ACL alone.
-            let acl: Option<String> = Cmd::hget(self.keys().did(to_hash), "ACLS")
+            let fields: (Option<String>, Option<String>) = redis::cmd("HMGET")
+                .arg(self.keys().did(to_hash))
+                .arg("ACLS")
+                .arg(REQUIRE_PQ_FIELD)
                 .query_async(&mut con)
                 .await
                 .map_err(|err| {
@@ -228,7 +234,7 @@ impl Database {
                     )
                 })?;
 
-            (acl, ops::Sender::Anonymous)
+            (fields, ops::Sender::Anonymous)
         };
 
         let Some(acl) = acl else {
@@ -251,6 +257,7 @@ impl Database {
         Ok(Some(DeliveryDecision {
             acls,
             access_list_allows,
+            require_pq: require_pq.as_deref() == Some("1"),
         }))
     }
 

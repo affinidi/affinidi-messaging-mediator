@@ -147,6 +147,7 @@ returned; they are kept so a number is never reused.
 | 109 | 403 | `e.p.authorization.relay.untrusted_peer` | No | Relaying peer mediator is not in `relay_trusted_mediators` (was 60) |
 | 110 | 404 | `w.m.database.message.delete.not_found` | No | The message to delete is not there (it may already be deleted) (was 10) |
 | 111 | 403 | `w.m.database.message.delete.permission_denied` | No | The requester is not a party to the message it asked to delete (was 10) |
+| 112 | 403 | `e.p.trust.crypto.pq-required` | No | The recipient's account requires post-quantum protection (`requirePq`) and the message is classical or unencrypted |
 
 ## Codes without a number
 

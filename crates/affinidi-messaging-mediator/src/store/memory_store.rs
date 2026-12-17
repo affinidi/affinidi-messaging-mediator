@@ -148,6 +148,8 @@ struct AccountRecord {
     /// `DID:<hash>` hash with no `ACLS`), but that alone does not make it an
     /// account: it is not admitted, listed, or given ACLs from this record.
     is_account: bool,
+    /// `requirePq` (`messaging/account/update` 0.3).
+    require_pq: bool,
 }
 
 impl Default for AccountRecord {
@@ -162,6 +164,7 @@ impl Default for AccountRecord {
             queue_send_limit: None,
             queue_receive_limit: None,
             is_account: false,
+            require_pq: false,
         }
     }
 }
@@ -1406,6 +1409,9 @@ impl AccountStore for MemoryStore {
         }
         ops::apply_queue_limit(&mut record.queue_send_limit, update.send_queue_limit);
         ops::apply_queue_limit(&mut record.queue_receive_limit, update.receive_queue_limit);
+        if let Some(require_pq) = update.require_pq {
+            record.require_pq = require_pq;
+        }
         if let Some(role) = update.role {
             record.role = role;
             if role.is_admin() {
@@ -1419,6 +1425,15 @@ impl AccountStore for MemoryStore {
 
     async fn account_exists(&self, did_hash: &str) -> Result<bool, MediatorError> {
         Ok(self.state.lock().await.account(did_hash).is_some())
+    }
+
+    async fn account_require_pq(&self, did_hash: &str) -> Result<bool, MediatorError> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .account(did_hash)
+            .is_some_and(|r| r.require_pq))
     }
 
     async fn account_get(&self, did_hash: &str) -> Result<Option<Account>, MediatorError> {
@@ -1796,6 +1811,7 @@ impl AclStore for MemoryStore {
         Ok(Some(DeliveryDecision {
             acls: account.acls.clone(),
             access_list_allows,
+            require_pq: account.require_pq,
         }))
     }
 

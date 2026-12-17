@@ -1546,6 +1546,10 @@ impl AccountStore for RedisStore {
         self.account_get(did_hash).await
     }
 
+    async fn account_require_pq(&self, did_hash: &str) -> Result<bool, MediatorError> {
+        self.account_require_pq(did_hash).await
+    }
+
     async fn account_create(
         &self,
         did_hash: &str,

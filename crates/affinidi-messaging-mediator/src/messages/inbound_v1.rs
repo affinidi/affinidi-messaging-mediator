@@ -260,6 +260,14 @@ async fn deliver_v1_forward(
     let delivery =
         authorize_local_delivery(state, session, Sender::Anonymous, &to_did, Ingress::Relayed)
             .await?;
+    // DIDComm v1 has no post-quantum mode: a recipient that requires it never
+    // takes a v1 envelope, whatever it parses as.
+    delivery.check_pq(
+        session,
+        crate::monitor::classify_frame(inner.as_bytes(), crate::monitor::Protocol::DidCommV1)
+            .or(Some(crate::monitor::Protection::Classical)),
+        None,
+    )?;
 
     // Stored verbatim as the JSON text the recipient's v1 agent expects. A
     // pickup client tells it apart from a v2 envelope the same way this handler

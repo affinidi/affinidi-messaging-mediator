@@ -822,6 +822,10 @@ pub struct DeliveryDecision {
     /// already interpreted per the recipient's allowlist/denylist mode (and,
     /// for an anonymous sender, per its `anon_receive` bit).
     pub access_list_allows: bool,
+    /// The recipient's post-quantum requirement (`messaging/account/update`
+    /// 0.3 `requirePq`): refuse a message for it classified `classical` or
+    /// `unencrypted`.
+    pub require_pq: bool,
 }
 
 // ─── Live streaming state ───────────────────────────────────────────────────
@@ -953,6 +957,9 @@ pub struct AccountUpdate {
     /// Set the role, and admin-set membership with it: an admin role
     /// ([`AccountType::is_admin`]) is listed as an admin, any other is not.
     pub role: Option<AccountType>,
+    /// Set or clear the account's post-quantum requirement
+    /// (`messaging/account/update` 0.3 `requirePq`).
+    pub require_pq: Option<bool>,
 }
 
 /// One change to an account's access list, applied by

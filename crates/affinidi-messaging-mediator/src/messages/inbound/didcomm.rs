@@ -268,6 +268,11 @@ pub(super) async fn handle_inbound_didcomm(
                     let sender = claimed.map_or(Sender::Anonymous, Sender::Claimed);
                     let delivery =
                         authorize_local_delivery(state, session, sender, to_did, Ingress::Direct).await?;
+                    delivery.check_pq(
+                        session,
+                        crate::monitor::classify_frame(message.as_bytes(), crate::monitor::Protocol::DidComm),
+                        None,
+                    )?;
 
                     debug!("Direct delivery message from({:?}) to({}) msg_hash({})", envelope.from_did, to_did, envelope.sha256_hash);
 

@@ -490,6 +490,10 @@ return 1
 ///
 /// The shebang makes Redis refuse the whole script up front when it is out of
 /// memory, rather than fail at a write part-way through.
+/// The `DID:<hash>` hash field holding `requirePq` (`messaging/account/update`
+/// 0.3): `"1"` when set, absent otherwise.
+pub(crate) const REQUIRE_PQ_FIELD: &str = "REQUIRE_PQ";
+
 static ACCOUNT_UPDATE: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
     redis::Script::new(
         r#"#!lua
@@ -508,6 +512,11 @@ for i = 1, 2 do
   end
 end
 if ARGV[4] ~= '' then redis.call('HSET', KEYS[1], 'ROLE_TYPE', ARGV[4]) end
+if ARGV[7] == '1' then
+  redis.call('HSET', KEYS[1], 'REQUIRE_PQ', '1')
+elseif ARGV[7] == '0' then
+  redis.call('HDEL', KEYS[1], 'REQUIRE_PQ')
+end
 if #KEYS > 1 then
   if ARGV[6] == '1' then
     redis.call('SADD', KEYS[2], ARGV[5])
@@ -530,6 +539,29 @@ fn queue_limit_arg(limit: Option<i32>) -> String {
 }
 
 impl Database {
+    /// [`AccountStore::account_require_pq`](crate::store::AccountStore::account_require_pq).
+    pub(crate) async fn account_require_pq(&self, did_hash: &str) -> Result<bool, MediatorError> {
+        let mut con = self.get_connection().await?;
+        let (acls, role, require_pq): (Option<String>, Option<String>, Option<String>) =
+            redis::cmd("HMGET")
+                .arg(self.keys().did(did_hash))
+                .arg("ACLS")
+                .arg("ROLE_TYPE")
+                .arg(REQUIRE_PQ_FIELD)
+                .query_async(&mut con)
+                .await
+                .map_err(|err| {
+                    MediatorError::database_from_redis(
+                        error_codes::DB_OPERATION_ERROR,
+                        did_hash.into(),
+                        &err,
+                        format!("account_require_pq failed: {err}"),
+                    )
+                })?;
+        // An account is a hash with ACLS or ROLE_TYPE (see ACCOUNT_UPDATE).
+        Ok((acls.is_some() || role.is_some()) && require_pq.as_deref() == Some("1"))
+    }
+
     /// [`AccountStore::account_update`](crate::store::AccountStore::account_update):
     /// one script on the account's slot. With cluster mode off the `ADMINS`
     /// set is in the same script; with it on, `ADMINS` is in another slot and
@@ -585,6 +617,11 @@ impl Database {
             .arg(update.role.map(String::from).unwrap_or_default())
             .arg(did_hash)
             .arg(match listing {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "",
+            })
+            .arg(match update.require_pq {
                 Some(true) => "1",
                 Some(false) => "0",
                 None => "",

@@ -19,6 +19,11 @@ pub trait AccountStore: Send + Sync + std::fmt::Debug {
     /// doesn't exist.
     async fn account_get(&self, did_hash: &str) -> Result<Option<Account>, MediatorError>;
 
+    /// The account's post-quantum requirement (`messaging/account` 0.3
+    /// `requirePq`): `false` when it was never set, and for a DID with no
+    /// account. Set through [`account_update`](Self::account_update).
+    async fn account_require_pq(&self, did_hash: &str) -> Result<bool, MediatorError>;
+
     /// Create an account with the given ACLs and optional queue limit, but
     /// only when the DID has none. Returns the created account, or `None` —
     /// having written nothing — when an account already exists.

@@ -4667,6 +4667,7 @@ async fn check_account_update(store: Arc<dyn MediatorStore>) {
         send_queue_limit: Some(10),
         receive_queue_limit: Some(-1),
         role: Some(AccountType::Admin),
+        require_pq: None,
     };
 
     // No account: nothing is written, and none is created.
@@ -4792,6 +4793,71 @@ async fn check_account_update(store: Arc<dyn MediatorStore>) {
     }
 }
 
+/// `requirePq` (`messaging/account/update` 0.3): off for a new account and for
+/// a DID with none; set and cleared through `account_update`, where an update
+/// that leaves it out keeps it; reported by `delivery_decision` for any sender.
+async fn check_account_require_pq(store: Arc<dyn MediatorStore>) {
+    let did = "did_hash_require_pq_target";
+    let sender = "did_hash_require_pq_sender";
+    let set = |on: bool| AccountUpdate {
+        require_pq: Some(on),
+        ..Default::default()
+    };
+
+    assert!(!store.account_require_pq(did).await.expect("no account"));
+    assert!(
+        !store
+            .account_update(did, &set(true))
+            .await
+            .expect("update missing"),
+        "a missing account is not updated"
+    );
+    assert!(!store.account_require_pq(did).await.expect("still none"));
+
+    store
+        .account_add(did, &allow_all(), None)
+        .await
+        .expect("account_add");
+    assert!(!store.account_require_pq(did).await.expect("new account"));
+    let decision = |from: Option<&'static str>| {
+        let store = store.clone();
+        async move {
+            store
+                .delivery_decision(did, from)
+                .await
+                .expect("delivery_decision")
+                .expect("account present")
+                .require_pq
+        }
+    };
+    assert!(!decision(Some(sender)).await);
+    assert!(!decision(None).await);
+
+    assert!(store.account_update(did, &set(true)).await.expect("set"));
+    assert!(store.account_require_pq(did).await.expect("set"));
+    assert!(decision(Some(sender)).await, "a known sender sees it");
+    assert!(decision(None).await, "an anonymous sender sees it");
+
+    // Other members leave it as it is.
+    assert!(
+        store
+            .account_update(
+                did,
+                &AccountUpdate {
+                    send_queue_limit: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("limit update")
+    );
+    assert!(store.account_require_pq(did).await.expect("kept"));
+
+    assert!(store.account_update(did, &set(false)).await.expect("clear"));
+    assert!(!store.account_require_pq(did).await.expect("cleared"));
+    assert!(!decision(Some(sender)).await);
+}
+
 /// `access_list_update` applies `clear`, `add` and `remove` as one step in
 /// that order, admitting `add` against the list `clear` left.
 async fn check_access_list_update(store: Arc<dyn MediatorStore>) {
@@ -4902,6 +4968,7 @@ async fn check_db0_in_sequence(store: Arc<dyn MediatorStore>) {
     // hide them.
     check_admin_roles(store.clone()).await;
     check_account_update(store.clone()).await;
+    check_account_require_pq(store.clone()).await;
     check_access_list_update(store.clone()).await;
     check_account_add_keeps_existing_account(store.clone()).await;
     check_counters_only_record_is_not_an_account(store.clone()).await;
@@ -4987,6 +5054,10 @@ macro_rules! conformance_for {
             #[tokio::test]
             async fn account_update() {
                 check_account_update(ready($ctor).await).await;
+            }
+            #[tokio::test]
+            async fn account_require_pq() {
+                check_account_require_pq(ready($ctor).await).await;
             }
             #[tokio::test]
             async fn access_list_update() {

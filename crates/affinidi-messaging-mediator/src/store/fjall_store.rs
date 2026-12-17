@@ -607,6 +607,10 @@ struct StoredAccount {
     /// account. Records written before the field existed read as accounts.
     #[serde(default = "stored_account_default_is_account")]
     is_account: bool,
+    /// `requirePq` (`messaging/account/update` 0.3). Records written before
+    /// the field existed read as `false`.
+    #[serde(default)]
+    require_pq: bool,
 }
 
 fn stored_account_default_is_account() -> bool {
@@ -2628,6 +2632,9 @@ impl AccountStore for FjallStore {
         }
         ops::apply_queue_limit(&mut record.queue_send_limit, update.send_queue_limit);
         ops::apply_queue_limit(&mut record.queue_receive_limit, update.receive_queue_limit);
+        if let Some(require_pq) = update.require_pq {
+            record.require_pq = require_pq;
+        }
         let mut batch = self.db.batch();
         if let Some(role) = update.role {
             record.role = role;
@@ -2646,6 +2653,10 @@ impl AccountStore for FjallStore {
 
     async fn account_exists(&self, did_hash: &str) -> Result<bool, MediatorError> {
         Ok(self.account_record(did_hash)?.is_some())
+    }
+
+    async fn account_require_pq(&self, did_hash: &str) -> Result<bool, MediatorError> {
+        Ok(self.account_record(did_hash)?.is_some_and(|r| r.require_pq))
     }
 
     async fn account_get(&self, did_hash: &str) -> Result<Option<Account>, MediatorError> {
@@ -3183,6 +3194,7 @@ impl AclStore for FjallStore {
         Ok(Some(DeliveryDecision {
             acls,
             access_list_allows,
+            require_pq: acc.require_pq,
         }))
     }
 
