@@ -101,8 +101,8 @@ impl SecretCache for MediatorSecretCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use affinidi_messaging_mediator_common::secrets::backends::MemoryStore;
     use affinidi_messaging_mediator_common::AdminCredential;
+    use affinidi_messaging_mediator_common::secrets::backends::MemoryStore;
     use std::sync::Arc;
 
     async fn secrets_with_entry(ttl_secs: u64) -> MediatorSecrets {
