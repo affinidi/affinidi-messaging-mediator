@@ -71,6 +71,11 @@ const CONFIG_OVERRIDES_KEY: &str = "MEDIATOR_CONFIG_OVERRIDES";
 /// The hash holding each account's wake record (`messaging/wake/set`), keyed
 /// by DID hash. One key, so it is slot-safe in cluster mode.
 const WAKE_HANDLES_KEY: &str = "WAKE_HANDLES";
+/// The hash of account hash → DID kept in `security.did_privacy_mode =
+/// "permissive"`. One key, so it is slot-safe in cluster mode.
+const DID_RECORDS_KEY: &str = "DID_RECORDS";
+/// The `did_privacy_mode` the store was last started in.
+const DID_PRIVACY_MODE_KEY: &str = "DID_PRIVACY_MODE";
 
 /// Rebuild [`AccountStats`] from the stored hash. A missing field is a
 /// counter never touched, which is zero.
@@ -2905,6 +2910,108 @@ impl AuxiliaryStore for RedisStore {
                     "NA".into(),
                     &e,
                     format!("storing configuration overrides: {e}"),
+                )
+            })
+    }
+
+    async fn did_record_set(&self, did_hash: &str, did: &str) -> Result<(), MediatorError> {
+        let mut conn = self.get_connection().await?;
+        redis::cmd("HSET")
+            .arg(DID_RECORDS_KEY)
+            .arg(did_hash)
+            .arg(did)
+            .exec_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("storing a DID record: {e}"),
+                )
+            })
+    }
+
+    async fn did_records_get(
+        &self,
+        did_hashes: &[String],
+    ) -> Result<HashMap<String, String>, MediatorError> {
+        if did_hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut conn = self.get_connection().await?;
+        let dids: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(DID_RECORDS_KEY)
+            .arg(did_hashes)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("reading DID records: {e}"),
+                )
+            })?;
+        Ok(did_hashes
+            .iter()
+            .zip(dids)
+            .filter_map(|(hash, did)| did.map(|did| (hash.clone(), did)))
+            .collect())
+    }
+
+    async fn did_records_clear(&self) -> Result<usize, MediatorError> {
+        let mut conn = self.get_connection().await?;
+        let err = |e: redis::RedisError| {
+            MediatorError::database_from_redis(
+                error_codes::DB_OPERATION_ERROR,
+                "NA".into(),
+                &e,
+                format!("removing DID records: {e}"),
+            )
+        };
+        let count: usize = redis::cmd("HLEN")
+            .arg(DID_RECORDS_KEY)
+            .query_async(&mut conn)
+            .await
+            .map_err(err)?;
+        redis::cmd("DEL")
+            .arg(DID_RECORDS_KEY)
+            .exec_async(&mut conn)
+            .await
+            .map_err(err)?;
+        Ok(count)
+    }
+
+    async fn did_privacy_mode_get(&self) -> Result<Option<String>, MediatorError> {
+        let mut conn = self.get_connection().await?;
+        redis::cmd("GET")
+            .arg(DID_PRIVACY_MODE_KEY)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("reading the stored DID privacy mode: {e}"),
+                )
+            })
+    }
+
+    async fn did_privacy_mode_set(&self, mode: &str) -> Result<(), MediatorError> {
+        let mut conn = self.get_connection().await?;
+        redis::cmd("SET")
+            .arg(DID_PRIVACY_MODE_KEY)
+            .arg(mode)
+            .exec_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("storing the DID privacy mode: {e}"),
                 )
             })
     }

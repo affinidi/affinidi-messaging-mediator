@@ -302,6 +302,7 @@ values; the template's `Env:` lines list the rest.
 | `STREAMING_ENABLED` | Live delivery over WebSocket. |
 | `LIMIT_MUX_ENABLED` | DID multiplexing. |
 | `PROCESSOR_WAKE_ENABLED` | Ringing an account's device on a sender's `messaging/wake/request` (`[processors.wake]`; on by default). `PROCESSOR_WAKE_PAIR_PER_MINUTE`, `PROCESSOR_WAKE_PAIR_PER_DAY`, `PROCESSOR_WAKE_ADDRESSEE_COALESCE_SECONDS` and `PROCESSOR_WAKE_ADDRESSEE_PER_HOUR` set its rate limits. |
+| `DID_PRIVACY_MODE`, `DID_PRIVACY_MODE_CHANGE` | Whether the account and access-list Trust Tasks carry DID hashes (`strict`) or DIDs (`permissive`), and the confirmation a change of mode needs. A change removes every account but the mediator's and the root admin's: see [did-privacy-mode.md](did-privacy-mode.md). |
 | `MEDIATOR_ALLOW_TEST_IDENTITY` | Lets a release build start with the sample identities committed to this repository. Test deployments only. |
 
 Limits can also be changed at runtime, without a restart, by a root admin

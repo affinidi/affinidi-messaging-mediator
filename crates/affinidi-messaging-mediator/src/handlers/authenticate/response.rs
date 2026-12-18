@@ -329,6 +329,8 @@ pub async fn authentication_response(
         // The challenge is answered: give the DID its account (or refuse it
         // under `explicit_allow`) before any token exists for it.
         super::helpers::register_account_after_proof(&state, &session.did_hash).await?;
+        // In permissive DID privacy mode, the account holds its DID.
+        crate::did_privacy::remember(&state, &session.did).await?;
 
         let old_sid = session.session_id;
         session.session_id = create_random_string(12);

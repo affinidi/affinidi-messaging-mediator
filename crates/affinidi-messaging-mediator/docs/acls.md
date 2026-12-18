@@ -160,6 +160,13 @@ The first path is the one that surprises people: in `explicit_deny` mode,
 step. `explicit_allow` turns off registration at authentication, and with it
 every way a DID can register itself.
 
+Accounts and access-list entries are keyed by the SHA-256 of the DID. Whether
+the account and access-list Trust Tasks name them by that hash or by the DID,
+and whether the mediator also keeps the DID, is `security.did_privacy_mode`
+([did-privacy-mode.md](did-privacy-mode.md)). Changing that mode on a mediator
+with accounts removes them: every account goes through the two paths above
+again.
+
 ---
 
 ## 5. The permission bits

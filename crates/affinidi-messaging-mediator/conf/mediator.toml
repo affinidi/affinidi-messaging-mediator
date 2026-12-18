@@ -405,6 +405,27 @@ trust_task_verification = "enforce"
 ### login that uses it; once the time passes it has no effect.
 tsp_auth_accept_unbound_until = ""
 
+### Env: DID_PRIVACY_MODE
+### What the account, ACL and access-list Trust Tasks carry in their DID
+### (VID) members, and so whether the mediator keeps each account's DID:
+###   "strict"     - DID hashes only (the default). No account or access-list
+###                  entry holds a DID. A DID sent there is refused.
+###   "permissive" - the DIDs themselves. Every account and access-list entry
+###                  also holds its DID. A hash sent there is refused.
+### trust-task-discovery 0.5 states it per task as vidForm. Read at start only.
+### WARNING: changing it on a mediator that has accounts REMOVES every account
+### except the mediator's and the root admin's, with their access lists and
+### queued messages, and needs did_privacy_mode_change below. Choose it before
+### the mediator serves anyone. See docs/did-privacy-mode.md.
+did_privacy_mode = "strict"
+
+### Env: DID_PRIVACY_MODE_CHANGE
+### Confirms a change of did_privacy_mode for one start: "strict-to-permissive"
+### or "permissive-to-strict". Without the one that matches, a mediator whose
+### mode differs from the one its store was last started in refuses to start.
+### Ignored when the mode is unchanged. Remove it once the change is done.
+did_privacy_mode_change = ""
+
 ### Env: ENABLE_INTER_MEDIATOR_RELAY
 ### Explicitly act as an inter-mediator relay (accept anonymous /inbound
 ### forwards from other mediators). Defaults to "false".
