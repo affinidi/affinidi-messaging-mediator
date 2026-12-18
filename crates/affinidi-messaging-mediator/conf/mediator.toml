@@ -85,6 +85,13 @@ mediator_did = ""
 ### no expiry — keep the cache until manually invalidated or a fresh
 ### fetch overwrites it. Default: 30 days.
 # cache_ttl = "30d"
+
+### Env: MEDIATOR_SECRETS_VTA_LOOPBACK_TRANSPORT
+### When the VTA is a local account of this mediator, the refresh places its
+### request in the VTA's queue directly instead of dialling this mediator. If
+### the VTA advertises both DIDComm and TSP through this mediator, this picks
+### one: "didcomm" (default) or "tsp".
+# vta_loopback_transport = "didcomm"
 ### ****************************************************************************************************************************
 ### Server configuration
 ### ****************************************************************************************************************************

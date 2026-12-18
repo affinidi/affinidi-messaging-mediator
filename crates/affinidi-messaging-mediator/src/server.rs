@@ -344,15 +344,7 @@ pub async fn serve_internal(
     let Background {
         queue_snapshot,
         streaming_task,
-    } = spawn_background(
-        &supervisor,
-        &store,
-        &config,
-        &clock,
-        &live_limits,
-        &monitor,
-        &shutdown_token,
-    );
+    } = spawn_background(&supervisor, &store, &config, &clock, &live_limits, &monitor);
 
     let did_resolver = build_did_resolver(&mut config).await?;
 
@@ -426,6 +418,27 @@ pub async fn serve_internal(
     };
 
     start_mux(&shared_state, &supervisor)?;
+    // VTA secrets refresh — load-bearing when present (a stale operating
+    // secret means the mediator silently fails to decrypt its own inbound
+    // DIDComm). Only spawned for VTA-linked deployments. It takes the shared
+    // state so a VTA that is a local account here is refreshed through the
+    // store rather than by dialling this mediator (`tasks::vta_loopback`).
+    // `run_with_state` honours the shutdown token itself; the supervisor's
+    // abort is a backstop.
+    #[cfg(feature = "vta")]
+    if let Some(refresher) = shared_state.config.vta_refresher.clone() {
+        let refresh_token = shutdown_token.clone();
+        let state = shared_state.clone();
+        supervisor.spawn("vta_refresh", true, move || {
+            let refresher = refresher.clone();
+            let refresh_token = refresh_token.clone();
+            let state = state.clone();
+            async move {
+                refresher.run_with_state(refresh_token, state).await;
+                Ok::<(), String>(())
+            }
+        });
+    }
     // Armed wake requests are evaluated again every few seconds, for a
     // message another instance stored; a message stored here wakes them at
     // once. Holds nothing durable, so a restart only drops armed requests.
@@ -755,7 +768,6 @@ fn spawn_background(
     clock: &Arc<dyn affinidi_messaging_mediator_common::types::clock::Clock>,
     live_limits: &crate::common::config::overrides::LiveLimits,
     monitor: &crate::monitor::TrafficMonitor,
-    #[cfg_attr(not(feature = "vta"), allow(unused_variables))] shutdown_token: &CancellationToken,
 ) -> Background {
     // Statistics task — non-load-bearing (metrics only). Runs against any
     // backend via the trait. It also publishes each queue survey for the
@@ -880,23 +892,6 @@ fn spawn_background(
                         warn!("Trust Task claim sweep error: {err}");
                     }
                 }
-            }
-        });
-    }
-
-    // VTA secrets refresh — load-bearing when present (a stale operating
-    // secret means the mediator silently fails to decrypt its own inbound
-    // DIDComm). Only spawned for VTA-linked deployments. `run` honours the
-    // shutdown token itself; the supervisor's abort is a backstop.
-    #[cfg(feature = "vta")]
-    if let Some(refresher) = config.vta_refresher.clone() {
-        let refresh_token = shutdown_token.clone();
-        supervisor.spawn("vta_refresh", true, move || {
-            let refresher = refresher.clone();
-            let refresh_token = refresh_token.clone();
-            async move {
-                refresher.run(refresh_token).await;
-                Ok::<(), String>(())
             }
         });
     }

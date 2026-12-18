@@ -176,6 +176,9 @@ pub(crate) struct ValidatedConfig {
     /// The VTA bundle cache's maximum age, `0` for never.
     #[cfg_attr(not(feature = "vta"), allow(dead_code))]
     secrets_cache_ttl_secs: u64,
+    /// `[secrets] vta_loopback_transport` is `tsp`.
+    #[cfg_attr(not(feature = "vta"), allow(dead_code))]
+    vta_loopback_prefers_tsp: bool,
 }
 
 impl ValidatedConfig {
@@ -188,6 +191,9 @@ impl ValidatedConfig {
             .map_err(config_error_msg)?;
         let secrets_cache_ttl_secs =
             settings::secrets_cache_ttl_or_default(raw.secrets.cache_ttl.as_deref())
+                .map_err(config_error)?;
+        let vta_loopback_prefers_tsp =
+            settings::vta_loopback_prefers_tsp(raw.secrets.vta_loopback_transport.as_deref())
                 .map_err(config_error)?;
         let log_level = settings::log_level(&raw.log_level).map_err(config_error)?;
         let log_json = settings::log_json(&raw.log_json).map_err(config_error)?;
@@ -225,6 +231,7 @@ impl ValidatedConfig {
             limits,
             didcomm_v1,
             secrets_cache_ttl_secs,
+            vta_loopback_prefers_tsp,
         })
     }
 }
@@ -915,7 +922,8 @@ impl ValidatedConfig {
             )
             // Our own DID, so each refresh tick can tell whether the VTA routes
             // back through us and pick REST if it does.
-            .with_mediator_did(result.did.clone());
+            .with_mediator_did(result.did.clone())
+            .with_loopback_prefers_tsp(self.vta_loopback_prefers_tsp);
 
             Some((result, refresher))
         } else {

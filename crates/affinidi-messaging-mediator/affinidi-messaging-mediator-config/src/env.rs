@@ -483,6 +483,10 @@ pub fn apply_env_overrides(config: &mut ConfigRaw) {
 
     env_override!(config.secrets.backend, "MEDIATOR_SECRETS_BACKEND");
     env_override_opt!(config.secrets.cache_ttl, "MEDIATOR_SECRETS_CACHE_TTL");
+    env_override_opt!(
+        config.secrets.vta_loopback_transport,
+        "MEDIATOR_SECRETS_VTA_LOOPBACK_TRANSPORT"
+    );
 }
 
 /// Environment variables that are set but had no effect, each with why. The

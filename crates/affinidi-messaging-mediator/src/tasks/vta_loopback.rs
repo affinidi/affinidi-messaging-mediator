@@ -1,0 +1,1002 @@
+//! The VTA refresh for a VTA that is a local account of this mediator
+//! (affinidi-messaging-mediator#438).
+//!
+//! When the VTA's DIDComm or TSP service routes through this mediator, an
+//! ordinary refresh would open a client websocket back into this same mediator
+//! (or fall back to REST, which the VTA refuses for `vta/contexts/secrets`: it
+//! releases private keys, so it needs a channel that is confidential end to
+//! end). Instead the refresh carries the Trust Task itself:
+//!
+//! 1. it signs the `vta/contexts/secrets` request as the mediator's VTA
+//!    credential ([`DetachedTrustTasks`]);
+//! 2. packs it end to end for the VTA — DIDComm authcrypt from the credential's
+//!    DID, or a TSP message sealed to the VTA's VID (after a relationship
+//!    invite the first time);
+//! 3. stores it straight in the VTA's queue, through the path that notifies a
+//!    live connection;
+//! 4. reads the reply from the credential DID's own queue, taking only the
+//!    message that answers this request (DIDComm `thid`, or the Trust Task
+//!    `threadId` inside a TSP message from the VTA), which it deletes; every
+//!    other message there is left alone;
+//! 5. opens the reply with the credential's key and verifies it as a connected
+//!    client would: signed by the VTA, answering this request.
+//!
+//! No socket and no REST call is made, so the mediator never dials itself.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use affinidi_messaging_mediator_common::did_identity::did_hash;
+use affinidi_messaging_mediator_common::store::prelude::*;
+use affinidi_messaging_mediator_common::store::types::{DeletionAuthority, MessageScope};
+use affinidi_messaging_mediator_common::types::messages::Folder;
+use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
+use async_trait::async_trait;
+use tracing::debug;
+use vta_sdk::client::ClientIdentity;
+use vta_sdk::client::detached::{DetachedRequest, DetachedTrustTasks};
+use vta_sdk::credentials::CredentialBundle;
+use vta_sdk::did_secrets::DidSecretsBundle;
+
+use crate::SharedData;
+
+/// The DIDComm binding's envelope type for a Trust Task
+/// (<https://trusttasks.org/binding/didcomm/0.1>): the body is the document.
+#[cfg(feature = "didcomm")]
+pub(crate) const TRUST_TASK_ENVELOPE_TYPE: &str =
+    "https://trusttasks.org/binding/didcomm/0.1/envelope";
+
+/// How long a loopback refresh waits for the VTA's reply.
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often the credential DID's queue is read while waiting.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The most messages read from the queue per poll.
+const SCAN_LIMIT: u32 = 500;
+
+/// How far before now the reply window opens (see [`ReplyWindow`]).
+const CLOCK_MARGIN: Duration = Duration::from_secs(300);
+
+/// The transport a loopback refresh packs its request for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoopbackTransport {
+    /// DIDComm authcrypt, from the credential's DID to the VTA.
+    #[cfg(feature = "didcomm")]
+    DidComm,
+    /// A TSP message sealed to the VTA's VID.
+    #[cfg(feature = "tsp")]
+    Tsp,
+}
+
+/// Why a loopback refresh did not produce a bundle.
+#[derive(Debug)]
+pub(crate) enum LoopbackError {
+    /// Loopback does not apply here (the credential is not a `did:key`, an
+    /// account is missing): the refresh takes its ordinary path.
+    Unavailable(String),
+    /// Loopback applied and failed: the refresh counts it as a failure.
+    Failed(String),
+}
+
+impl std::fmt::Display for LoopbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(e) => write!(f, "VTA loopback unavailable: {e}"),
+            Self::Failed(e) => write!(f, "VTA loopback failed: {e}"),
+        }
+    }
+}
+
+fn failed(e: impl std::fmt::Display) -> LoopbackError {
+    LoopbackError::Failed(e.to_string())
+}
+
+/// Which transport the loopback uses for `vta_did`, or `None` when the VTA
+/// routes neither DIDComm nor TSP through `mediator_did`.
+///
+/// Only a service that names this mediator counts: a VTA reached through
+/// another mediator is dialled as before. With both, `prefers_tsp` picks
+/// (`[secrets] vta_loopback_transport`, DIDComm by default).
+pub(crate) fn choose_transport(
+    vta_document: &serde_json::Value,
+    mediator_did: &str,
+    #[cfg_attr(not(feature = "tsp"), allow(unused_variables))] prefers_tsp: bool,
+) -> Option<LoopbackTransport> {
+    let caps = vta_sdk::protocol::matching::ServiceCapabilities::from_did_document(vta_document);
+    let through_us = |endpoint: Option<&String>| {
+        endpoint.is_some_and(|e| !mediator_did.is_empty() && e.trim_matches('"') == mediator_did)
+    };
+    let didcomm = cfg!(feature = "didcomm") && through_us(caps.didcomm.as_ref());
+    let tsp = cfg!(feature = "tsp") && through_us(caps.tsp.as_ref());
+    match (didcomm, tsp) {
+        #[cfg(feature = "tsp")]
+        (true, true) if prefers_tsp => Some(LoopbackTransport::Tsp),
+        #[cfg(feature = "didcomm")]
+        (true, _) => Some(LoopbackTransport::DidComm),
+        #[cfg(feature = "tsp")]
+        (false, true) => Some(LoopbackTransport::Tsp),
+        _ => None,
+    }
+}
+
+/// The queues a loopback refresh uses: the VTA's, to deliver into, and the
+/// credential DID's, to read the reply from. Implemented over the mediator's
+/// store ([`StoreMailbox`]); a trait so the exchange can be tested without a
+/// running mediator.
+#[async_trait]
+pub(crate) trait Mailbox: Send + Sync {
+    /// Whether `did` holds an account here.
+    async fn has_account(&self, did: &str) -> Result<bool, String>;
+    /// Store `data` in `to_did`'s queue, sent by `from_did`, notifying a live
+    /// connection of `to_did`.
+    async fn deliver(&self, to_did: &str, from_did: &str, data: &str) -> Result<(), String>;
+    /// The messages in `did`'s inbox that arrived at or after `since_ms`, as
+    /// `(message id, body)`, oldest first.
+    async fn arrivals(&self, did: &str, since_ms: u64) -> Result<Vec<(String, String)>, String>;
+    /// Delete `did`'s own copy of `msg_id`.
+    async fn remove(&self, did: &str, msg_id: &str) -> Result<(), String>;
+}
+
+/// [`Mailbox`] over the mediator's store.
+pub(crate) struct StoreMailbox<'a> {
+    pub state: &'a SharedData,
+}
+
+#[async_trait]
+impl Mailbox for StoreMailbox<'_> {
+    async fn has_account(&self, did: &str) -> Result<bool, String> {
+        self.state
+            .database
+            .account_exists(&did_hash(did))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn deliver(&self, to_did: &str, from_did: &str, data: &str) -> Result<(), String> {
+        let expiry = self.state.clock.unix_secs() + self.state.limits().message_expiry_seconds;
+        crate::messages::store::store_loopback_message(
+            self.state,
+            data,
+            &did_hash(to_did),
+            &did_hash(from_did),
+            expiry,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    async fn arrivals(&self, did: &str, since_ms: u64) -> Result<Vec<(String, String)>, String> {
+        store_arrivals(self.state.database.as_ref(), did, since_ms).await
+    }
+
+    async fn remove(&self, did: &str, msg_id: &str) -> Result<(), String> {
+        store_remove(self.state.database.as_ref(), did, msg_id).await
+    }
+}
+
+async fn store_arrivals(
+    store: &dyn MediatorStore,
+    did: &str,
+    since_ms: u64,
+) -> Result<Vec<(String, String)>, String> {
+    let hash = did_hash(did);
+    let start = format!("{since_ms}-0");
+    let listed = store
+        .list_messages(&hash, Folder::Inbox, Some((&start, "+")), SCAN_LIMIT)
+        .await
+        .map_err(|e| e.to_string())?;
+    let ids: Vec<String> = listed.into_iter().map(|m| m.msg_id).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bodies = store
+        .get_messages(&hash, &ids)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ids
+        .into_iter()
+        .zip(bodies)
+        .filter_map(|(id, m)| m.and_then(|m| m.msg).map(|body| (id, body)))
+        .collect())
+}
+
+async fn store_remove(store: &dyn MediatorStore, did: &str, msg_id: &str) -> Result<(), String> {
+    let hash = did_hash(did);
+    store
+        .delete_message_in(
+            msg_id,
+            MessageScope::Recipient(&hash),
+            DeletionAuthority::Owner {
+                did_hash: hash.clone(),
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The VTAs a TSP relationship invite has been sent to, as
+/// `(credential DID, VTA DID)`. Kept for the life of the process: after a
+/// restart the invite is sent again, which the VTA's relationship state
+/// machine treats as a re-send (or a re-establishment) rather than an error.
+#[derive(Clone, Default)]
+pub(crate) struct TspRelationships(Arc<Mutex<HashSet<(String, String)>>>);
+
+impl TspRelationships {
+    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    fn invited(&self, ours: &str, theirs: &str) -> bool {
+        self.0
+            .lock()
+            .map(|s| s.contains(&(ours.to_string(), theirs.to_string())))
+            .unwrap_or(false)
+    }
+
+    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    fn record(&self, ours: &str, theirs: &str) {
+        if let Ok(mut s) = self.0.lock() {
+            s.insert((ours.to_string(), theirs.to_string()));
+        }
+    }
+}
+
+/// One loopback `vta/contexts/secrets` exchange.
+pub(crate) struct Loopback<'a, M: Mailbox> {
+    pub mailbox: &'a M,
+    pub did_resolver: &'a DIDCacheClient,
+    /// The VTA's routing mediator — this one. Named in a TSP invite's reply
+    /// path.
+    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    pub mediator_did: &'a str,
+    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    pub relationships: &'a TspRelationships,
+    pub timeout: Duration,
+}
+
+impl<M: Mailbox> Loopback<'_, M> {
+    /// Fetch the secrets bundle of `context_id` from the VTA over
+    /// `transport`.
+    pub(crate) async fn fetch_context_secrets(
+        &self,
+        credential: &CredentialBundle,
+        context_id: &str,
+        transport: LoopbackTransport,
+    ) -> Result<DidSecretsBundle, LoopbackError> {
+        let client_did = credential.did.as_str();
+        let vta_did = credential.vta_did.as_str();
+        if !client_did.starts_with("did:key:") {
+            // The credential's key-agreement key is derived from its signing
+            // seed only for a did:key; any other DID's keys live elsewhere.
+            return Err(LoopbackError::Unavailable(
+                "the VTA credential is not a did:key".into(),
+            ));
+        }
+        for (did, what) in [(client_did, "the VTA credential"), (vta_did, "the VTA")] {
+            match self.mailbox.has_account(did).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(LoopbackError::Unavailable(format!(
+                        "{what} ({did}) holds no account on this mediator"
+                    )));
+                }
+                Err(e) => return Err(failed(format!("account lookup: {e}"))),
+            }
+        }
+
+        let secrets = credential_secrets(credential).await?;
+        let tasks = DetachedTrustTasks::new(ClientIdentity::did_key(
+            client_did,
+            credential.private_key_multibase.clone(),
+            vta_did,
+        ));
+        let request = tasks
+            .context_secrets_request(context_id)
+            .await
+            .map_err(failed)?;
+
+        // The reply is looked for among messages that arrive after the request
+        // goes out: what is already in the queue is noted now and never read,
+        // let alone taken. The window starts a little early because a store's
+        // message ids carry its own clock, which may not be ours.
+        let since_ms = now_ms().saturating_sub(CLOCK_MARGIN.as_millis() as u64);
+        let already_queued: HashSet<String> = self
+            .mailbox
+            .arrivals(client_did, since_ms)
+            .await
+            .map_err(|e| failed(format!("read the reply queue: {e}")))?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let window = ReplyWindow {
+            since_ms,
+            already_queued,
+        };
+        let reply = match transport {
+            #[cfg(feature = "didcomm")]
+            LoopbackTransport::DidComm => {
+                self.didcomm_exchange(client_did, vta_did, &secrets, &request, window)
+                    .await?
+            }
+            #[cfg(feature = "tsp")]
+            LoopbackTransport::Tsp => {
+                self.tsp_exchange(client_did, vta_did, &secrets, &request, window)
+                    .await?
+            }
+        };
+        let bundle = tasks
+            .open_context_secrets_reply(&request, reply)
+            .await
+            .map_err(failed)?;
+        if bundle.secrets.is_empty() {
+            return Err(failed("the VTA returned an empty secrets bundle"));
+        }
+        Ok(bundle)
+    }
+
+    #[cfg(feature = "didcomm")]
+    async fn didcomm_exchange(
+        &self,
+        client_did: &str,
+        vta_did: &str,
+        secrets: &ThreadedSecretsResolver,
+        request: &DetachedRequest,
+        window: ReplyWindow,
+    ) -> Result<serde_json::Value, LoopbackError> {
+        let now = now_ms() / 1000;
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        let message = affinidi_messaging_didcomm::message::Message::build(
+            msg_id.clone(),
+            TRUST_TASK_ENVELOPE_TYPE.to_string(),
+            request.document().clone(),
+        )
+        .from(client_did.to_string())
+        .to(vta_did.to_string())
+        .created_time(now)
+        .expires_time(now + self.timeout.as_secs().max(1))
+        .finalize();
+        let (packed, _) = crate::didcomm_compat::pack_encrypted(
+            &message,
+            vta_did,
+            Some(client_did),
+            self.did_resolver,
+            secrets,
+        )
+        .await
+        .map_err(|e| failed(format!("authcrypt to the VTA: {e}")))?;
+        self.mailbox
+            .deliver(vta_did, client_did, &packed)
+            .await
+            .map_err(|e| failed(format!("deliver to the VTA's queue: {e}")))?;
+        debug!(%vta_did, "VTA loopback: DIDComm request queued for the VTA");
+
+        let msg_id = &msg_id;
+        self.await_reply(client_did, window, |body| async move {
+            let (msg, meta) = crate::didcomm_compat::unpack(&body, self.did_resolver, secrets)
+                .await
+                .ok()?;
+            // Only an authenticated, encrypted answer from the VTA to this very
+            // message: anything else in the queue is somebody else's.
+            let from_vta = msg.from.as_deref().map(bare_did) == Some(vta_did);
+            (msg.thid.as_deref() == Some(msg_id.as_str())
+                && from_vta
+                && meta.encrypted
+                && meta.authenticated)
+                .then_some(msg.body)
+        })
+        .await
+    }
+
+    #[cfg(feature = "tsp")]
+    async fn tsp_exchange(
+        &self,
+        client_did: &str,
+        vta_did: &str,
+        secrets: &ThreadedSecretsResolver,
+        request: &DetachedRequest,
+        window: ReplyWindow,
+    ) -> Result<serde_json::Value, LoopbackError> {
+        use affinidi_tsp::message::control::ControlMessage;
+        use affinidi_tsp::{DidVidResolver, MessageType};
+        use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+
+        let identity = crate::tsp_identity::MediatorTspIdentity::derive(
+            client_did,
+            self.did_resolver,
+            secrets,
+        )
+        .await
+        .map_err(|e| failed(format!("the credential's TSP keys: {e}")))?;
+        let vta = DidVidResolver::new(self.did_resolver.clone())
+            .vid_keys(vta_did)
+            .await
+            .map_err(|e| failed(format!("the VTA's TSP keys: {e}")))?;
+        // `seal_to` takes the key the VTA publishes for TSP — the
+        // MLKEM768-X25519 hybrid when it has one — never a weaker one.
+        let seal = |payload: &[u8], kind: MessageType| {
+            identity
+                .seal_to(&vta, payload, kind, false)
+                .map_err(|e| failed(format!("seal to the VTA: {e}")))
+        };
+
+        if !self.relationships.invited(client_did, vta_did) {
+            // §7.2.2: the VTA admits application messages only inside a
+            // relationship. An invite is enough for that; its reply path is
+            // this mediator, then the credential, as the messaging SDK sends.
+            let invite = ControlMessage::invite_routed(vec![
+                self.mediator_did.to_string(),
+                client_did.to_string(),
+            ]);
+            let packed = seal(&invite.encode(), MessageType::Control)?;
+            self.mailbox
+                .deliver(
+                    vta_did,
+                    client_did,
+                    &BASE64_URL_SAFE_NO_PAD.encode(&packed.bytes),
+                )
+                .await
+                .map_err(|e| failed(format!("deliver the TSP invite: {e}")))?;
+            self.relationships.record(client_did, vta_did);
+            debug!(%vta_did, "VTA loopback: TSP relationship invite queued for the VTA");
+        }
+
+        let payload = request.to_bytes().map_err(failed)?;
+        let packed = seal(&payload, MessageType::Direct)?;
+        self.mailbox
+            .deliver(
+                vta_did,
+                client_did,
+                &BASE64_URL_SAFE_NO_PAD.encode(&packed.bytes),
+            )
+            .await
+            .map_err(|e| failed(format!("deliver to the VTA's queue: {e}")))?;
+        debug!(%vta_did, "VTA loopback: TSP request queued for the VTA");
+
+        let request_id = request.id().to_string();
+        let identity = &identity;
+        self.await_reply(client_did, window, |body| {
+            let request_id = request_id.clone();
+            async move {
+                let raw = BASE64_URL_SAFE_NO_PAD.decode(body.trim()).ok()?;
+                if !affinidi_tsp::is_tsp(&raw) {
+                    return None;
+                }
+                // Opening verifies the VTA's signature over the message.
+                let (opened, _) = identity.open(self.did_resolver, &raw, vta_did).await.ok()?;
+                if opened.sender != vta_did
+                    || opened.receiver != client_did
+                    || opened.message_type != MessageType::Direct
+                {
+                    return None;
+                }
+                let doc: serde_json::Value = serde_json::from_slice(&opened.payload).ok()?;
+                (doc.get("threadId").and_then(|t| t.as_str()) == Some(request_id.as_str()))
+                    .then_some(doc)
+            }
+        })
+        .await
+    }
+
+    /// Read `client_did`'s queue until `answers` accepts a message, then
+    /// delete that one message and return what `answers` made of it. A
+    /// message `answers` refuses is never touched, and is not read twice.
+    async fn await_reply<F, Fut>(
+        &self,
+        client_did: &str,
+        window: ReplyWindow,
+        answers: F,
+    ) -> Result<serde_json::Value, LoopbackError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Option<serde_json::Value>>,
+    {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let ReplyWindow {
+            since_ms,
+            already_queued: mut seen,
+        } = window;
+        loop {
+            let arrivals = self
+                .mailbox
+                .arrivals(client_did, since_ms)
+                .await
+                .map_err(|e| failed(format!("read the reply queue: {e}")))?;
+            for (id, body) in arrivals {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(reply) = answers(body).await {
+                    self.mailbox
+                        .remove(client_did, &id)
+                        .await
+                        .map_err(|e| failed(format!("delete the reply: {e}")))?;
+                    return Ok(reply);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(failed(format!(
+                    "no reply from the VTA within {}s",
+                    self.timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+}
+
+/// Where the reply is looked for: messages from `since_ms` on, except those
+/// already queued when the request went out.
+struct ReplyWindow {
+    since_ms: u64,
+    already_queued: HashSet<String>,
+}
+
+/// The credential's signing and key-agreement secrets, in a resolver of their
+/// own: the credential is not one of the mediator's operating identities. No
+/// error names or carries the key material.
+async fn credential_secrets(
+    credential: &CredentialBundle,
+) -> Result<ThreadedSecretsResolver, LoopbackError> {
+    let seed = vta_sdk::did_key::decode_private_key_multibase(&credential.private_key_multibase)
+        .map_err(|_| {
+            LoopbackError::Unavailable("the VTA credential's key does not decode".into())
+        })?;
+    let keys = vta_sdk::did_key::secrets_from_did_key(&credential.did, &seed).map_err(|_| {
+        LoopbackError::Unavailable("the VTA credential's keys cannot be derived".into())
+    })?;
+    let (resolver, _handle) = ThreadedSecretsResolver::new(None).await;
+    resolver
+        .insert_vec(&[keys.signing, keys.key_agreement])
+        .await;
+    Ok(resolver)
+}
+
+#[cfg(feature = "didcomm")]
+fn bare_did(kid: &str) -> &str {
+    kid.split('#').next().unwrap_or(kid)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(all(test, feature = "memory-backend"))]
+mod tests {
+    //! The exchange against the mediator's own memory store and a mock VTA:
+    //! the mock reads its queue, opens the request with its own keys, answers
+    //! as the VTA does (a signed Trust Task response, packed back to the
+    //! requester), and stores the answer in the requester's queue.
+
+    use super::*;
+    use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+    use serde_json::{Value, json};
+
+    const MEDIATOR_DID: &str = "did:example:this-mediator";
+
+    struct Party {
+        did: String,
+        seed: String,
+    }
+
+    fn party() -> Party {
+        let (did, seed, _) = vta_sdk::did_key::generate_did_key().unwrap();
+        Party { did, seed }
+    }
+
+    struct MemMailbox {
+        store: Arc<dyn MediatorStore>,
+        accounts: HashSet<String>,
+    }
+
+    #[async_trait]
+    impl Mailbox for MemMailbox {
+        async fn has_account(&self, did: &str) -> Result<bool, String> {
+            Ok(self.accounts.contains(did))
+        }
+        async fn deliver(&self, to_did: &str, from_did: &str, data: &str) -> Result<(), String> {
+            self.store
+                .store_message(
+                    "test",
+                    data,
+                    &did_hash(to_did),
+                    Some(&did_hash(from_did)),
+                    now_ms() / 1000 + 600,
+                    10_000,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        async fn arrivals(
+            &self,
+            did: &str,
+            since_ms: u64,
+        ) -> Result<Vec<(String, String)>, String> {
+            store_arrivals(self.store.as_ref(), did, since_ms).await
+        }
+        async fn remove(&self, did: &str, msg_id: &str) -> Result<(), String> {
+            store_remove(self.store.as_ref(), did, msg_id).await
+        }
+    }
+
+    async fn resolver() -> DIDCacheClient {
+        DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap()
+    }
+
+    fn credential(client: &Party, vta: &Party) -> CredentialBundle {
+        CredentialBundle {
+            did: client.did.clone(),
+            private_key_multibase: client.seed.clone(),
+            vta_did: vta.did.clone(),
+            vta_url: None,
+        }
+    }
+
+    /// How the mock VTA answers.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answer {
+        /// As the VTA does.
+        Faithfully,
+        /// Signed and packed by someone other than the VTA.
+        #[cfg(feature = "didcomm")]
+        AsStranger,
+        /// On another thread.
+        OffThread,
+    }
+
+    /// The VTA's signed response document to `request`.
+    async fn respond(request: Value, signer: &Party, answer: Answer) -> Value {
+        let req: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(request).unwrap();
+        let payload = json!({
+            "did": "did:example:operating",
+            "secrets": [{
+                "keyId": "did:example:operating#key-0",
+                "keyType": "ed25519",
+                "privateKeyMultibase": "z3u2en7t5LR2WtQH5PfsRMXbK4FiTKX1V4e6zqcFxqvNVoE7",
+            }],
+        });
+        let mut resp = req.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+        resp.issuer = Some(signer.did.clone());
+        resp.recipient = req.issuer.clone();
+        if answer == Answer::OffThread {
+            resp.thread_id = Some("urn:uuid:some-other-request".into());
+        }
+        let key = vta_sdk::trust_task_sign::HolderKey::new(
+            format!(
+                "{}#{}",
+                signer.did,
+                signer.did.trim_start_matches("did:key:")
+            ),
+            signer.seed.clone(),
+        )
+        .unwrap();
+        vta_sdk::trust_task_sign::sign_in_place_with(&mut resp, &key)
+            .await
+            .unwrap();
+        serde_json::to_value(&resp).unwrap()
+    }
+
+    async fn secrets_of(p: &Party) -> ThreadedSecretsResolver {
+        credential_secrets(&CredentialBundle {
+            did: p.did.clone(),
+            private_key_multibase: p.seed.clone(),
+            vta_did: String::new(),
+            vta_url: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Answer every request in the VTA's queue once, as `answer` says.
+    async fn mock_vta(
+        mailbox: Arc<MemMailbox>,
+        vta: Party,
+        #[cfg_attr(not(feature = "didcomm"), allow(unused_variables))] stranger: Party,
+        client_did: String,
+        answer: Answer,
+    ) {
+        let resolver = resolver().await;
+        let (signer, sender) = match answer {
+            #[cfg(feature = "didcomm")]
+            Answer::AsStranger => (&stranger, &stranger),
+            _ => (&vta, &vta),
+        };
+        let signer_secrets = secrets_of(sender).await;
+        let vta_secrets = secrets_of(&vta).await;
+        let mut done: HashSet<String> = HashSet::new();
+        loop {
+            for (id, body) in mailbox.arrivals(&vta.did, 0).await.unwrap() {
+                if !done.insert(id) {
+                    continue;
+                }
+                // DIDComm.
+                #[cfg(feature = "didcomm")]
+                if let Ok((msg, _)) =
+                    crate::didcomm_compat::unpack(&body, &resolver, &vta_secrets).await
+                {
+                    let reply_doc = respond(msg.body.clone(), signer, answer).await;
+                    let reply = affinidi_messaging_didcomm::message::Message::build(
+                        uuid::Uuid::new_v4().to_string(),
+                        TRUST_TASK_ENVELOPE_TYPE.to_string(),
+                        reply_doc,
+                    )
+                    .from(sender.did.clone())
+                    .to(client_did.clone())
+                    .thid(msg.id.clone())
+                    .finalize();
+                    let (packed, _) = crate::didcomm_compat::pack_encrypted(
+                        &reply,
+                        &client_did,
+                        Some(&sender.did),
+                        &resolver,
+                        &signer_secrets,
+                    )
+                    .await
+                    .unwrap();
+                    mailbox
+                        .deliver(&client_did, &sender.did, &packed)
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                // TSP.
+                #[cfg(feature = "tsp")]
+                {
+                    use affinidi_tsp::MessageType;
+                    use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+                    let raw = BASE64_URL_SAFE_NO_PAD.decode(body.trim()).unwrap();
+                    let me = crate::tsp_identity::MediatorTspIdentity::derive(
+                        &vta.did,
+                        &resolver,
+                        &vta_secrets,
+                    )
+                    .await
+                    .unwrap();
+                    let (opened, _) = me.open(&resolver, &raw, &client_did).await.unwrap();
+                    if opened.message_type == MessageType::Control {
+                        continue;
+                    }
+                    let request: Value = serde_json::from_slice(&opened.payload).unwrap();
+                    let reply_doc = respond(request, signer, answer).await;
+                    let from = crate::tsp_identity::MediatorTspIdentity::derive(
+                        &sender.did,
+                        &resolver,
+                        &signer_secrets,
+                    )
+                    .await
+                    .unwrap();
+                    let packed = from
+                        .seal(
+                            &resolver,
+                            &client_did,
+                            &serde_json::to_vec(&reply_doc).unwrap(),
+                            MessageType::Direct,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    mailbox
+                        .deliver(
+                            &client_did,
+                            &sender.did,
+                            &BASE64_URL_SAFE_NO_PAD.encode(&packed.bytes),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    struct Run {
+        result: Result<DidSecretsBundle, LoopbackError>,
+        /// What is left in the requester's queue.
+        left: Vec<(String, String)>,
+        /// What the VTA's queue received.
+        vta_queue: Vec<(String, String)>,
+    }
+
+    async fn run(transport: LoopbackTransport, answer: Answer, timeout: Duration) -> Run {
+        let (client, vta, stranger) = (party(), party(), party());
+        let mailbox = Arc::new(MemMailbox {
+            store: Arc::new(crate::store::MemoryStore::new()),
+            accounts: [client.did.clone(), vta.did.clone()].into(),
+        });
+        // Somebody else's message, already waiting for the requester.
+        mailbox
+            .deliver(&client.did, &stranger.did, "an unrelated message")
+            .await
+            .unwrap();
+
+        let mock = tokio::spawn(mock_vta(
+            mailbox.clone(),
+            Party {
+                did: vta.did.clone(),
+                seed: vta.seed.clone(),
+            },
+            stranger,
+            client.did.clone(),
+            answer,
+        ));
+        let resolver = resolver().await;
+        let relationships = TspRelationships::default();
+        let result = Loopback {
+            mailbox: mailbox.as_ref(),
+            did_resolver: &resolver,
+            mediator_did: MEDIATOR_DID,
+            relationships: &relationships,
+            timeout,
+        }
+        .fetch_context_secrets(&credential(&client, &vta), "mediator", transport)
+        .await;
+        mock.abort();
+        Run {
+            result,
+            left: mailbox.arrivals(&client.did, 0).await.unwrap(),
+            vta_queue: mailbox.arrivals(&vta.did, 0).await.unwrap(),
+        }
+    }
+
+    fn assert_fetched(run: &Run) {
+        let bundle = run.result.as_ref().expect("the loopback fetch succeeds");
+        assert_eq!(bundle.did, "did:example:operating");
+        assert_eq!(bundle.secrets.len(), 1);
+        // The reply was taken; the unrelated message was not.
+        assert_eq!(run.left.len(), 1, "only the unrelated message is left");
+        assert_eq!(run.left[0].1, "an unrelated message");
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn didcomm_request_reaches_the_vta_queue_and_its_reply_is_taken() {
+        let run = run(
+            LoopbackTransport::DidComm,
+            Answer::Faithfully,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_fetched(&run);
+        assert_eq!(run.vta_queue.len(), 1, "one authcrypt request");
+        assert!(
+            !run.vta_queue[0].1.contains("contexts/secrets"),
+            "the request is end-to-end encrypted"
+        );
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn tsp_invite_and_request_reach_the_vta_queue_and_its_reply_is_taken() {
+        let run = run(
+            LoopbackTransport::Tsp,
+            Answer::Faithfully,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_fetched(&run);
+        assert_eq!(
+            run.vta_queue.len(),
+            2,
+            "a relationship invite, then the request"
+        );
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_didcomm_answer_from_anyone_but_the_vta_is_left_alone() {
+        let run = run(
+            LoopbackTransport::DidComm,
+            Answer::AsStranger,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(run.result, Err(LoopbackError::Failed(_))));
+        assert_eq!(run.left.len(), 2, "neither message was taken");
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_didcomm_answer_on_another_thread_is_refused() {
+        let run = run(
+            LoopbackTransport::DidComm,
+            Answer::OffThread,
+            Duration::from_secs(5),
+        )
+        .await;
+        // The DIDComm thread matches, so the message is taken, but the Trust
+        // Task inside answers another request and is refused.
+        assert!(matches!(run.result, Err(LoopbackError::Failed(_))));
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn a_tsp_answer_on_another_thread_is_left_alone() {
+        let run = run(
+            LoopbackTransport::Tsp,
+            Answer::OffThread,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(run.result, Err(LoopbackError::Failed(_))));
+        assert_eq!(run.left.len(), 2, "neither message was taken");
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn without_accounts_the_loopback_does_not_apply() {
+        let (client, vta) = (party(), party());
+        let mailbox = MemMailbox {
+            store: Arc::new(crate::store::MemoryStore::new()),
+            accounts: [vta.did.clone()].into(),
+        };
+        let resolver = resolver().await;
+        let result = Loopback {
+            mailbox: &mailbox,
+            did_resolver: &resolver,
+            mediator_did: MEDIATOR_DID,
+            relationships: &TspRelationships::default(),
+            timeout: Duration::from_secs(1),
+        }
+        .fetch_context_secrets(
+            &credential(&client, &vta),
+            "mediator",
+            LoopbackTransport::DidComm,
+        )
+        .await;
+        assert!(matches!(result, Err(LoopbackError::Unavailable(_))));
+    }
+
+    #[cfg(feature = "didcomm")]
+    fn vta_doc(didcomm: Option<&str>, tsp: Option<&str>) -> Value {
+        let mut service = Vec::new();
+        if let Some(m) = didcomm {
+            service.push(json!({
+                "id": "#didcomm", "type": "DIDCommMessaging",
+                "serviceEndpoint": [{ "uri": m, "accept": ["didcomm/v2"] }],
+            }));
+        }
+        if let Some(m) = tsp {
+            service.push(json!({ "id": "#tsp", "type": "TSPTransport", "serviceEndpoint": m }));
+        }
+        json!({ "id": "did:example:vta", "service": service })
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn the_transport_is_the_one_routed_through_this_mediator() {
+        let other = "did:example:another-mediator";
+        let pick = |d, t, prefers_tsp| choose_transport(&vta_doc(d, t), MEDIATOR_DID, prefers_tsp);
+        assert_eq!(pick(None, None, false), None);
+        assert_eq!(pick(Some(other), Some(other), true), None);
+        assert_eq!(
+            pick(Some(MEDIATOR_DID), None, true),
+            Some(LoopbackTransport::DidComm)
+        );
+        assert_eq!(
+            pick(Some(MEDIATOR_DID), Some(MEDIATOR_DID), false),
+            Some(LoopbackTransport::DidComm)
+        );
+        #[cfg(feature = "tsp")]
+        {
+            assert_eq!(
+                pick(Some(MEDIATOR_DID), Some(MEDIATOR_DID), true),
+                Some(LoopbackTransport::Tsp)
+            );
+            assert_eq!(
+                pick(Some(other), Some(MEDIATOR_DID), false),
+                Some(LoopbackTransport::Tsp)
+            );
+        }
+        assert_eq!(
+            choose_transport(&vta_doc(Some(MEDIATOR_DID), None), "", false),
+            None
+        );
+    }
+}
