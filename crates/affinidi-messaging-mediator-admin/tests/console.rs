@@ -396,3 +396,53 @@ async fn an_admin_adds_and_removes_accounts_and_edits_an_access_list() {
         .await
         .expect("bob reads his own list");
 }
+
+/// `requirePq` and the other account members travel in one
+/// `messaging/account/update` 0.3 request: applied together, and a change the
+/// console refuses leaves `requirePq` as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn require_pq_saves_with_a_role_change_in_one_update() {
+    use specs::account::update::v0_2::AccountType as Role;
+
+    let env = env().await;
+    let bob = env.add_user("bob").await.expect("bob");
+    let root = env.add_user("root").await.expect("root");
+    let admin = env.add_user("admin").await.expect("admin");
+    promote(&env, &root, AccountType::RootAdmin).await;
+    promote(&env, &admin, AccountType::Admin).await;
+    let target = Some(bob.did_hash());
+
+    let console = MediatorConsole::connect(identity(&env, &root))
+        .await
+        .expect("root connects");
+    assert!(console.serves_require_pq());
+    assert_eq!(
+        console.require_pq_of(target.clone()).await.expect("get"),
+        Some(false)
+    );
+    let on = console
+        .update_account_with_require_pq(target.clone(), Some(Role::Standard), None, None, true)
+        .await
+        .expect("role and requirePq in one update");
+    assert!(on);
+    assert_eq!(
+        console.require_pq_of(target.clone()).await.expect("get"),
+        Some(true)
+    );
+
+    // An admin may not grant a privileged role: the whole update is refused
+    // before it is sent, so requirePq is not turned off either.
+    let console = MediatorConsole::connect(identity(&env, &admin))
+        .await
+        .expect("admin connects");
+    assert!(matches!(
+        console
+            .update_account_with_require_pq(target.clone(), Some(Role::Admin), None, None, false)
+            .await,
+        Err(ConsoleError::NotPermitted(_))
+    ));
+    assert_eq!(
+        console.require_pq_of(target).await.expect("get"),
+        Some(true)
+    );
+}

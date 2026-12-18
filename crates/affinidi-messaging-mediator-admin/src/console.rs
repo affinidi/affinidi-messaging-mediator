@@ -952,6 +952,49 @@ impl MediatorConsole {
         Ok(account.require_pq.unwrap_or(false))
     }
 
+    /// Apply an account update that changes `requirePq` together with any of
+    /// role, capability flags and queue limits, as one `messaging/account/update`
+    /// 0.3 request: the mediator checks every member before it writes any, so
+    /// the account is changed whole or not at all. The same rules as
+    /// [`update_account`](Self::update_account) and
+    /// [`set_require_pq`](Self::set_require_pq) apply. Returns the account's
+    /// `requirePq` as the mediator stored it.
+    pub async fn update_account_with_require_pq(
+        &self,
+        target: Target,
+        role: Option<account::update::v0_2::AccountType>,
+        acl: Option<account::update::v0_2::MediatorAcl>,
+        limits: Option<account::update::v0_2::QueueLimits>,
+        require_pq: bool,
+    ) -> Result<bool> {
+        self.require_target(&target, "another account")?;
+        if !self.serves_require_pq() {
+            return Err(ConsoleError::Invalid(
+                "this mediator does not serve requirePq (messaging/account 0.3); upgrade it".into(),
+            ));
+        }
+        if let Some(role) = &role {
+            self.require_admin("changing a role")?;
+            if *role != account::update::v0_2::AccountType::Standard {
+                self.require_root("granting a privileged role needs a rootAdmin")?;
+            }
+        }
+        let account = self
+            .call(
+                "messaging/account/update",
+                self.atm.trust_tasks().account_update_v0_3(
+                    &self.profile,
+                    target,
+                    role.as_ref().map(to_v0_3).transpose()?,
+                    acl.as_ref().map(to_v0_3).transpose()?,
+                    limits.as_ref().map(to_v0_3).transpose()?,
+                    Some(require_pq),
+                ),
+            )
+            .await?;
+        Ok(account.require_pq.unwrap_or(false))
+    }
+
     /// The ACL of each of `did_hashes` (`messaging/acl/get`), and the ones
     /// the mediator does not know. Any account but the console's own needs
     /// an administrator.
@@ -1532,6 +1575,16 @@ async fn bounded_connect<T>(
 }
 
 /// Mode and capabilities from the mediator's record of the account.
+/// A `messaging/account/update` 0.2 member as its 0.3 form. The two versions
+/// share these members' wire shape (0.3 adds `requirePq` beside them), so the
+/// JSON of one reads as the other; anything that does not is refused rather
+/// than sent changed.
+fn to_v0_3<A: serde::Serialize, B: serde::de::DeserializeOwned>(member: &A) -> Result<B> {
+    serde_json::to_value(member)
+        .and_then(serde_json::from_value)
+        .map_err(|e| ConsoleError::Invalid(format!("account update member: {e}")))
+}
+
 fn classify(account: &account::get::v0_2::Account) -> (Mode, Capabilities) {
     use account::get::v0_2::AccountType;
     let (admin, root) = match account.account_type {

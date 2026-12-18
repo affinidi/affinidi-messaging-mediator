@@ -1237,6 +1237,9 @@ fn provision_from_template_payload(payload: TemplateBootstrapPayload) -> Provisi
         digest: String::new(),
         summary,
         payload,
+        // A v1 bundle never carries keys by role (vta-sdk 0.115): those come
+        // only from a key-role template minted at level 2.
+        role_keys: None,
     }
 }
 
