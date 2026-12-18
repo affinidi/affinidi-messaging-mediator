@@ -37,6 +37,7 @@ mod error;
 mod grants;
 mod identity;
 mod live;
+pub mod pqc;
 mod purge;
 
 pub use address_book::{AddressBook, AddressEntry, account_hash};
@@ -44,15 +45,16 @@ pub use address_book::{AddressBook, AddressEntry, account_hash};
 pub use affinidi_messaging_core::ConnState;
 pub use console::{
     ACCESS_LIST_UPDATE_MAX_ENTRIES, ACTIVITY_SINCE, CONFIG_PATCH_SINCE, Capabilities,
-    ConsoleOptions, InspectedMessage, MUX_ADMIN_SINCE, MUX_REVOKE_MAX_ROUNDS, MediatorConsole,
-    Mode, OPERATIONS_SINCE, STATS_SINCE, Target,
+    ConsoleOptions, ENVELOPE_REPORTING_SINCE, InspectedMessage, MEDIATOR_STATS_EXT,
+    MUX_ADMIN_SINCE, MUX_REVOKE_MAX_ROUNDS, MediatorConsole, Mode, OPERATIONS_SINCE,
+    PQC_SURVEY_CONCURRENCY, PQC_SURVEY_MAX, STATS_SINCE, Target, own_by_envelope,
 };
 pub use error::{BoxError, ConsoleError, Result, with_deadline};
 pub use grants::{BulkRevokeOutcome, GrantKey, GrantRevokeResult, GrantSelection, revoke_summary};
 pub use identity::{Identity, IdentityChoice, IdentitySource, ProfileFileSource, StaticIdentities};
 pub use live::{
-    MembershipEvent, MembershipFilter, MonitorEvent, MonitorFeed, MonitorFilter, MonitorUpdate,
-    Unclaimed,
+    EnvelopeProtection, MembershipEvent, MembershipFilter, MonitorEvent, MonitorFeed,
+    MonitorFilter, MonitorUpdate, PqKem, Unclaimed,
 };
 pub use purge::{PURGE_TRANSIT_MARGIN_SECS, PurgePlan, PurgeRequest};
 

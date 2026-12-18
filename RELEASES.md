@@ -90,7 +90,12 @@ first lockstep release from this repository.
 | 0.59 | `release/0.59` | 2026-12-01 | 2026-12-01 | `0.59.0` | 2027-03-01 | supported |
 | 0.60 | `release/0.60` | 2026-12-03 | 2026-12-03 | `0.60.0` | 2027-03-03 | supported |
 | 0.61 | `release/0.61` | 2026-12-08 | 2026-12-08 | `0.61.0` | 2027-03-08 | supported |
-| 0.62 | — | TBD | TBD | — | — | in development on `main` |
+| 0.62 | `release/0.62` | 2026-12-13 | 2026-12-13 | `0.62.0` | 2027-03-13 | supported |
+| 0.63 | `release/0.63` | 2026-12-14 | 2026-12-14 | `0.63.0` | 2027-03-14 | supported |
+| 0.64 | `release/0.64` | 2026-12-15 | 2026-12-15 | `0.64.0` | 2027-03-15 | supported |
+| 0.65 | `release/0.65` | 2026-12-15 | 2026-12-15 | `0.65.1` | 2027-03-15 | supported |
+| 0.66 | `release/0.66` | 2026-12-16 | 2026-12-16 | `0.66.0` | 2027-03-16 | supported |
+| 0.67 | — | TBD | TBD | — | — | in development on `main` |
 
 ## Support
 
@@ -125,6 +130,11 @@ if it does not apply cleanly. A backport carries no changelog notes: a patch's
 changelog is generated from the commit subjects it ships, so `backport.yml`
 removes the `changelog.d/` fragments the cherry-pick adds (and reverts any
 `CHANGELOG.md` change or conflict) in a follow-up commit on the backport PR.
+
+`backport.yml` runs on main when the PR merges, and backports it if the label
+is already there. A label added after the merge starts the same run on main
+for you. On a PR from a fork it cannot (that run's token is read-only), so run
+it by hand: `gh workflow run backport.yml --ref main -f pr=<number>`.
 
 Only fix on the release branch directly when the code there no longer exists on
 `main`: a maintainer adds the `release-direct` label to that PR, and its

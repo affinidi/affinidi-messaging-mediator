@@ -36,6 +36,37 @@ pub(crate) struct OperatingSecret {
     pub key_id: String,
     /// Multibase-encoded private key material. Wiped on drop.
     pub private_key_multibase: String,
+    /// The 32-byte seed of an `mlkem768x25519` TSP key, when this is one
+    /// (`keys/_shared/0.5` §10.4). Such a key is chosen by its key type, not
+    /// its multibase prefix: the seed carries no multicodec, so it is loaded
+    /// from here and `private_key_multibase` is not decoded. Wiped on drop.
+    pub mlkem768_x25519_seed: Option<zeroize::Zeroizing<[u8; 32]>>,
+}
+
+impl OperatingSecret {
+    /// The resolver secret for this key. `Ok(None)` for a TSP hybrid key in a
+    /// build without `post-quantum`, which cannot use it.
+    fn to_secret(&self) -> Result<Option<Secret>, String> {
+        if let Some(seed) = &self.mlkem768_x25519_seed {
+            #[cfg(feature = "post-quantum")]
+            return Secret::from_mlkem768_x25519_seed(Some(&self.key_id), seed.as_slice())
+                .map(Some)
+                .map_err(|e| e.to_string());
+            #[cfg(not(feature = "post-quantum"))]
+            {
+                let _ = seed;
+                tracing::warn!(
+                    key_id = %self.key_id,
+                    "skipping the TSP MLKEM768-X25519 operating key: this build has no \
+                     `post-quantum` feature, so TSP messages sealed to it cannot be opened"
+                );
+                return Ok(None);
+            }
+        }
+        Secret::from_multibase(&self.private_key_multibase, Some(&self.key_id))
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl Drop for OperatingSecret {
@@ -1031,18 +1062,18 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
             let converted = bundle
                 .iter()
                 .map(|entry| {
-                    Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id))
-                        .map_err(|e| {
-                            MediatorError::ConfigError(
-                                error_codes::CONFIG_ERROR,
-                                "NA".into(),
-                                format!(
-                                    "Could not decode VTA operating secret '{}': {e}",
-                                    entry.key_id
-                                ),
-                            )
-                        })
+                    entry.to_secret().map_err(|e| {
+                        MediatorError::ConfigError(
+                            error_codes::CONFIG_ERROR,
+                            "NA".into(),
+                            format!(
+                                "Could not decode VTA operating secret '{}': {e}",
+                                entry.key_id
+                            ),
+                        )
+                    })
                 })
+                .filter_map(Result::transpose)
                 .collect::<Result<Vec<_>, _>>()?;
             super::validate::refuse_sample_operating_keys(&converted)?;
             config.mediator_secrets.insert_vec(&converted).await;
@@ -1620,6 +1651,69 @@ mod tests {
         }
         for bad in ["true", "yes", "1803772800", "2027-03-01", "next month"] {
             assert!(parse_accept_until(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    mod operating_secret {
+        use super::super::OperatingSecret;
+        use affinidi_secrets_resolver::secrets::Secret;
+
+        fn multibase_entry(secret: &Secret) -> OperatingSecret {
+            OperatingSecret {
+                key_id: secret.id.clone(),
+                private_key_multibase: secret.get_private_keymultibase().unwrap(),
+                mlkem768_x25519_seed: None,
+            }
+        }
+
+        #[test]
+        fn an_ed25519_key_loads_from_its_multibase() {
+            let key = Secret::generate_ed25519(Some("did:example:m#key-1"), Some(&[7; 32]));
+            let loaded = multibase_entry(&key).to_secret().unwrap().unwrap();
+            assert_eq!(loaded.id, "did:example:m#key-1");
+            assert_eq!(loaded.get_key_type(), key.get_key_type());
+        }
+
+        /// The operational ML-DSA-65 key (seed codec 0x131b) loads through the
+        /// same multibase path.
+        #[cfg(feature = "post-quantum")]
+        #[test]
+        fn an_ml_dsa_65_key_loads_from_its_multibase() {
+            let key = Secret::generate_ml_dsa_65(Some("did:example:m#key-pq"), Some(&[9; 32]));
+            let loaded = multibase_entry(&key).to_secret().unwrap().unwrap();
+            assert_eq!(loaded.get_key_type(), key.get_key_type());
+            assert_eq!(
+                loaded.get_private_keymultibase().unwrap(),
+                key.get_private_keymultibase().unwrap()
+            );
+        }
+
+        /// A TSP hybrid key loads from its seed; its multibase is never read.
+        #[cfg(feature = "post-quantum")]
+        #[test]
+        fn a_tsp_hybrid_key_loads_from_its_seed() {
+            let entry = OperatingSecret {
+                key_id: "did:example:m#tsp".into(),
+                private_key_multibase: "not multibase at all".into(),
+                mlkem768_x25519_seed: Some(zeroize::Zeroizing::new([3; 32])),
+            };
+            let loaded = entry.to_secret().unwrap().unwrap();
+            let expected =
+                Secret::from_mlkem768_x25519_seed(Some("did:example:m#tsp"), &[3; 32]).unwrap();
+            assert_eq!(loaded.id, "did:example:m#tsp");
+            assert_eq!(loaded.get_key_type(), expected.get_key_type());
+            assert_eq!(loaded.get_public_bytes(), expected.get_public_bytes());
+        }
+
+        #[cfg(not(feature = "post-quantum"))]
+        #[test]
+        fn a_tsp_hybrid_key_is_skipped_without_post_quantum() {
+            let entry = OperatingSecret {
+                key_id: "did:example:m#tsp".into(),
+                private_key_multibase: String::new(),
+                mlkem768_x25519_seed: Some(zeroize::Zeroizing::new([3; 32])),
+            };
+            assert!(entry.to_secret().unwrap().is_none());
         }
     }
 }

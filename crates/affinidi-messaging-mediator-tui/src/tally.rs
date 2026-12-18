@@ -20,7 +20,9 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use affinidi_messaging_mediator_admin::MonitorEvent;
-use affinidi_messaging_mediator_admin::specs::monitor::event::v0_3::{TrafficStage, WireProtocol};
+use affinidi_messaging_mediator_admin::specs::monitor::event::v0_4::{
+    EnvelopeProtection, PqKem, TrafficStage, WireProtocol,
+};
 
 /// The window the "now" rate is measured over.
 const RECENT: Duration = Duration::from_secs(10);
@@ -95,6 +97,59 @@ impl ProtocolMix {
     }
 }
 
+/// Messages that arrived, split by how they were protected on arrival, as
+/// the mediator classified them (`monitor/event` 0.4). `unknown` is a message
+/// it did not classify, or a mediator that does not report the class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnvelopeMix {
+    /// Hybrid post-quantum on every layer.
+    pub pq_hybrid: u64,
+    /// Of those, the weakest layer ML-KEM-768.
+    pub mlkem768: u64,
+    /// Of those, ML-KEM-1024 throughout.
+    pub mlkem1024: u64,
+    /// Encrypted, with no post-quantum KEM on at least one layer.
+    pub classical: u64,
+    /// Signed-only or plaintext.
+    pub unencrypted: u64,
+    /// Not classified.
+    pub unknown: u64,
+}
+
+impl EnvelopeMix {
+    /// Messages with a class.
+    pub fn classified(&self) -> u64 {
+        self.pq_hybrid
+            .saturating_add(self.classical)
+            .saturating_add(self.unencrypted)
+    }
+
+    /// The hybrid post-quantum share of the classified messages, as a
+    /// percentage. Unclassified ones are left out, never counted as
+    /// classical: `None` until something has a class.
+    pub fn pq_share(&self) -> Option<f64> {
+        let classified = self.classified();
+        (classified > 0).then(|| self.pq_hybrid as f64 * 100.0 / classified as f64)
+    }
+
+    fn record(&mut self, envelope: Option<EnvelopeProtection>, kem: Option<PqKem>) {
+        let slot = match envelope {
+            Some(EnvelopeProtection::PqHybrid) => {
+                match kem {
+                    Some(PqKem::Mlkem768) => self.mlkem768 = self.mlkem768.saturating_add(1),
+                    Some(PqKem::Mlkem1024) => self.mlkem1024 = self.mlkem1024.saturating_add(1),
+                    _ => {}
+                }
+                &mut self.pq_hybrid
+            }
+            Some(EnvelopeProtection::Classical) => &mut self.classical,
+            Some(EnvelopeProtection::Unencrypted) => &mut self.unencrypted,
+            _ => &mut self.unknown,
+        };
+        *slot = slot.saturating_add(1);
+    }
+}
+
 /// Totals since the monitor started.
 #[derive(Clone, Debug)]
 pub struct TrafficTally {
@@ -103,6 +158,8 @@ pub struct TrafficTally {
     pub messages: u64,
     /// Those messages, split by wire protocol.
     pub protocols: ProtocolMix,
+    /// Those messages, split by how they were protected on arrival.
+    pub envelopes: EnvelopeMix,
     /// Bytes of the messages that arrived.
     pub bytes: u64,
     /// Messages refused.
@@ -120,6 +177,7 @@ impl TrafficTally {
             started: now,
             messages: 0,
             protocols: ProtocolMix::default(),
+            envelopes: EnvelopeMix::default(),
             bytes: 0,
             refused: 0,
             recent: VecDeque::new(),
@@ -141,6 +199,7 @@ impl TrafficTally {
             TrafficStage::Received => {
                 self.messages = self.messages.saturating_add(1);
                 self.protocols.record(e.protocol);
+                self.envelopes.record(e.envelope, e.pq_kem);
                 self.bytes = self.bytes.saturating_add(size);
                 match self.recent.back_mut() {
                     Some((start, n)) if now.duration_since(*start) < Duration::from_secs(1) => {
@@ -262,6 +321,41 @@ mod tests {
 
     fn event_on(stage: &str, protocol: &str) -> MonitorEvent {
         event_full(stage, "a", "b", 1, protocol)
+    }
+
+    fn arrival_protected(envelope: Option<&str>, kem: Option<&str>) -> MonitorEvent {
+        let mut v = serde_json::to_value(event("received", "a", "b", 1)).unwrap();
+        if let Some(c) = envelope {
+            v["envelope"] = json!(c);
+        }
+        if let Some(k) = kem {
+            v["pqKem"] = json!(k);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn the_pq_share_is_of_classified_arrivals_only() {
+        let t0 = Instant::now();
+        let mut t = TrafficTally::new(t0);
+        assert_eq!(t.envelopes.pq_share(), None, "no traffic, no share");
+        t.record(&arrival_protected(None, None), t0);
+        assert_eq!(t.envelopes.pq_share(), None, "unknown is not classical");
+
+        t.record(&arrival_protected(Some("pqHybrid"), Some("mlkem1024")), t0);
+        t.record(&arrival_protected(Some("pqHybrid"), Some("mlkem768")), t0);
+        t.record(&arrival_protected(Some("classical"), None), t0);
+        t.record(&arrival_protected(Some("unencrypted"), None), t0);
+        let m = t.envelopes;
+        assert_eq!((m.pq_hybrid, m.mlkem1024, m.mlkem768), (2, 1, 1));
+        assert_eq!((m.classical, m.unencrypted, m.unknown), (1, 1, 1));
+        assert!((m.pq_share().unwrap() - 50.0).abs() < 1e-9);
+
+        // Only arrivals count: a later step of the same message does not.
+        let mut stored = serde_json::to_value(arrival_protected(Some("classical"), None)).unwrap();
+        stored["stage"] = json!("stored");
+        t.record(&serde_json::from_value(stored).unwrap(), t0);
+        assert_eq!(t.envelopes.classical, 1);
     }
 
     #[test]

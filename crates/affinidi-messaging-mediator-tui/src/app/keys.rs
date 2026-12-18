@@ -13,7 +13,7 @@ use super::popup::Popup;
 use super::screens::config::is_override;
 use super::state::{GrantQuery, MessageRow, SORTS, grant_key};
 use super::{App, Control, List, Tab, Update};
-use crate::account_edit::AccountEdit;
+use crate::account_edit::{AccountChanges, AccountEdit};
 use crate::requests::Job;
 
 impl App {
@@ -39,7 +39,7 @@ impl App {
             KeyCode::Char('?') => self.s.popup = Some(Popup::Help { scroll: 0 }),
             KeyCode::Char('y') => self.copy_selected(),
             KeyCode::Char(']') => self.load_more(),
-            KeyCode::Char(c @ '1'..='8') => {
+            KeyCode::Char(c @ '1'..='9') => {
                 if let Some(tab) = self.s.tabs().get((c as u8 - b'1') as usize) {
                     self.s.tab = *tab;
                     self.refresh();
@@ -276,7 +276,8 @@ impl App {
                         self.s.account_hash().to_string(),
                         info,
                         self.s.session.root(),
-                    );
+                    )
+                    .with_require_pq(self.s.account_require_pq);
                     self.s.popup = Some(Popup::EditAccount(edit));
                 }
                 None => self
@@ -337,6 +338,7 @@ impl App {
                 .selected_peer()
                 .or_else(|| Some(s.account_hash().to_string())),
             Tab::Grants => s.grants.selected().map(|g| account_hash(&g.did)),
+            Tab::Pqc => s.selected_pqc().map(|r| account_hash(&r.did)),
             Tab::Audit | Tab::Config | Tab::Mux => None,
         }
     }
@@ -442,6 +444,7 @@ impl App {
                 .grants
                 .selected()
                 .map(|g| ("member DID", g.did.to_string())),
+            Tab::Pqc => s.selected_pqc().map(|r| ("DID", r.did.clone())),
         };
         match picked {
             Some((what, text)) => self.copy_out(what, &text),
@@ -773,6 +776,11 @@ impl App {
                 false,
             ),
             Tab::Grants => (&mut s.grants.table, s.grants.rows.len(), false),
+            Tab::Pqc => (
+                &mut s.pqc_table,
+                s.pqc.as_ref().map_or(0, |r| r.known.len()),
+                false,
+            ),
         };
         if len == 0 {
             return;
@@ -813,16 +821,37 @@ impl App {
         }
     }
 
-    /// Send an account edit's changes with `account/update`.
+    /// Send an account edit's changes with `account/update`: one request,
+    /// so the mediator applies all of it or none of it.
     fn save_account(&mut self, mut edit: AccountEdit) {
         let changes = edit.changes();
         let target = (edit.target != self.s.session.did_hash).then(|| edit.target.clone());
         self.spawn(move |c| async move {
-            Update::Done(
-                c.update_account(target, changes.role, changes.acl, changes.limits)
-                    .await
-                    .map(|_| "account updated".to_string()),
-            )
+            let AccountChanges {
+                role,
+                acl,
+                limits,
+                require_pq,
+            } = changes;
+            let result = async {
+                let others = role.is_some() || acl.is_some() || limits.is_some();
+                if let Some(on) = require_pq {
+                    // `requirePq` is an `account/update` 0.3 member: the other
+                    // members travel in the same 0.3 request, so the mediator
+                    // applies all of it or none of it.
+                    if others {
+                        c.update_account_with_require_pq(target, role, acl, limits, on)
+                            .await?;
+                    } else {
+                        c.set_require_pq(target, on).await?;
+                    }
+                } else if others {
+                    c.update_account(target, role, acl, limits).await?;
+                }
+                Ok("account updated".to_string())
+            }
+            .await;
+            Update::Done(result)
         });
     }
 
@@ -901,7 +930,7 @@ fn delete_summary(s: &super::state::State, m: &MessageRow) -> Vec<String> {
         format!("To       {}", who(&m.to)),
         format!(
             "Received {}  ({})",
-            super::format::utc(&m.received_at).to_rfc3339(),
+            super::format::rfc3339_numeric_utc(m.received_at.system_time()),
             human_bytes(Some(m.size))
         ),
     ]

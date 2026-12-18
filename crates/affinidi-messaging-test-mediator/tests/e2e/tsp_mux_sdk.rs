@@ -225,7 +225,7 @@ async fn an_answer_for_another_request_is_left_alone() {
         "type": "https://trusttasks.org/spec/messaging/mux/list/0.1",
         "issuer": principal.did,
         "recipient": mediator,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
         "payload": { "as": "principal" },
     });
     env.atm

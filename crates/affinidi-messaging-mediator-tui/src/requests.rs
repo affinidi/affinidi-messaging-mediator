@@ -26,6 +26,8 @@ pub(crate) enum Job {
     Mux,
     Grants,
     Config,
+    /// The PQC screen's DID documents.
+    Pqc,
     /// The next page of a list, added to what is shown.
     More(crate::app::List),
     /// A message opened for reading.

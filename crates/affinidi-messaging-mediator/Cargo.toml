@@ -94,9 +94,10 @@ didcomm = [
 
 ## Opt-in hybrid post-quantum DIDComm (an Affinidi extension of DIDComm v2.1).
 ## On by default. Opens `ECDH-ES+MLKEM768+A256KW` / `ECDH-1PU+MLKEM768+A256KW`
-## envelopes with the mediator's ML-KEM-768 secret, and packs them for a peer
-## when the DID documents opt in (an ML-KEM-768 key in `keyAgreement` plus the
-## `didcomm/v2;env=pq-hybrid` accept profile). Every other message is standard
+## and `ECDH-ES+MLKEM1024+A256KW` / `ECDH-1PU+MLKEM1024+A256KW` envelopes with
+## the mediator's ML-KEM-768 or ML-KEM-1024 secret, and packs them for a peer
+## when the DID documents opt in (an ML-KEM-768 or ML-KEM-1024 key in
+## `keyAgreement` plus the `didcomm/v2;env=pq-hybrid` accept profile). Every other message is standard
 ## DIDComm v2.1. Relaying a hybrid envelope needs none of this.
 ##
 ## Also verifies a signed (JWS) DIDComm message from a client whose DID
@@ -106,7 +107,10 @@ didcomm = [
 ## resolver cache's `ml-dsa` feature resolves them, and does not count the
 ## ML-DSA key against `max_did_size_in_bytes` (1000), which a 1804 to 3552
 ## character ML-DSA `did:key` would otherwise exceed.
-## The mediator's own keys stay Ed25519 / X25519.
+## The mediator's own DID is classical (Ed25519 / X25519) unless it opts in:
+## the setup tool's `ml-kem-1024` key suite, or `mediator-setup --add-ml-kem`
+## for an already-provisioned self-hosted mediator, publishes ML-KEM-1024 and
+## ML-KEM-768 key-agreement keys beside X25519 plus the `pq-hybrid` profile.
 post-quantum = [
   "didcomm",
   "affinidi-messaging-didcomm/post-quantum",
@@ -116,6 +120,11 @@ post-quantum = [
   "affinidi-did-common/ml-dsa",
   "affinidi-did-resolver-cache-sdk/ml-dsa",
   "affinidi-secrets-resolver/ml-kem",
+  # TSP: the mediator's own ML-DSA-65 and MLKEM768-X25519 keys, and a peer's.
+  "affinidi-secrets-resolver/mlkem768-x25519",
+  "affinidi-tsp?/pq",
+  # Trust Task proof sets: an `mldsa65-jcs-2024` member, signed and verified.
+  "trust-tasks-proof?/ml-dsa",
 ]
 
 ## DIDComm v1 (Aries RFC 0019) — additive alongside DIDComm v2.1, and requires
@@ -157,7 +166,7 @@ aws = ["dep:aws-config", "dep:aws-sdk-ssm", "dep:aws-sdk-s3"]
 
 [build-dependencies]
 # Generates `crate::task_specs` from trust-tasks.lock and the bundles in trust-tasks/.
-trust-tasks-build = "0.4.0"
+trust-tasks-build = "0.5.0"
 
 [dependencies]
 # ── Affinidi Crates ──────────────────────────────────────────────────────
@@ -188,7 +197,7 @@ affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
 ## Optional: Trust Spanning Protocol (activated by `tsp` feature)
 affinidi-tsp = { workspace = true, optional = true }
 ## Multibase/multicodec encoding helpers (needed by didcomm for key encoding)
-affinidi-encoding = { version = "0.2.0", optional = true }
+affinidi-encoding = { version = "0.2.4", optional = true }
 ## Shared types: DatabaseHandler, errors, config structs, secret storage.
 ## Backend features are enabled below via the mediator's own cargo features
 ## so operators only compile the backends their deployment needs.
@@ -202,13 +211,13 @@ affinidi-encoding = { version = "0.2.0", optional = true }
 # names a version that no longer exists locally either, so the guard's "waiting
 # on a sibling" exemption — which requires the requirement to match the local
 # sibling exactly — stops applying and a `wait` becomes a `FAIL`.
-affinidi-messaging-mediator-common = { version = "0.63.0", path = "affinidi-messaging-mediator-common" }
+affinidi-messaging-mediator-common = { version = "0.68.0", path = "affinidi-messaging-mediator-common" }
 ## Raw TOML config schema — the `*ConfigRaw` types are defined here and the
 ## mediator re-exports them; the runtime `Config` + conversions stay local.
 # An EXACT version, for the same reason: the runtime config reads fields an
 # older published config crate lacks. scripts/release_lib.py moves it in
 # lockstep with that crate's own version.
-affinidi-messaging-mediator-config = { version = "0.63.0", path = "affinidi-messaging-mediator-config" }
+affinidi-messaging-mediator-config = { version = "0.68.0", path = "affinidi-messaging-mediator-config" }
 ## CLI parsing for the mediator binary's subcommands (`mediator`,
 ## `mediator rotate-admin`, …). Added in Phase I — pre-Phase-I builds
 ## had no subcommand surface so `main.rs` skipped clap.
@@ -327,7 +336,6 @@ ahash = { workspace = true, features = ["serde"] }
 ## guard (no poison-on-panic, unlike std::sync::Mutex). Already compiled in
 ## the tree via `governor`.
 dashmap = "6.2"
-chrono = { workspace = true, features = ["default", "serde"] }
 hostname = "0.4"
 rand.workspace = true
 regex = "1"
@@ -352,7 +360,7 @@ tikv-jemallocator = { version = "0.8", optional = true }
 [dev-dependencies]
 ## The `/tsp/authenticate` unit test builds a `did:key` multikey; without
 ## `didcomm` nothing else pulls this in.
-affinidi-encoding = "0.2.0"
+affinidi-encoding = "0.2.4"
 lazy_static = "1"
 ## `FjallStore` smoke tests open a temp directory.
 tempfile.workspace = true

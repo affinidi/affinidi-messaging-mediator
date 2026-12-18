@@ -47,6 +47,27 @@
 //! every instance's opted-in subscribers (see the `fanout` module), under the same
 //! filters and standing checks as local ones.
 //!
+//! # Envelope protection
+//!
+//! A subscription opened with `messaging/monitor/subscribe` 0.3 receives
+//! `messaging/monitor/event` 0.4 batches: each traffic event the mediator
+//! classified also says how the message was protected as it arrived
+//! ([`Protection`]: hybrid post-quantum with its ML-KEM parameter set,
+//! classical, or unencrypted). The class is read from what needs no key —
+//! the frame's structure and a JWE's protected header (event 0.4 rule 11) —
+//! and is the weakest of the layers the mediator saw: the envelope addressed
+//! to it, any nested layer it opened, and the end-to-end message a routing
+//! forward relays. A frame it cannot classify carries no class; it is never
+//! guessed. TSP frames are not classified yet: their cleartext envelope does
+//! not say whether the payload is sealed.
+//!
+//! Because a forward's inner layer can lower the class, the `received` event
+//! of a hybrid DIDComm envelope is held (`Arrival`) until the mediator has
+//! opened it, and sent before anything is stored or relayed, so the order of
+//! a message's events is unchanged. Every other `received` event is sent at
+//! once, as before. Older subscriptions are served exactly as before: their
+//! batches carry no class.
+//!
 //! # What a subscription reveals
 //!
 //! Correspondence metadata: who exchanged messages with whom (as DID hashes),
@@ -64,11 +85,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "didcomm")]
 use affinidi_messaging_didcomm::message::Message;
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -101,11 +121,14 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 
 /// The `messaging/monitor/event` version a subscription's batches are sent
 /// in: 0.2 for a subscription opened (or last renewed) with subscribe 0.1,
-/// 0.3 for one opened with subscribe 0.2.
+/// 0.3 for one opened with subscribe 0.2, 0.4 for one opened with
+/// subscribe 0.3. Consumers dispatch on the exact Type URI, so a subscription
+/// never gets a version it did not ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventVersion {
     V0_2,
     V0_3,
+    V0_4,
 }
 
 impl EventVersion {
@@ -113,7 +136,13 @@ impl EventVersion {
         match self {
             EventVersion::V0_2 => "https://trusttasks.org/spec/messaging/monitor/event/0.2",
             EventVersion::V0_3 => "https://trusttasks.org/spec/messaging/monitor/event/0.3",
+            EventVersion::V0_4 => "https://trusttasks.org/spec/messaging/monitor/event/0.4",
         }
+    }
+
+    /// Whether its batches carry mux membership events (0.3 and later).
+    fn carries_membership(self) -> bool {
+        matches!(self, EventVersion::V0_3 | EventVersion::V0_4)
     }
 }
 
@@ -210,10 +239,287 @@ impl Protocol {
     }
 }
 
+/// How a message's envelope was protected as it arrived
+/// (`messaging/monitor/event` 0.4 `envelope`, and `pqKem` for a hybrid one).
+/// Ordered weakest first, so the weakest of several layers is their `min`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Protection {
+    /// No encryption layer: signed-only or plaintext.
+    Unencrypted,
+    /// Encrypted, with no post-quantum KEM on at least one layer.
+    Classical,
+    /// ML-KEM combined with ECDH on every layer; the weakest parameter set.
+    PqHybrid(Kem),
+}
+
+/// An ML-KEM parameter set, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kem {
+    MlKem768,
+    MlKem1024,
+}
+
+impl Protection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Protection::Unencrypted => "unencrypted",
+            Protection::Classical => "classical",
+            Protection::PqHybrid(_) => "pqHybrid",
+        }
+    }
+
+    fn kem(self) -> Option<&'static str> {
+        match self {
+            Protection::PqHybrid(Kem::MlKem768) => Some("mlkem768"),
+            Protection::PqHybrid(Kem::MlKem1024) => Some("mlkem1024"),
+            _ => None,
+        }
+    }
+}
+
+/// Classify a frame from what needs no key (event 0.4 rule 11), or `None`
+/// when it cannot be. TSP is not classified: its cleartext envelope does not
+/// say whether the payload is sealed, and a class is never guessed.
+pub(crate) fn classify_frame(frame: &[u8], protocol: Protocol) -> Option<Protection> {
+    match protocol {
+        Protocol::DidComm => classify_didcomm(frame),
+        Protocol::DidCommV1 => classify_didcomm_v1(frame),
+        Protocol::Tsp => match classify_tsp(frame) {
+            Some(TspPayload::Known(class)) => Some(class),
+            Some(TspPayload::Hpke) | None => None,
+        },
+        Protocol::Other => None,
+    }
+}
+
+/// Classify a TSP message a local account will receive (`messaging/account/update`
+/// 0.3 `requirePq`): a DIDComm JSON inner by its envelope, else by its TSP
+/// payload code. `Err(())` when it is HPKE-sealed and long enough for either
+/// KEM, so only the receiver's published key type can classify it.
+#[cfg(feature = "tsp")]
+pub(crate) fn classify_tsp_stored(bytes: &[u8]) -> Result<Option<Protection>, ()> {
+    if bytes.trim_ascii_start().first() == Some(&b'{') {
+        return Ok(classify_didcomm(bytes));
+    }
+    match classify_tsp(bytes) {
+        Some(TspPayload::Known(class)) => Ok(Some(class)),
+        Some(TspPayload::Hpke) => Err(()),
+        None => Ok(None),
+    }
+}
+
+/// What a TSP frame's payload field says about its protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+enum TspPayload {
+    /// The payload code alone classifies it: a cleartext payload is
+    /// unencrypted, a sealed box (X25519 only) classical, and HPKE-Base
+    /// ciphertext too short to hold the hybrid KEM's encapsulated key
+    /// classical.
+    Known(Protection),
+    /// HPKE-Base ciphertext long enough for either KEM. They share one
+    /// ciphertext code; which one sealed it is the receiver's key type.
+    Hpke,
+}
+
+/// The encapsulated key of TSP's hybrid HPKE KEM, `MLKEM768-X25519`
+/// (affinidi-tsp `crypto::hpke_pq::ENC_LEN`, behind its `pq` feature), plus
+/// the 16-byte AEAD tag: no hybrid ciphertext is shorter.
+#[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+const TSP_PQ_MIN_CIPHERTEXT: usize = 1120 + 16;
+
+/// Classify a TSP frame by the code of its payload field, which follows the
+/// envelope's two VIDs. Read without a key; `None` when the frame does not
+/// parse (event 0.4 rule 11).
+fn classify_tsp(frame: &[u8]) -> Option<TspPayload> {
+    #[cfg(feature = "tsp")]
+    {
+        use affinidi_tsp::message::{envelope::Envelope, wire};
+        let decoded = Envelope::decode_full(frame).ok()?;
+        let at = decoded.header_len;
+        let mut pos = at;
+        if let Some(ct) =
+            wire::decode_variable_data_range(wire::TSP_HPKE_BASE_CIPHERTEXT, frame, &mut pos)
+        {
+            return Some(if ct.len() < TSP_PQ_MIN_CIPHERTEXT {
+                TspPayload::Known(Protection::Classical)
+            } else {
+                TspPayload::Hpke
+            });
+        }
+        let mut pos = at;
+        if wire::decode_variable_data_range(wire::TSP_SEALED_BOX_CIPHERTEXT, frame, &mut pos)
+            .is_some()
+        {
+            return Some(TspPayload::Known(Protection::Classical));
+        }
+        let mut pos = at;
+        if wire::decode_count(wire::TSP_PAYLOAD, frame, &mut pos).is_some() {
+            return Some(TspPayload::Known(Protection::Unencrypted));
+        }
+        None
+    }
+    #[cfg(not(feature = "tsp"))]
+    {
+        let _ = frame;
+        None
+    }
+}
+
+/// A DIDComm v2 frame: a JWE by its key-agreement `alg` (the weakest where
+/// recipients differ), a JWS or a plaintext message as unencrypted.
+fn classify_didcomm(frame: &[u8]) -> Option<Protection> {
+    if frame.trim_ascii_start().first() == Some(&b'{') {
+        // Only the members that classify are kept: the body is skipped, not
+        // copied.
+        #[derive(Deserialize)]
+        struct Recipient {
+            header: Option<RecipientHeader>,
+        }
+        #[derive(Deserialize)]
+        struct RecipientHeader {
+            alg: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Frame {
+            protected: Option<String>,
+            recipients: Option<Vec<Recipient>>,
+            ciphertext: Option<serde::de::IgnoredAny>,
+            payload: Option<serde::de::IgnoredAny>,
+            signatures: Option<serde::de::IgnoredAny>,
+            signature: Option<serde::de::IgnoredAny>,
+            #[serde(rename = "type")]
+            typ: Option<serde::de::IgnoredAny>,
+            id: Option<serde::de::IgnoredAny>,
+        }
+        let f: Frame = serde_json::from_slice(frame).ok()?;
+        if f.ciphertext.is_some() {
+            let header = f.protected.as_deref().and_then(protected_alg);
+            let per_recipient = f
+                .recipients
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.header?.alg);
+            // The weakest `alg` any recipient was given; a JWE naming none
+            // cannot be classified.
+            return header
+                .into_iter()
+                .chain(per_recipient)
+                .map(|a| alg_class(&a))
+                .min();
+        }
+        if f.payload.is_some() && (f.signatures.is_some() || f.signature.is_some()) {
+            return Some(Protection::Unencrypted);
+        }
+        if f.typ.is_some() && f.id.is_some() {
+            return Some(Protection::Unencrypted);
+        }
+        return None;
+    }
+    let text = std::str::from_utf8(frame).ok()?;
+    let parts: Vec<&str> = text.trim().split('.').collect();
+    match parts.len() {
+        5 => protected_alg(parts[0]).map(|a| alg_class(&a)),
+        3 => Some(Protection::Unencrypted),
+        _ => None,
+    }
+}
+
+/// A DIDComm v1 frame: an encrypted envelope is classical (v1 has no
+/// post-quantum mode); a plaintext message unencrypted.
+fn classify_didcomm_v1(frame: &[u8]) -> Option<Protection> {
+    #[derive(Deserialize)]
+    struct Frame {
+        protected: Option<serde::de::IgnoredAny>,
+        ciphertext: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "@type")]
+        typ: Option<serde::de::IgnoredAny>,
+    }
+    let f: Frame = serde_json::from_slice(frame).ok()?;
+    if f.ciphertext.is_some() && f.protected.is_some() {
+        Some(Protection::Classical)
+    } else if f.typ.is_some() {
+        Some(Protection::Unencrypted)
+    } else {
+        None
+    }
+}
+
+/// The `alg` of a base64url JWE protected header.
+fn protected_alg(protected: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(protected.trim_end_matches('='))
+        .ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v["alg"].as_str().map(str::to_string)
+}
+
+/// A JWE key-agreement `alg`: hybrid when it combines ML-KEM with ECDH
+/// (`ECDH-ES+MLKEM1024+A256KW`, `ECDH-1PU+MLKEM768+A256KW`, …), else classical.
+fn alg_class(alg: &str) -> Protection {
+    if alg.contains("+MLKEM1024+") {
+        Protection::PqHybrid(Kem::MlKem1024)
+    } else if alg.contains("+MLKEM768+") {
+        Protection::PqHybrid(Kem::MlKem768)
+    } else {
+        Protection::Classical
+    }
+}
+
+/// A frame's `received` event, from [`TrafficMonitor::received`]. Pass it to
+/// [`with_arrival`] around the frame's handling, and read [`Arrival::envelope`]
+/// for its `refused` event.
+#[must_use = "handle the frame inside with_arrival, so a held received event is sent"]
+pub(crate) struct Arrival {
+    state: Arc<std::sync::Mutex<ArrivalState>>,
+}
+
+struct ArrivalState {
+    class: Option<Protection>,
+    /// Whether the frame's message was accepted for another party: stored
+    /// for an account, or queued for relay. Otherwise, if handled without
+    /// error, it was the mediator's own traffic.
+    transit: bool,
+    /// The `received` event, while it is held.
+    held: Option<TrafficEvent>,
+    /// A TSP frame of HPKE-Base ciphertext whose KEM is the receiver's key
+    /// type, not yet resolved.
+    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    awaits_receiver_key: bool,
+    tx: broadcast::Sender<Arc<TrafficEvent>>,
+}
+
+impl ArrivalState {
+    /// Send the held `received` event, with the class as it now stands.
+    fn release(&mut self) {
+        if let Some(mut event) = self.held.take() {
+            event.envelope = self.class;
+            if self.tx.receiver_count() > 0 {
+                let _ = self.tx.send(Arc::new(event));
+            }
+        }
+    }
+}
+
+impl Arrival {
+    /// The frame's envelope class as the layers seen so far make it.
+    pub(crate) fn envelope(&self) -> Option<Protection> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).class
+    }
+
+    fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release();
+    }
+}
+
 /// One observed step in one message's life. Metadata only.
 #[derive(Clone, Debug)]
 pub struct TrafficEvent {
-    pub at: DateTime<Utc>,
+    pub at: SystemTime,
     pub direction: Direction,
     pub stage: Stage,
     pub channel: Channel,
@@ -226,13 +532,16 @@ pub struct TrafficEvent {
     /// `(code, detail)` for a refusal or failure.
     pub outcome: Option<(String, Option<String>)>,
     pub latency_ms: Option<u64>,
+    /// How the message was protected as it arrived, where classified. Sent
+    /// only in `messaging/monitor/event` 0.4 batches.
+    pub envelope: Option<Protection>,
 }
 
 impl TrafficEvent {
     /// A bare event; set the optional members with struct update syntax.
     pub fn new(direction: Direction, stage: Stage, channel: Channel, protocol: Protocol) -> Self {
         Self {
-            at: Utc::now(),
+            at: affinidi_time::now(),
             direction,
             stage,
             channel,
@@ -244,12 +553,28 @@ impl TrafficEvent {
             message_type: None,
             outcome: None,
             latency_ms: None,
+            envelope: None,
         }
+    }
+
+    /// The event as a batch of `version` carries it: `envelope` and `pqKem`
+    /// only at 0.4, whose subscribers asked for them.
+    fn to_json_for(&self, version: EventVersion) -> Value {
+        let mut v = self.to_json();
+        if version == EventVersion::V0_4
+            && let Some(p) = self.envelope
+        {
+            v["envelope"] = json!(p.as_str());
+            if let Some(kem) = p.kem() {
+                v["pqKem"] = json!(kem);
+            }
+        }
+        v
     }
 
     fn to_json(&self) -> Value {
         let mut v = json!({
-            "occurredAt": self.at,
+            "occurredAt": crate::common::time::rfc3339(self.at),
             "direction": self.direction.as_str(),
             "stage": self.stage.as_str(),
             "channel": self.channel.as_str(),
@@ -306,7 +631,7 @@ impl MembershipChange {
 /// key material. Accounts are DID hashes, as in [`TrafficEvent`].
 #[derive(Clone, Debug)]
 pub struct MembershipEvent {
-    pub at: DateTime<Utc>,
+    pub at: SystemTime,
     pub change: MembershipChange,
     /// The connection's principal (DID hash).
     pub principal: String,
@@ -324,7 +649,7 @@ pub struct MembershipEvent {
 impl MembershipEvent {
     fn to_json(&self) -> Value {
         let mut v = json!({
-            "occurredAt": self.at,
+            "occurredAt": crate::common::time::rfc3339(self.at),
             "change": self.change.as_str(),
             "principal": self.principal,
             "member": self.member,
@@ -346,9 +671,222 @@ tokio::task_local! {
     static CHANNEL: Channel;
 }
 
-/// Run `f` with `channel` as the current inbound channel.
-pub(crate) async fn with_channel<F: std::future::Future>(channel: Channel, f: F) -> F::Output {
-    CHANNEL.scope(channel, f).await
+tokio::task_local! {
+    /// The arrival being handled: its envelope class, and its `received`
+    /// event while that is held for the layers the mediator opens.
+    static ARRIVAL: Arc<std::sync::Mutex<ArrivalState>>;
+}
+
+/// Run `f`, the handling of the frame `arrival` is for, with `channel` as
+/// the current inbound channel. A `received` event still held when `f` ends
+/// (the frame failed before its layers were opened) is sent then, classified
+/// by the layers seen; and the frame is counted toward the mediator's
+/// received-by-envelope totals (`messaging/stats/show` 0.2).
+///
+/// A message accepted for another party counts toward
+/// `totals.receivedByEnvelope`; one the mediator handled for itself, toward
+/// its own-traffic counts; a frame that failed, toward neither.
+pub(crate) async fn with_arrival<T, E, F: std::future::Future<Output = Result<T, E>>>(
+    state: &SharedData,
+    channel: Channel,
+    arrival: &Arrival,
+    f: F,
+) -> F::Output {
+    // The handler's future is large; boxed here, the scopes wrapping it
+    // move a pointer, not the future, so a deep handler keeps its stack.
+    let out = arrival_scope(channel, arrival, Box::pin(f)).await;
+    let (class, transit) = {
+        let s = arrival.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.class, s.transit)
+    };
+    if transit {
+        count_envelope(state, class, Purpose::Transit).await;
+    } else if out.is_ok() {
+        count_envelope(state, class, Purpose::Own).await;
+    }
+    out
+}
+
+/// Whose message an arrival carried, for the envelope counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// Accepted for another party.
+    Transit,
+    /// Addressed to the mediator, which acted on it.
+    Own,
+}
+
+/// Report that the message of the frame being handled was accepted for
+/// another party: stored for an account, or queued for relay. Outside an
+/// arrival it does nothing.
+pub(crate) fn accepted_for_delivery() {
+    let _ =
+        ARRIVAL.try_with(|state| state.lock().unwrap_or_else(|e| e.into_inner()).transit = true);
+}
+
+/// [`with_arrival`] without the counting.
+async fn arrival_scope<F: std::future::Future>(
+    channel: Channel,
+    arrival: &Arrival,
+    f: F,
+) -> F::Output {
+    let out = CHANNEL
+        .scope(channel, ARRIVAL.scope(arrival.state.clone(), f))
+        .await;
+    arrival.release();
+    out
+}
+
+/// Count one arrival toward the received-by-envelope totals. A failed count
+/// is logged, never the frame's failure.
+async fn count_envelope(state: &SharedData, class: Option<Protection>, purpose: Purpose) {
+    use affinidi_messaging_mediator_common::store::StatCounter;
+    let counter = match (purpose, class) {
+        (Purpose::Transit, Some(Protection::PqHybrid(_))) => StatCounter::ReceivedPqHybrid,
+        (Purpose::Transit, Some(Protection::Classical)) => StatCounter::ReceivedClassical,
+        (Purpose::Transit, Some(Protection::Unencrypted)) => StatCounter::ReceivedUnencrypted,
+        (Purpose::Transit, None) => StatCounter::ReceivedUnclassified,
+        (Purpose::Own, Some(Protection::PqHybrid(_))) => StatCounter::OwnPqHybrid,
+        (Purpose::Own, Some(Protection::Classical)) => StatCounter::OwnClassical,
+        (Purpose::Own, Some(Protection::Unencrypted)) => StatCounter::OwnUnencrypted,
+        (Purpose::Own, None) => StatCounter::OwnUnclassified,
+    };
+    // The per-KEM split is of the transit count only.
+    let kem = match (purpose, class) {
+        (Purpose::Transit, Some(Protection::PqHybrid(Kem::MlKem768))) => {
+            Some(StatCounter::ReceivedMlKem768)
+        }
+        (Purpose::Transit, Some(Protection::PqHybrid(Kem::MlKem1024))) => {
+            Some(StatCounter::ReceivedMlKem1024)
+        }
+        _ => None,
+    };
+    for counter in std::iter::once(counter).chain(kem) {
+        if let Err(e) = state.database.stats_increment(counter, 1).await {
+            tracing::debug!("envelope counter {counter:?} not incremented: {e}");
+        }
+    }
+}
+
+/// Report that the mediator opened the envelope of the frame being handled:
+/// `all_layers_pq` says whether every layer it decrypted was hybrid
+/// post-quantum, and `relayed` is the end-to-end message a routing forward
+/// carries. Either can lower the frame's class; then its held `received`
+/// event is sent. Call it before anything of the frame is stored or relayed.
+/// Outside an arrival, or with no subscriber, it does nothing.
+#[cfg(feature = "didcomm")]
+pub(crate) fn opened_envelope(all_layers_pq: bool, relayed: Option<&[u8]>) {
+    let _ = ARRIVAL.try_with(|state| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Protection::PqHybrid(_)) = state.class
+            && !all_layers_pq
+        {
+            state.class = Some(Protection::Classical);
+        }
+        if let Some(relayed) = relayed {
+            // An inner layer that cannot be classified leaves the message's
+            // class unknown: it is not guessed (event 0.4 rule 11).
+            state.class = match (state.class, classify_didcomm(relayed)) {
+                (Some(outer), Some(inner)) => Some(outer.min(inner)),
+                _ => None,
+            };
+        }
+        state.release();
+    });
+}
+
+/// Report a layer the mediator peeled from the frame being handled (a relay
+/// re-wrap): `layer` is what it found inside, which can lower the class. The
+/// held `received` event stays held for the layers still to open.
+#[cfg(feature = "didcomm")]
+pub(crate) fn peeled_layer(layer: &[u8]) {
+    let _ = ARRIVAL.try_with(|state| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.class = match (state.class, classify_didcomm(layer)) {
+            (Some(outer), Some(inner)) => Some(outer.min(inner)),
+            _ => None,
+        };
+    });
+}
+
+/// Whether the TSP frame being handled still waits on its receiver's key
+/// type to be classified (HPKE-Base ciphertext long enough for either KEM).
+#[cfg(feature = "tsp")]
+pub(crate) fn tsp_awaits_receiver_key() -> bool {
+    ARRIVAL
+        .try_with(|state| {
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.class.is_none() && state.awaits_receiver_key
+        })
+        .unwrap_or(false)
+}
+
+/// Classify the HPKE-sealed TSP frame being handled by the KEM of the key
+/// that opens it (event 0.4 rule 11): `Some(true)` for the
+/// `MLKEM768-X25519` hybrid, `Some(false)` for X25519, `None` when the
+/// receiver's key could not be resolved, which leaves it unknown. Its held
+/// `received` event stays held for [`envelope_unopened`] or the layer inside.
+#[cfg(feature = "tsp")]
+pub(crate) fn tsp_receiver_key(hybrid: Option<bool>) {
+    let _ = ARRIVAL.try_with(|state| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.awaits_receiver_key && state.class.is_none() {
+            state.class = hybrid.map(|pq| {
+                if pq {
+                    Protection::PqHybrid(Kem::MlKem768)
+                } else {
+                    Protection::Classical
+                }
+            });
+            state.awaits_receiver_key = false;
+        }
+    });
+}
+
+/// Report the message a TSP layer addressed to the mediator carried, which
+/// it relays: it can lower the frame's class. An inner HPKE ciphertext of
+/// unknown KEM leaves a classical outer layer classical, since either KEM is
+/// at least that; under anything else it leaves the class unknown.
+#[cfg(feature = "tsp")]
+pub(crate) fn peeled_tsp_layer(inner: &[u8]) {
+    let _ = ARRIVAL.try_with(|state| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = if inner.trim_ascii_start().first() == Some(&b'{') {
+            classify_didcomm(inner).map(TspPayload::Known)
+        } else {
+            classify_tsp(inner)
+        };
+        state.class = match (state.class, inner) {
+            (Some(outer), Some(TspPayload::Known(inner))) => Some(outer.min(inner)),
+            (Some(outer), Some(TspPayload::Hpke)) if outer <= Protection::Classical => Some(outer),
+            _ => None,
+        };
+    });
+}
+
+/// Report that the class of the frame being handled is final — it will not
+/// be opened (it is sealed to a local account), or every layer the mediator
+/// opens is seen — and send its held `received` event.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+pub(crate) fn envelope_unopened() {
+    let _ = ARRIVAL.try_with(|state| state.lock().unwrap_or_else(|e| e.into_inner()).release());
+}
+
+/// The end-to-end message `msg` relays, when it is a routing forward: its
+/// first attachment, base64 or inline JSON.
+#[cfg(feature = "didcomm")]
+pub(crate) fn forwarded_message(msg: &Message) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    if msg.typ != "https://didcomm.org/routing/2.0/forward" {
+        return None;
+    }
+    let data = &msg.attachments.as_ref()?.first()?.data;
+    if let Some(b64) = &data.base64 {
+        return base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(b64.trim_end_matches('='))
+            .ok();
+    }
+    data.json.as_ref().and_then(|j| serde_json::to_vec(j).ok())
 }
 
 /// The channel the current inbound frame arrived on; `Internal` outside one.
@@ -413,21 +951,47 @@ pub(crate) fn refusal_outcome(
 }
 
 impl TrafficMonitor {
-    /// A frame arrived from `sender` (the session's DID hash).
+    /// A frame arrived from `sender` (the session's DID hash). Its
+    /// `received` event is sent now, unless it is a hybrid DIDComm envelope:
+    /// then it is held until the mediator has opened it (see
+    /// [`opened_envelope`]) or its handling ends ([`with_arrival`]).
     pub(crate) fn received(
         &self,
         sender: &str,
         channel: Channel,
         protocol: Protocol,
         frame: &[u8],
-    ) {
-        self.emit(|| TrafficEvent {
+    ) -> Arrival {
+        // Classified with or without a subscriber: the stats count it.
+        let class = classify_frame(frame, protocol);
+        // Built only when a subscription exists, like every other event.
+        let event = self.is_active().then(|| TrafficEvent {
             msg_id: Some(sha256::digest(frame)),
             from: Some(sender.to_string()),
             to: frame_recipient(frame, protocol),
             size: Some(frame.len() as u64),
+            envelope: class,
             ..TrafficEvent::new(Direction::Inbound, Stage::Received, channel, protocol)
         });
+        // A hybrid DIDComm envelope can be lowered by a layer inside it; an
+        // HPKE-sealed TSP frame waits on its receiver's key type.
+        let awaits_receiver_key =
+            protocol == Protocol::Tsp && classify_tsp(frame) == Some(TspPayload::Hpke);
+        let hold = awaits_receiver_key
+            || (protocol == Protocol::DidComm && matches!(class, Some(Protection::PqHybrid(_))));
+        let mut state = ArrivalState {
+            class,
+            transit: false,
+            held: event,
+            awaits_receiver_key,
+            tx: self.tx.clone(),
+        };
+        if !hold {
+            state.release();
+        }
+        Arrival {
+            state: Arc::new(std::sync::Mutex::new(state)),
+        }
     }
 
     /// A frame from `sender` was refused with `error`.
@@ -437,6 +1001,7 @@ impl TrafficMonitor {
         channel: Channel,
         protocol: Protocol,
         frame: &[u8],
+        envelope: Option<Protection>,
         error: &affinidi_messaging_mediator_common::errors::MediatorError,
     ) {
         self.emit(|| TrafficEvent {
@@ -445,6 +1010,7 @@ impl TrafficMonitor {
             to: frame_recipient(frame, protocol),
             size: Some(frame.len() as u64),
             outcome: Some(refusal_outcome(error)),
+            envelope,
             ..TrafficEvent::new(Direction::Inbound, Stage::Refused, channel, protocol)
         });
     }
@@ -557,6 +1123,7 @@ impl TrafficMonitor {
     /// (see the [`ForwardingObserver`] impl below) — a queued relay is not a
     /// relayed one.
     pub(crate) fn queued_for_relay(&self, from: &str, to: &str, body: &str, protocol: Protocol) {
+        accepted_for_delivery();
         self.emit(|| TrafficEvent {
             msg_id: Some(sha256::digest(body)),
             from: Some(from.to_string()),
@@ -604,6 +1171,9 @@ pub(crate) struct Filter {
     pub channels: Option<Vec<String>>,
     pub message_type_prefixes: Option<Vec<String>>,
     pub failures_only: Option<bool>,
+    /// Envelope classes (`messaging/monitor/subscribe` 0.3). An event the
+    /// mediator did not classify never matches.
+    pub envelopes: Option<Vec<String>>,
 }
 
 impl Filter {
@@ -632,6 +1202,14 @@ impl Filter {
                 return false;
             }
         }
+        if let Some(envelopes) = &self.envelopes {
+            let Some(p) = e.envelope else {
+                return false;
+            };
+            if !envelopes.iter().any(|x| x == p.as_str()) {
+                return false;
+            }
+        }
         !(self.failures_only == Some(true) && e.outcome.is_none())
     }
 
@@ -648,6 +1226,7 @@ impl Filter {
         set(&mut v, "protocols", &self.protocols);
         set(&mut v, "channels", &self.channels);
         set(&mut v, "messageTypePrefixes", &self.message_type_prefixes);
+        set(&mut v, "envelopes", &self.envelopes);
         if let Some(f) = self.failures_only {
             v["failuresOnly"] = json!(f);
         }
@@ -735,7 +1314,7 @@ pub(crate) enum MonitorError {
 /// Mutable state of one subscription.
 struct Settings {
     tap: Tap,
-    expires_at: DateTime<Utc>,
+    expires_at: SystemTime,
     max_eps: u64,
     /// Set, under this lock, when the subscription ends because its owner's
     /// standing lapsed: a renewal that already holds this subscription is
@@ -888,7 +1467,7 @@ impl std::fmt::Debug for TrafficMonitor {
 /// What a successful subscribe returns.
 pub(crate) struct Granted {
     pub subscription_id: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     pub tap: Tap,
     pub max_eps: u64,
 }
@@ -998,7 +1577,7 @@ impl TrafficMonitor {
         max_eps: u64,
         delivery: Delivery,
     ) -> Result<Granted, MonitorError> {
-        let expires_at = Utc::now() + chrono::Duration::seconds(lease_seconds as i64);
+        let expires_at = affinidi_time::now() + Duration::from_secs(lease_seconds);
 
         if let Some(id) = renew {
             let sub = self
@@ -1244,13 +1823,14 @@ impl DeliveryTask {
                 _ = self.cancel.cancelled() => break,
                 received = self.rx.recv() => match received {
                     Ok(event) => {
-                        let (keep, max_eps) = {
+                        let (keep, max_eps, version) = {
                             let s = self.settings.lock().await;
                             (
                                 s.tap.traffic
                                     && s.tap.filter.matches(&event)
                                     && !self.is_own_management(&event),
                                 s.max_eps,
+                                s.tap.version,
                             )
                         };
                         if !keep {
@@ -1260,7 +1840,7 @@ impl DeliveryTask {
                             pending.dropped += 1;
                             continue;
                         }
-                        pending.events.push(event.to_json());
+                        pending.events.push(event.to_json_for(version));
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         if self.settings.lock().await.tap.traffic {
@@ -1297,7 +1877,7 @@ impl DeliveryTask {
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = flush.tick() => {
-                    let expired = self.settings.lock().await.expires_at <= Utc::now();
+                    let expired = self.settings.lock().await.expires_at <= affinidi_time::now();
                     if expired {
                         break;
                     }
@@ -1415,7 +1995,7 @@ impl DeliveryTask {
                 {
                     let mut s = self.settings.lock().await;
                     s.ended = true;
-                    s.expires_at = Utc::now();
+                    s.expires_at = affinidi_time::now();
                 }
                 self.subscriptions.remove(&self.subscription_id);
                 self.deliver(pending, seq).await;
@@ -1484,6 +2064,15 @@ impl DeliveryTask {
             pending.membership_dropped = 0;
             self.dropped.fetch_add(n, Ordering::Relaxed);
         }
+        // Events are serialised as they are queued. A renewal at another
+        // subscribe version since then must not leave 0.4 members in a batch
+        // of an older version, which its consumers would refuse whole.
+        if version != EventVersion::V0_4 {
+            for event in pending.events.iter_mut().filter_map(Value::as_object_mut) {
+                event.remove("envelope");
+                event.remove("pqKem");
+            }
+        }
         let count = (pending.events.len() + pending.membership.len()) as u64;
 
         let Some(uuid) = self
@@ -1503,11 +2092,11 @@ impl DeliveryTask {
             "seq": next_seq,
             "events": pending.events,
             "dropped": pending.dropped,
-            "expiresAt": expires_at,
+            "expiresAt": crate::common::time::rfc3339(expires_at),
         });
         // `membership` and `membershipDropped` go on every batch of a
         // subscription that opted in, and on no other (event 0.3 rule 7).
-        if membership && version == EventVersion::V0_3 {
+        if membership && version.carries_membership() {
             payload["membership"] = json!(pending.membership);
             payload["membershipDropped"] = json!(pending.membership_dropped);
             // Event 0.3 has no member for it; its batch-level `ext` carries
@@ -1582,7 +2171,7 @@ impl DeliveryTask {
     /// Authcrypt a signed batch in the Trust Tasks DIDComm binding envelope.
     #[cfg(feature = "didcomm")]
     async fn pack_didcomm(&self, signed: Value) -> Result<String, String> {
-        let now = Utc::now().timestamp().max(0) as u64;
+        let now = crate::common::time::unix_secs(affinidi_time::now());
         let mediator_did = &self.state.config.mediator_did;
         let message = Message::build(
             Uuid::new_v4().to_string(),
@@ -1780,7 +2369,8 @@ mod tests {
     #[tokio::test]
     async fn the_inbound_channel_is_visible_inside_its_scope_only() {
         assert_eq!(current_channel(), Channel::Internal);
-        let inside = with_channel(Channel::Websocket, async { current_channel() }).await;
+        let arrival = TrafficMonitor::new().received("a", Channel::Websocket, Protocol::Tsp, b"x");
+        let inside = arrival_scope(Channel::Websocket, &arrival, async { current_channel() }).await;
         assert_eq!(inside, Channel::Websocket);
         assert_eq!(current_channel(), Channel::Internal);
     }
@@ -1904,7 +2494,7 @@ mod tests {
 
     fn membership(change: MembershipChange, principal: &str, member: &str) -> MembershipEvent {
         MembershipEvent {
-            at: Utc::now(),
+            at: affinidi_time::now(),
             change,
             principal: principal.into(),
             member: member.into(),
@@ -1977,6 +2567,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // event 0.3 is still served, to subscribe 0.2.
     fn membership_events_match_the_spec_and_carry_metadata_only() {
         use crate::task_specs::messaging::monitor::event::v0_3::Payload;
         let attached = membership(MembershipChange::Attached, "p", "m").to_json();
@@ -1996,7 +2587,7 @@ mod tests {
             "dropped": 0,
             "membership": [attached, detached],
             "membershipDropped": 0,
-            "expiresAt": Utc::now(),
+            "expiresAt": crate::common::time::rfc3339(affinidi_time::now()),
         });
         serde_json::from_value::<Payload>(batch.clone())
             .unwrap_or_else(|e| panic!("not an event 0.3 batch: {e}\n{batch:#}"));
@@ -2036,5 +2627,390 @@ mod tests {
         assert_eq!(v["stage"], "refused");
         assert_eq!(v["outcome"]["code"], "code");
         assert!(v.get("body").is_none() && v.get("message").is_none());
+    }
+
+    fn jwe(algs: &[&str]) -> Vec<u8> {
+        use base64::Engine as _;
+        let protected = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(json!({ "alg": algs[0], "enc": "A256GCM" }).to_string());
+        let recipients: Vec<Value> = algs[1..]
+            .iter()
+            .map(|a| json!({ "header": { "alg": a, "kid": "did:example:bob#k" }, "encrypted_key": "x" }))
+            .collect();
+        json!({ "protected": protected, "recipients": recipients, "iv": "x", "ciphertext": "x", "tag": "x" })
+            .to_string()
+            .into_bytes()
+    }
+
+    const PQ1024: &str = "ECDH-ES+MLKEM1024+A256KW";
+    const PQ768: &str = "ECDH-1PU+MLKEM768+A256KW";
+    const CLASSICAL: &str = "ECDH-ES+A256KW";
+
+    /// A forward relaying `inner`, as the mediator unpacks it.
+    #[cfg(feature = "didcomm")]
+    fn forward(inner: &[u8]) -> Message {
+        use base64::Engine as _;
+        Message::build(
+            "f".to_string(),
+            "https://didcomm.org/routing/2.0/forward".to_string(),
+            json!({ "next": "did:example:bob" }),
+        )
+        .attachment(
+            affinidi_messaging_didcomm::message::Attachment::base64(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(inner),
+            )
+            .finalize(),
+        )
+        .finalize()
+    }
+
+    #[test]
+    fn envelopes_are_classified_by_their_weakest_alg() {
+        use Protection::*;
+        let c = |f: &[u8]| classify_frame(f, Protocol::DidComm);
+        assert_eq!(c(&jwe(&[PQ1024])), Some(PqHybrid(Kem::MlKem1024)));
+        assert_eq!(c(&jwe(&[PQ768])), Some(PqHybrid(Kem::MlKem768)));
+        assert_eq!(c(&jwe(&[CLASSICAL])), Some(Classical));
+        // Recipients given different algs: the weakest is the message's.
+        assert_eq!(
+            c(&jwe(&[PQ1024, PQ1024, PQ768])),
+            Some(PqHybrid(Kem::MlKem768))
+        );
+        assert_eq!(c(&jwe(&[PQ1024, CLASSICAL])), Some(Classical));
+        // Compact serialisation.
+        let json = jwe(&[PQ1024]);
+        let v: Value = serde_json::from_slice(&json).unwrap();
+        let compact = format!("{}.k.iv.ct.tag", v["protected"].as_str().unwrap());
+        assert_eq!(c(compact.as_bytes()), Some(PqHybrid(Kem::MlKem1024)));
+        // Signed-only and plaintext.
+        assert_eq!(c(br#"{"payload":"x","signatures":[]}"#), Some(Unencrypted));
+        assert_eq!(c(b"h.p.s"), Some(Unencrypted));
+        assert_eq!(
+            c(br#"{"id":"1","type":"https://example/x","body":{}}"#),
+            Some(Unencrypted)
+        );
+        // Never guessed.
+        assert_eq!(c(b"not json"), None);
+        assert_eq!(c(br#"{"protected":"!!","ciphertext":"x"}"#), None);
+        assert_eq!(classify_frame(b"anything", Protocol::Tsp), None);
+        assert_eq!(
+            classify_frame(
+                br#"{"protected":"x","iv":"x","ciphertext":"x","tag":"x"}"#,
+                Protocol::DidCommV1
+            ),
+            Some(Classical)
+        );
+        assert_eq!(
+            classify_frame(
+                br#"{"@type":"https://didcomm.org/x","@id":"1"}"#,
+                Protocol::DidCommV1
+            ),
+            Some(Unencrypted)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_classical_received_event_is_sent_at_once() {
+        let monitor = TrafficMonitor::new();
+        let mut rx = monitor.tx.subscribe();
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[CLASSICAL]));
+        let e = rx.try_recv().expect("sent before the frame is handled");
+        assert_eq!(e.stage, Stage::Received);
+        assert_eq!(e.envelope, Some(Protection::Classical));
+        arrival_scope(Channel::Rest, &arrival, async {}).await;
+        assert!(rx.try_recv().is_err(), "sent once");
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_hybrid_received_event_waits_for_the_layers_inside() {
+        let monitor = TrafficMonitor::new();
+        let mut rx = monitor.tx.subscribe();
+        let frame = jwe(&[PQ1024]);
+
+        // Every layer hybrid: held until opened, then hybrid.
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
+        assert!(rx.try_recv().is_err(), "held for the inner layers");
+        let relayed = jwe(&[PQ768]);
+        arrival_scope(Channel::Rest, &arrival, async {
+            opened_envelope(true, forwarded_message(&forward(&relayed)).as_deref());
+            assert_eq!(
+                rx.try_recv().expect("sent once opened").envelope,
+                Some(Protection::PqHybrid(Kem::MlKem768)),
+                "the weakest layer's set"
+            );
+        })
+        .await;
+        assert!(rx.try_recv().is_err(), "sent once");
+
+        // A classical end-to-end message under a hybrid outer layer.
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
+        let relayed = jwe(&[CLASSICAL]);
+        arrival_scope(Channel::Rest, &arrival, async {
+            opened_envelope(true, forwarded_message(&forward(&relayed)).as_deref());
+        })
+        .await;
+        assert_eq!(rx.try_recv().unwrap().envelope, Some(Protection::Classical));
+
+        // A nested layer the mediator opened was not hybrid.
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
+        arrival_scope(Channel::Rest, &arrival, async {
+            opened_envelope(false, None)
+        })
+        .await;
+        assert_eq!(rx.try_recv().unwrap().envelope, Some(Protection::Classical));
+
+        // An inner layer it cannot read: unknown, not guessed.
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
+        arrival_scope(Channel::Rest, &arrival, async {
+            opened_envelope(true, Some(b"garbage"));
+        })
+        .await;
+        assert_eq!(rx.try_recv().unwrap().envelope, None);
+        assert_eq!(arrival.envelope(), None);
+
+        // Sealed to a local account: never opened, the outer class stands.
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
+        arrival_scope(Channel::Rest, &arrival, async { envelope_unopened() }).await;
+        assert_eq!(
+            rx.try_recv().unwrap().envelope,
+            Some(Protection::PqHybrid(Kem::MlKem1024))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_received_event_is_sent_when_handling_fails() {
+        let monitor = TrafficMonitor::new();
+        let mut rx = monitor.tx.subscribe();
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[PQ1024]));
+        arrival_scope(Channel::Rest, &arrival, async {}).await;
+        let e = rx.try_recv().expect("sent when the scope ends");
+        assert_eq!(e.stage, Stage::Received);
+        assert_eq!(e.envelope, Some(Protection::PqHybrid(Kem::MlKem1024)));
+    }
+
+    #[cfg(feature = "tsp")]
+    mod tsp {
+        use super::super::*;
+        use affinidi_tsp::MessageType;
+        use affinidi_tsp::message::direct;
+
+        const SIGNING: [u8; 32] = [7; 32];
+        const RECEIVER: [u8; 32] = [9; 32];
+
+        fn hpke(len: usize) -> Vec<u8> {
+            direct::pack(
+                &vec![0; len],
+                MessageType::Direct,
+                "did:example:a",
+                "did:example:b",
+                &SIGNING,
+                &RECEIVER,
+            )
+            .unwrap()
+            .bytes
+        }
+
+        #[test]
+        fn the_payload_code_classifies_a_tsp_frame() {
+            let sealed = direct::pack_sealed_box(
+                b"hi",
+                MessageType::Direct,
+                "did:example:a",
+                "did:example:b",
+                &SIGNING,
+                &RECEIVER,
+            )
+            .unwrap()
+            .bytes;
+            let signed = direct::pack_signed_only(
+                b"hi",
+                MessageType::Direct,
+                "did:example:a",
+                "did:example:b",
+                &SIGNING,
+            )
+            .unwrap()
+            .bytes;
+            assert_eq!(
+                classify_tsp(&sealed),
+                Some(TspPayload::Known(Protection::Classical))
+            );
+            assert_eq!(
+                classify_tsp(&signed),
+                Some(TspPayload::Known(Protection::Unencrypted))
+            );
+            assert_eq!(
+                classify_tsp(&hpke(16)),
+                Some(TspPayload::Known(Protection::Classical)),
+                "too short to hold a hybrid encapsulated key"
+            );
+            assert_eq!(
+                classify_tsp(&hpke(2000)),
+                Some(TspPayload::Hpke),
+                "either KEM fits"
+            );
+            assert_eq!(classify_tsp(b"not tsp"), None);
+            assert_eq!(
+                classify_frame(&signed, Protocol::Tsp),
+                Some(Protection::Unencrypted)
+            );
+            assert_eq!(classify_frame(&hpke(2000), Protocol::Tsp), None);
+        }
+
+        #[tokio::test]
+        async fn a_long_hpke_frame_waits_for_its_receivers_key() {
+            let monitor = TrafficMonitor::new();
+            let mut rx = monitor.tx.subscribe();
+            let frame = hpke(2000);
+
+            let arrival = monitor.received("a", Channel::Rest, Protocol::Tsp, &frame);
+            assert!(rx.try_recv().is_err(), "held for the receiver's key");
+            arrival_scope(Channel::Rest, &arrival, async {
+                assert!(tsp_awaits_receiver_key());
+                tsp_receiver_key(Some(false));
+                assert!(!tsp_awaits_receiver_key());
+                envelope_unopened();
+            })
+            .await;
+            assert_eq!(rx.try_recv().unwrap().envelope, Some(Protection::Classical));
+
+            let arrival = monitor.received("a", Channel::Rest, Protocol::Tsp, &frame);
+            arrival_scope(Channel::Rest, &arrival, async {
+                tsp_receiver_key(Some(true));
+                envelope_unopened();
+            })
+            .await;
+            assert_eq!(
+                rx.try_recv().unwrap().envelope,
+                Some(Protection::PqHybrid(Kem::MlKem768))
+            );
+
+            // Unresolvable: unknown, not guessed.
+            let arrival = monitor.received("a", Channel::Rest, Protocol::Tsp, &frame);
+            arrival_scope(Channel::Rest, &arrival, async { tsp_receiver_key(None) }).await;
+            assert_eq!(rx.try_recv().unwrap().envelope, None);
+
+            // A short one is classified on arrival and not held.
+            let _arrival = monitor.received("a", Channel::Rest, Protocol::Tsp, &hpke(16));
+            assert_eq!(rx.try_recv().unwrap().envelope, Some(Protection::Classical));
+        }
+
+        #[tokio::test]
+        async fn a_relayed_tsp_layer_can_lower_the_class() {
+            let monitor = TrafficMonitor::new();
+            let frame = hpke(2000);
+            let signed = direct::pack_signed_only(
+                b"hi",
+                MessageType::Direct,
+                "did:example:a",
+                "did:example:b",
+                &SIGNING,
+            )
+            .unwrap()
+            .bytes;
+            for (inner, want) in [
+                // Either KEM is at least classical, under a classical layer.
+                (hpke(2000), Some(Protection::Classical)),
+                (signed, Some(Protection::Unencrypted)),
+                (b"garbage".to_vec(), None),
+            ] {
+                let arrival = monitor.received("a", Channel::Rest, Protocol::Tsp, &frame);
+                arrival_scope(Channel::Rest, &arrival, async {
+                    tsp_receiver_key(Some(false));
+                    peeled_tsp_layer(&inner);
+                })
+                .await;
+                assert_eq!(arrival.envelope(), want);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_accepted_message_is_transit() {
+        let monitor = TrafficMonitor::new();
+        let transit = |arrival: &Arrival| arrival.state.lock().unwrap().transit;
+
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[CLASSICAL]));
+        arrival_scope(Channel::Rest, &arrival, async {}).await;
+        assert!(!transit(&arrival), "handled by the mediator for itself");
+
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[CLASSICAL]));
+        arrival_scope(Channel::Rest, &arrival, async { accepted_for_delivery() }).await;
+        assert!(transit(&arrival));
+
+        // Outside an arrival it does nothing.
+        accepted_for_delivery();
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn an_arrival_is_classified_with_nobody_listening() {
+        let monitor = TrafficMonitor::new();
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[PQ768]));
+        arrival_scope(Channel::Rest, &arrival, async {
+            opened_envelope(false, None)
+        })
+        .await;
+        assert_eq!(
+            arrival.envelope(),
+            Some(Protection::Classical),
+            "counted all the same"
+        );
+    }
+
+    #[test]
+    fn only_event_0_4_carries_the_envelope() {
+        use crate::task_specs::messaging::monitor::event::v0_4::Payload;
+        let e = TrafficEvent {
+            envelope: Some(Protection::PqHybrid(Kem::MlKem1024)),
+            ..event(Stage::Received, "a", "b")
+        };
+        for version in [EventVersion::V0_2, EventVersion::V0_3] {
+            let v = e.to_json_for(version);
+            assert!(
+                v.get("envelope").is_none() && v.get("pqKem").is_none(),
+                "{version:?}"
+            );
+        }
+        let v = e.to_json_for(EventVersion::V0_4);
+        assert_eq!(v["envelope"], "pqHybrid");
+        assert_eq!(v["pqKem"], "mlkem1024");
+        let classical = TrafficEvent {
+            envelope: Some(Protection::Classical),
+            ..event(Stage::Received, "a", "b")
+        }
+        .to_json_for(EventVersion::V0_4);
+        assert_eq!(classical["envelope"], "classical");
+        assert!(classical.get("pqKem").is_none(), "pqKem only with pqHybrid");
+        let unknown = event(Stage::Received, "a", "b").to_json_for(EventVersion::V0_4);
+        assert!(unknown.get("envelope").is_none(), "unclassified: absent");
+        let batch = json!({
+            "subscriptionId": "s",
+            "seq": 1,
+            "events": [v, classical, unknown],
+            "dropped": 0,
+            "expiresAt": crate::common::time::rfc3339(affinidi_time::now()),
+        });
+        serde_json::from_value::<Payload>(batch.clone())
+            .unwrap_or_else(|e| panic!("not an event 0.4 batch: {e}\n{batch:#}"));
+    }
+
+    #[test]
+    fn the_envelopes_filter_never_matches_an_unclassified_event() {
+        let f: Filter =
+            serde_json::from_value(json!({ "envelopes": ["classical", "unencrypted"] })).unwrap();
+        let with = |p| TrafficEvent {
+            envelope: p,
+            ..event(Stage::Received, "a", "b")
+        };
+        assert!(f.matches(&with(Some(Protection::Classical))));
+        assert!(f.matches(&with(Some(Protection::Unencrypted))));
+        assert!(!f.matches(&with(Some(Protection::PqHybrid(Kem::MlKem1024)))));
+        assert!(!f.matches(&with(None)));
+        assert_eq!(
+            f.to_json()["envelopes"],
+            json!(["classical", "unencrypted"])
+        );
     }
 }

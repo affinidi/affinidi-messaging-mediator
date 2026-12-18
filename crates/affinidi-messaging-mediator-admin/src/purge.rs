@@ -10,7 +10,7 @@
 //! answer says how many went.
 
 use affinidi_messaging_sdk::tasks::messaging::queue::purge::v0_1::Queue;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::console::Target;
 
@@ -66,7 +66,7 @@ pub struct PurgePlan {
     pub matched_bytes: u64,
     /// When the preview was asked for (just before it was sent). The purge
     /// is pinned to this instant.
-    pub previewed_at: DateTime<Utc>,
+    pub previewed_at: SystemTime,
 }
 
 /// `plan`'s request as the purge sends it at `now`: aged so that only
@@ -81,10 +81,13 @@ pub struct PurgePlan {
 /// rounding and the margin can only leave a message out.
 pub(crate) fn pinned_to_preview(
     plan: &PurgePlan,
-    now: DateTime<Utc>,
+    now: SystemTime,
     margin_secs: u64,
 ) -> PurgeRequest {
-    let elapsed_ms = (now - plan.previewed_at).num_milliseconds().max(0) as u64;
+    // A clock stepped back reads as no time at all.
+    let elapsed_ms = now
+        .duration_since(plan.previewed_at)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let elapsed = elapsed_ms
         .div_ceil(1_000)
         .max(1)
@@ -103,8 +106,9 @@ pub(crate) fn pinned_to_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    fn plan(older_than_seconds: Option<u64>, previewed_at: DateTime<Utc>) -> PurgePlan {
+    fn plan(older_than_seconds: Option<u64>, previewed_at: SystemTime) -> PurgePlan {
         PurgePlan {
             request: PurgeRequest {
                 target: Some("abc".into()),
@@ -120,8 +124,8 @@ mod tests {
 
     #[test]
     fn the_purge_reaches_back_no_later_than_the_preview() {
-        let at = Utc::now();
-        let ms = chrono::Duration::milliseconds;
+        let at = affinidi_time::now();
+        let ms = Duration::from_millis;
         let margin = PURGE_TRANSIT_MARGIN_SECS;
         // 2.3 s after the preview: 3 s back, rounded up, plus the margin.
         let r = pinned_to_preview(&plan(None, at), at + ms(2_300), PURGE_TRANSIT_MARGIN_SECS);
@@ -141,15 +145,15 @@ mod tests {
     /// the margin.
     #[test]
     fn a_message_stored_after_the_preview_survives_a_slow_purge() {
-        let at = Utc::now();
-        let sent = at + chrono::Duration::milliseconds(2_000);
+        let at = affinidi_time::now();
+        let sent = at + Duration::from_millis(2_000);
         let r = pinned_to_preview(&plan(None, at), sent, PURGE_TRANSIT_MARGIN_SECS);
         let age_cutoff = r.older_than_seconds.unwrap() as i64;
         // Stored 1 ms after the preview; the mediator runs the purge 29 s
         // after the console sent it.
-        let stored = at + chrono::Duration::milliseconds(1);
-        let executes = sent + chrono::Duration::seconds(29);
-        let age = (executes - stored).num_seconds();
+        let stored = at + Duration::from_millis(1);
+        let executes = sent + Duration::from_secs(29);
+        let age = executes.duration_since(stored).unwrap().as_secs() as i64;
         assert!(age < age_cutoff, "age {age} must stay under {age_cutoff}");
     }
 
@@ -157,10 +161,10 @@ mod tests {
     fn a_requested_age_is_measured_from_the_preview() {
         // "Older than an hour" at the preview is an hour plus the time since
         // at the purge, so nothing that turned an hour old meanwhile goes.
-        let at = Utc::now();
+        let at = affinidi_time::now();
         let r = pinned_to_preview(
             &plan(Some(3_600), at),
-            at + chrono::Duration::milliseconds(10_001),
+            at + Duration::from_millis(10_001),
             PURGE_TRANSIT_MARGIN_SECS,
         );
         assert_eq!(

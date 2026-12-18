@@ -59,6 +59,8 @@ const SURVEY_EVERY: Duration = Duration::from_secs(60);
 const PAGE_ROWS: u32 = 200;
 /// Accounts asked for per page.
 const ACCOUNT_PAGE: u32 = 500;
+/// How often the PQC screen re-reads DID documents while it is open.
+const PQC_EVERY: Duration = Duration::from_secs(300);
 /// The fastest the screen is redrawn for monitor traffic alone (~10 fps).
 const FRAME: Duration = Duration::from_millis(100);
 /// Grants asked for per page; a refresh asks for what is shown, up to the
@@ -88,6 +90,9 @@ pub enum Tab {
     /// Stored mux grants of a principal or member DID: list, revoke, advance
     /// a member's epoch (administrators).
     Grants,
+    /// Post-quantum readiness: the mediator's DID and release, this
+    /// console's DID, and every DID in the address book.
+    Pqc,
 }
 
 impl Tab {
@@ -101,6 +106,7 @@ impl Tab {
             Tab::Config => "Config",
             Tab::Mux => "Mux",
             Tab::Grants => "Grants",
+            Tab::Pqc => "PQC",
         }
     }
 }
@@ -124,7 +130,7 @@ pub enum List {
 #[non_exhaustive]
 pub enum Update {
     /// Mediator-wide statistics, for the Dashboard.
-    Stats(Box<Result<specs::stats::show::v0_1::Response, ConsoleError>>),
+    Stats(Box<Result<specs::stats::show::v0_2::Response, ConsoleError>>),
     /// The Account tab's queue status, with its top peers.
     Status(Result<specs::queue::status::v0_1::Response, ConsoleError>),
     /// A page of the queue ranking: the first (replacing what is shown) or,
@@ -155,6 +161,9 @@ pub enum Update {
         more: bool,
         /// The page, or why it could not be read.
         result: Result<specs::account::list::v0_2::Response, ConsoleError>,
+        /// The same page's `requirePq` per account (account/list 0.3), when
+        /// the mediator serves it.
+        require_pq: Option<Vec<(String, bool)>>,
     },
     /// The console's connection to the mediator changed state.
     Connection(ConnState),
@@ -163,6 +172,8 @@ pub enum Update {
     Tagged(Ticket, Box<Update>),
     /// The mediator's configuration fields.
     Config(Result<config_specs::show::v0_1::Response, ConsoleError>),
+    /// The PQC screen's report.
+    Pqc(Box<crate::app::state::PqcReport>),
     /// A page of live mux connections.
     Mux(Result<specs::mux::connections::v0_1::Response, ConsoleError>),
     /// A page of stored mux grants for the Grants tab's query: the first
@@ -183,7 +194,9 @@ pub enum Update {
         result: Result<u64, ConsoleError>,
     },
     /// The account on the Account tab, as `account/get` reports it.
-    AccountInfo(Box<Result<specs::account::get::v0_2::Account, ConsoleError>>),
+    /// The Account tab's account, and its `requirePq` when the mediator
+    /// serves `messaging/account` 0.3.
+    AccountInfo(Box<Result<(specs::account::get::v0_2::Account, Option<bool>), ConsoleError>>),
     /// The mediator's answer to a configuration change.
     Patched(Result<config_specs::patch::v0_1::Response, ConsoleError>),
     /// A message fetched (and opened, when it can be) for the message view.
@@ -194,6 +207,12 @@ pub enum Update {
     Done(Result<String, ConsoleError>),
     /// Something from the live monitor feed.
     Monitor(MonitorUpdate),
+    /// The monitor's feed is open; `reports_envelopes` says whether its
+    /// events carry each arrival's envelope class (a mediator from 0.64).
+    MonitorOpened {
+        /// The feed was opened at `monitor/subscribe` 0.3.
+        reports_envelopes: bool,
+    },
     /// The monitor could not start, or was refused: it stays stopped.
     MonitorFailed(ConsoleError),
     /// The monitor's feed ended or went silent; it resubscribes `after` this.
@@ -356,6 +375,7 @@ impl App {
         if did_hash != self.s.target {
             self.s.status = None;
             self.s.account_info = None;
+            self.s.account_require_pq = None;
         }
         self.s.target = did_hash;
         self.s.messages.clear();
@@ -448,7 +468,12 @@ impl App {
                     Update::Status(c.queue_status(t, Some(10)).await)
                 });
                 self.request(Job::AccountInfo, false, move |c| async move {
-                    Update::AccountInfo(Box::new(c.account_of(target).await))
+                    let info = c.account_of(target.clone()).await;
+                    let require_pq = match &info {
+                        Ok(_) => c.require_pq_of(target).await.ok().flatten(),
+                        Err(_) => None,
+                    };
+                    Update::AccountInfo(Box::new(info.map(|a| (a, require_pq))))
                 });
                 // Paged past the first page, the list stays as loaded until
                 // `r`: a refresh would drop what was paged in.
@@ -481,6 +506,17 @@ impl App {
             Tab::Config => self.request(Job::Config, false, |c| async move {
                 Update::Config(c.config().await)
             }),
+            // DID documents change rarely (and the resolver caches them):
+            // read on opening the screen, then every few minutes or on `r`.
+            Tab::Pqc => {
+                let due = self.s.pqc_loaded.is_none_or(|at| at.elapsed() >= PQC_EVERY);
+                if due {
+                    let book: Vec<_> = self.s.book.entries().to_vec();
+                    self.request(Job::Pqc, false, move |c| async move {
+                        Update::Pqc(Box::new(pqc_report(&c, book).await))
+                    });
+                }
+            }
         }
     }
 
@@ -501,6 +537,7 @@ impl App {
             Tab::Account => self.s.messages.pages = 0,
             Tab::Audit => self.s.audit.pages = 0,
             Tab::Accounts => self.s.accounts_loaded = None,
+            Tab::Pqc => self.s.pqc_loaded = None,
             _ => {}
         }
         self.refresh();
@@ -520,7 +557,7 @@ impl App {
             return false;
         }
         match self.s.queues_snapshot {
-            Some(at) => survey_due(at, chrono::Utc::now(), fetched.elapsed()),
+            Some(ref at) => survey_due(at.system_time(), affinidi_time::now(), fetched.elapsed()),
             None => fetched.elapsed() >= REFRESH,
         }
     }
@@ -609,8 +646,17 @@ impl App {
             Job::Accounts
         };
         self.request(job, more, move |c| async move {
+            let require_pq = c
+                .accounts_require_pq(cursor.clone(), Some(ACCOUNT_PAGE))
+                .await
+                .ok()
+                .flatten();
             let result = c.accounts(cursor, Some(ACCOUNT_PAGE)).await;
-            Update::Accounts { more, result }
+            Update::Accounts {
+                more,
+                result,
+                require_pq,
+            }
         });
     }
 
@@ -686,8 +732,8 @@ impl App {
             Update::Queues { more, result } => match result {
                 Ok(page) => {
                     if !more {
-                        // The instant, for the age arithmetic in `survey_due`.
-                        s.queues_snapshot = Some(format::utc(&page.snapshot_at));
+                        // When it was surveyed, for the age arithmetic in `survey_due`.
+                        s.queues_snapshot = Some(page.snapshot_at.clone());
                     }
                     let next = page.next_cursor.map(String::from);
                     s.queues.take(page.queues, next, more, |_| {});
@@ -710,8 +756,17 @@ impl App {
                 }
                 Err(e) => self.error(e),
             },
-            Update::Accounts { more, result } => match result {
+            Update::Accounts {
+                more,
+                result,
+                require_pq,
+            } => match result {
                 Ok(page) => {
+                    if !more {
+                        s.accounts_require_pq.clear();
+                    }
+                    s.accounts_require_pq
+                        .extend(require_pq.into_iter().flatten());
                     let next = page.next_cursor.map(String::from);
                     let book = &s.book;
                     s.accounts.take(page.accounts, next, more, |rows| {
@@ -779,12 +834,18 @@ impl App {
                 Err(e) => self.error(e),
             },
             Update::AccountInfo(r) => match *r {
-                Ok(v) => {
+                Ok((v, require_pq)) => {
                     s.account_info = Some(v);
+                    s.account_require_pq = require_pq;
                     ok(s)
                 }
                 Err(e) => self.error(e),
             },
+            Update::Pqc(r) => {
+                s.pqc = Some(*r);
+                s.pqc_loaded = Some(Instant::now());
+                ok(s)
+            }
             Update::Config(r) => match r {
                 Ok(v) => {
                     // Limits first (they are what can be changed), then the rest.
@@ -823,6 +884,9 @@ impl App {
                 self.refresh_after_change();
             }
             Update::Monitor(u) => self.monitor_update(u),
+            Update::MonitorOpened { reports_envelopes } => {
+                s.monitor.envelopes_reported = Some(reports_envelopes);
+            }
             Update::MonitorFailed(e) => {
                 self.monitor_task = None;
                 s.monitor.running = false;
@@ -1034,12 +1098,8 @@ fn patch_summary(v: &config_specs::patch::v0_1::Response) -> (String, bool) {
 /// Whether the mediator has probably surveyed its queues again since the
 /// one taken `at` (fetched `since` ago): a survey is due a minute after the
 /// last. A survey that runs late is not chased every few seconds.
-fn survey_due(
-    at: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-    since: Duration,
-) -> bool {
-    let age = (now - at).to_std().unwrap_or_default();
+fn survey_due(at: std::time::SystemTime, now: std::time::SystemTime, since: Duration) -> bool {
+    let age = now.duration_since(at).unwrap_or_default();
     if age < SURVEY_EVERY {
         false
     } else if age < SURVEY_EVERY * 2 {
@@ -1049,14 +1109,77 @@ fn survey_due(
     }
 }
 
+/// Read the PQC report: the mediator, this console's own DID, and each
+/// address-book entry that gives a DID (bare hashes are only counted).
+async fn pqc_report(
+    c: &MediatorConsole,
+    book: Vec<affinidi_messaging_mediator_admin::AddressEntry>,
+) -> crate::app::state::PqcReport {
+    // You and the mediator are assessed above the table, not again in it.
+    let shown_above = [
+        c.did_hash().to_string(),
+        affinidi_messaging_mediator_admin::account_hash(c.mediator_did()),
+    ];
+    let (bare, named): (Vec<_>, Vec<_>) = book
+        .into_iter()
+        .filter(|e| !shown_above.contains(&e.hash()))
+        .partition(|e| e.is_bare_hash());
+    let dids: Vec<String> = named.iter().map(|e| e.did.clone()).collect();
+    let (mediator, me, known) =
+        tokio::join!(c.mediator_pqc(), c.pqc_of(c.did()), c.pqc_survey(&dids));
+    // The survey resolves at most PQC_SURVEY_MAX; zip keeps the ones it did.
+    let over_cap = named.len() - known.len();
+    crate::app::state::PqcReport {
+        mediator: mediator.map_err(|e| error_text(&e)),
+        me: me.map_err(|e| error_text(&e)),
+        known: named
+            .into_iter()
+            .zip(known)
+            .map(|(e, r)| crate::app::state::PqcRow {
+                name: e.name,
+                did: e.did,
+                pqc: r.map_err(|e| error_text(&e)),
+            })
+            .collect(),
+        bare: bare.len(),
+        over_cap,
+    }
+}
+
+/// A resolution error as the PQC screen shows it. Its text can carry what a
+/// remote DID host sent back, so control characters are removed (the
+/// terminal buffer drops them too) and it is cut to one short line.
+fn error_text(e: &ConsoleError) -> String {
+    const MAX: usize = 160;
+    let clean: String = e
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() > MAX {
+        format!("{}…", clean.chars().take(MAX).collect::<String>())
+    } else {
+        clean
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resolution_error_is_shown_without_control_characters_and_short() {
+        let hostile = format!("bad\x1b]0;owned\x07{}", "x".repeat(400));
+        let shown = super::error_text(&ConsoleError::Invalid(hostile));
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.chars().count() <= 161, "{}", shown.len());
+        assert!(shown.ends_with('…'));
+    }
+
     use super::*;
 
     #[test]
     fn the_queue_ranking_is_asked_for_again_once_resurveyed() {
-        let at = chrono::Utc::now();
-        let secs = chrono::Duration::seconds;
+        let at = affinidi_time::now();
+        let secs = Duration::from_secs;
         // The survey shown is still the latest.
         assert!(!survey_due(at, at + secs(30), Duration::from_secs(30)));
         // A minute on, a new one is due.

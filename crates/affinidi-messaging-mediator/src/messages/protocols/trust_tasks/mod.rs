@@ -283,7 +283,7 @@ async fn consume_task(
     let mediator_did = state.config.mediator_did.clone();
     let sender_kid = sender_kid.to_string();
     let sender_did = vid_of(&sender_kid);
-    let now = chrono::DateTime::from_timestamp(now_secs as i64, 0).unwrap_or_else(chrono::Utc::now);
+    let now = crate::common::time::from_unix_secs(now_secs);
 
     // One identity for the whole request: the authenticated session, which
     // must be the DID that sent the task. Handlers authorise on the session,
@@ -334,13 +334,27 @@ async fn consume_task(
             // Accepted under the rules of the version that was sent.
             newer.map_or_else(|| task.spec_policy(), NewerVersion::spec_policy),
             &sender_did,
-            now.into(),
+            now,
             state,
             session,
         )
         .await?;
     }
 
+    // A 0.3 account request's `requirePq` is taken off before the 0.1
+    // handler parses it, and handed to the handler beside the request.
+    let mut doc = doc;
+    let require_pq = match newer {
+        Some(newer) => newer.take_require_pq(&mut doc).map_err(|e| {
+            tt_problem(
+                session,
+                "malformedRequest",
+                format!("the request does not match its schema: {e}"),
+                StatusCode::BAD_REQUEST,
+            )
+        })?,
+        None => None,
+    };
     let mut doc = match newer {
         Some(newer) => newer.to_v0_1_request(doc),
         None => doc,
@@ -382,6 +396,7 @@ async fn consume_task(
         ServedTask::AccountUpdate => {
             consume_account_update(
                 downcast(&doc, session)?,
+                require_pq,
                 state,
                 session,
                 &sk,
@@ -402,8 +417,15 @@ async fn consume_task(
             .await?
         }
         ServedTask::AccountAdd => {
-            consume_account_add(downcast(&doc, session)?, state, session, &mediator_did, now)
-                .await?
+            consume_account_add(
+                downcast(&doc, session)?,
+                require_pq,
+                state,
+                session,
+                &mediator_did,
+                now,
+            )
+            .await?
         }
         ServedTask::AclGet => {
             consume_acl_get(
@@ -467,6 +489,16 @@ async fn consume_task(
         }
         ServedTask::StatsShow => {
             mediator_ops::consume_stats_show(
+                downcast(&doc, session)?,
+                state,
+                session,
+                &mediator_did,
+                now,
+            )
+            .await?
+        }
+        ServedTask::StatsShowV0_2 => {
+            mediator_ops::consume_stats_show_v0_2(
                 downcast(&doc, session)?,
                 state,
                 session,
@@ -542,6 +574,17 @@ async fn consume_task(
         }
         ServedTask::MonitorSubscribeV0_2 => {
             mediator_ops::consume_monitor_subscribe_v0_2(
+                downcast(&doc, session)?,
+                state,
+                session,
+                &mediator_did,
+                now,
+                transport,
+            )
+            .await?
+        }
+        ServedTask::MonitorSubscribeV0_3 => {
+            mediator_ops::consume_monitor_subscribe_v0_3(
                 downcast(&doc, session)?,
                 state,
                 session,
@@ -628,17 +671,29 @@ async fn consume_task(
         }
     };
 
-    // Permissive mode: the DIDs back in the VID members, and the DIDs of
-    // what the task created recorded.
-    let response_value = vid_form::outbound(state, task, named_dids, response_value).await?;
-
     // Answer in the version that was asked for, before signing.
     let response_value = match newer {
-        Some(newer) => newer
-            .to_v0_2_response(response_value)
-            .map_err(serialize_err_msg)?,
+        Some(newer) => {
+            // A 0.3 account view reports each account's stored `requirePq`.
+            let mut stored_pq = std::collections::HashMap::new();
+            if newer.reports_require_pq() {
+                for did_hash in NewerVersion::reply_accounts(&response_value) {
+                    let on = state.database.account_require_pq(&did_hash).await?;
+                    stored_pq.insert(did_hash, on);
+                }
+            }
+            newer
+                .to_newer_response(response_value, &stored_pq)
+                .map_err(serialize_err_msg)?
+        }
         None => response_value,
     };
+
+    // Permissive mode: the DIDs back in the VID members, and the DIDs of
+    // what the task created recorded. After the version rewrite, which looks
+    // each returned account's `requirePq` up by its hash; the VID members
+    // keep their names in every version.
+    let response_value = vid_form::outbound(state, task, named_dids, response_value).await?;
 
     // Every success response is signed as the mediator (see `trust_task_sign`).
     let response_value = trust_task_sign::sign_response(response_value, state).await?;
@@ -700,6 +755,9 @@ served_tasks! {
     ConfigPatch => config::patch::v0_1::Payload,
     ConfigReload => config::reload::v0_1::Payload,
     StatsShow => stats::show::v0_1::Payload,
+    // 0.2 adds the envelope counts and post-quantum support to the response
+    // only; its request is 0.1's, served by the same body.
+    StatsShowV0_2 => stats::show::v0_2::Payload,
     QueueList => queue::list::v0_1::Payload,
     QueueStatus => queue::status::v0_1::Payload,
     MessageList => message::list::v0_1::Payload,
@@ -711,6 +769,8 @@ served_tasks! {
     // 0.2 extends 0.1 with requests 0.1's handler cannot take (the
     // membership opt-in), so it is its own task rather than a rewrite.
     MonitorSubscribeV0_2 => monitor::subscribe::v0_2::Payload,
+    // 0.3 adds the `envelopes` filter, and is served event 0.4.
+    MonitorSubscribeV0_3 => monitor::subscribe::v0_3::Payload,
     MonitorUnsubscribe => monitor::unsubscribe::v0_1::Payload,
     MuxAck => crate::task_specs::messaging::mux::ack::v0_1::Payload,
     MuxAttach => crate::task_specs::messaging::mux::attach::v0_1::Payload,
@@ -886,24 +946,22 @@ pub(crate) fn validate_tt_basic<P>(
     typed: &TrustTask<P>,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<(), MediatorError> {
     // Read as an instant, never as text: the framework compares `expiresAt`'s
     // `system_time()` with this.
-    typed
-        .validate_basic(now.into(), mediator_did)
-        .map_err(|reason| {
-            // `expired` or `wrongRecipient`, as the framework names them.
-            tt_problem(
-                session,
-                reason.code().as_str(),
-                format!(
-                    "Trust Task failed basic validation: {}",
-                    reason.wire_message()
-                ),
-                StatusCode::FORBIDDEN,
-            )
-        })
+    typed.validate_basic(now, mediator_did).map_err(|reason| {
+        // `expired` or `wrongRecipient`, as the framework names them.
+        tt_problem(
+            session,
+            reason.code().as_str(),
+            format!(
+                "Trust Task failed basic validation: {}",
+                reason.wire_message()
+            ),
+            StatusCode::FORBIDDEN,
+        )
+    })
 }
 
 /// Finish a generated document builder.
@@ -951,7 +1009,7 @@ async fn consume_ping(
     doc: TrustTask<ping::v0_1::Payload>,
     mediator_did: &str,
     sender_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Option<Value>, MediatorError> {
     let transport = MediatorTransport {
         mediator_did: mediator_did.to_string(),
@@ -995,7 +1053,7 @@ async fn consume_ping(
         ConsumeChecks::not_consequential(),
         doc,
         mediator_did,
-        now.into(),
+        now,
         || Uuid::new_v4().to_string(),
         |req, _parties| async move {
             // `expect`, not `?`: this closure answers with a
@@ -1008,7 +1066,7 @@ async fn consume_ping(
                 // Whole seconds, as `now` (and so `serverTime` on the wire)
                 // always has been.
                 .server_time(
-                    affinidi_time::Rfc3339Timestamp::from_system_time_secs(now.into())
+                    affinidi_time::Rfc3339Timestamp::from_system_time_secs(now)
                         .expect("the request's clock reading is a representable instant"),
                 )
                 .status(ping::v0_1::ResponseStatus::Ok)
@@ -1269,7 +1327,7 @@ mod tests {
             doc,
             "did:example:mediator",
             "did:example:alice",
-            chrono::Utc::now(),
+            affinidi_time::now(),
         )
         .await
         .expect("consume ok")

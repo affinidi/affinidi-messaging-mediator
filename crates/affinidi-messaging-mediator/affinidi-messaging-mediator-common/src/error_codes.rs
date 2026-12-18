@@ -544,6 +544,11 @@ pub const MESSAGE_NOT_FOUND: u16 = 110;
 /// Problem code `w.m.database.message.delete.permission_denied`.
 pub const MESSAGE_DELETE_DENIED: u16 = 111;
 
+/// The recipient's account requires post-quantum protection
+/// (`messaging/account/update` 0.3 `requirePq`) and the message is classical
+/// or unencrypted. Problem code `e.p.trust.crypto.pq-required`.
+pub const PQ_REQUIRED: u16 = 112;
+
 // ── Trust Task refusals ──────────────────────────────────────────────────
 
 /// Trust Task `malformedRequest`: The document, its payload or a value in it

@@ -836,7 +836,7 @@ async fn an_ack_on_the_socket_is_answered_there_and_not_stored() {
             "type": "https://trusttasks.org/spec/messaging/mux/ack/0.1",
             "issuer": device.did,
             "recipient": mediator_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap(),
             "payload": { "messageIds": [work_id] },
         }),
         signer,

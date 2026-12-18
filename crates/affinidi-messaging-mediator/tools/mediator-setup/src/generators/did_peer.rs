@@ -21,6 +21,11 @@ pub fn generate_did_peer(
     key_suites: &[KeySuite],
     tsp_enabled: bool,
 ) -> anyhow::Result<(String, Vec<Secret>)> {
+    // A did:peer carries its keys in the DID string, and did:peer:2 has no
+    // encoding for an ML-KEM key. Refuse rather than drop the suite silently.
+    if let Some(suite) = key_suites.iter().find(|s| s.is_ml_kem()) {
+        anyhow::bail!("the {suite} key suite needs a did:webvh mediator; did:peer cannot carry it");
+    }
     let mut keys = vec![
         (PeerKeyRole::Verification, KeyType::Ed25519),
         (PeerKeyRole::Encryption, KeyType::X25519),
@@ -169,6 +174,14 @@ mod tests {
         let (_, both) =
             generate_did_peer(None, &[KeySuite::P256, KeySuite::Secp256k1], false).unwrap();
         assert_eq!(both.len(), 6);
+    }
+
+    #[test]
+    fn ml_kem_suite_is_refused() {
+        for suite in [KeySuite::MlKem768, KeySuite::MlKem1024] {
+            let err = generate_did_peer(None, &[suite], false).unwrap_err();
+            assert!(err.to_string().contains("did:webvh"), "{err}");
+        }
     }
 
     #[test]

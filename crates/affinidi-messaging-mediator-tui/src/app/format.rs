@@ -3,7 +3,7 @@
 
 use affinidi_messaging_mediator_admin::AddressBook;
 use affinidi_time::Rfc3339Timestamp;
-use chrono::{DateTime, Utc};
+use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 
 /// A DID hash shortened for a column.
@@ -34,30 +34,44 @@ pub(crate) fn short_did(s: &str) -> String {
     }
 }
 
-/// A time of day, local: `HH:MM:SS`.
 /// The instant a mediator timestamp names, whatever offset it was written in.
-pub(crate) fn utc(at: &Rfc3339Timestamp) -> DateTime<Utc> {
-    DateTime::<Utc>::from(at.system_time())
+fn instant(at: &Rfc3339Timestamp) -> Timestamp {
+    // An `Rfc3339Timestamp` is a year 0000-9999 instant, which jiff holds.
+    Timestamp::try_from(at.system_time()).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
-pub(crate) fn time_of(at: &Rfc3339Timestamp) -> String {
-    utc(at)
-        .with_timezone(&chrono::Local)
-        .format("%H:%M:%S")
+/// `at` in this machine's time zone, formatted with `strftime` directives.
+fn local(at: &Rfc3339Timestamp, format: &str) -> String {
+    instant(at)
+        .to_zoned_datetime(TimeZone::system())
+        .strftime(format)
         .to_string()
+}
+
+/// A time of day, local: `HH:MM:SS`.
+pub(crate) fn time_of(at: &Rfc3339Timestamp) -> String {
+    local(at, "%H:%M:%S")
 }
 
 /// An audit time, local: `MM-DD HH:MM:SS`.
 pub(crate) fn when_of(at: &Rfc3339Timestamp) -> String {
-    utc(at)
-        .with_timezone(&chrono::Local)
-        .format("%m-%d %H:%M:%S")
-        .to_string()
+    local(at, "%m-%d %H:%M:%S")
 }
 
 /// An instant as a column shows it: `YYYY-MM-DD HH:MM:SS`, UTC.
 pub(crate) fn stamp(at: &Rfc3339Timestamp) -> String {
-    utc(at).format("%Y-%m-%d %H:%M:%S").to_string()
+    instant(at).strftime("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// An instant in RFC 3339, UTC written as `+00:00`, with as many fractional
+/// digits (0, 3, 6 or 9) as it needs: the form chrono's `to_rfc3339` wrote,
+/// which the console has always shown.
+pub(crate) fn rfc3339_numeric_utc(at: std::time::SystemTime) -> String {
+    let text = affinidi_time::format_rfc3339(at).unwrap_or_default();
+    match text.strip_suffix('Z') {
+        Some(stem) => format!("{stem}+00:00"),
+        None => text,
+    }
 }
 
 pub(crate) fn human_secs(s: Option<u64>) -> String {
@@ -79,7 +93,9 @@ pub(crate) fn ago(at: Option<&Rfc3339Timestamp>) -> String {
     };
     // A time slightly in the future (clock skew between mediator and console)
     // reads as "now" rather than as a negative age.
-    let secs = (Utc::now() - utc(at)).num_seconds().max(0) as u64;
+    let secs = affinidi_time::now()
+        .duration_since(at.system_time())
+        .map_or(0, |d| d.as_secs());
     human_secs(Some(secs))
 }
 
@@ -190,6 +206,32 @@ pub(crate) fn wrap_hard(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// The forms chrono wrote: `format("%Y-%m-%d %H:%M:%S")` in UTC, and
+    /// `to_rfc3339()` (`+00:00`, fraction only when there is one).
+    #[test]
+    fn times_keep_their_on_screen_form() {
+        let ts = |s: &str| Rfc3339Timestamp::parse(s).unwrap();
+        assert_eq!(
+            stamp(&ts("2027-01-15T13:30:00.25+05:30")),
+            "2027-01-15 08:00:00"
+        );
+        assert_eq!(
+            rfc3339_numeric_utc(ts("2027-01-15T08:00:00Z").system_time()),
+            "2027-01-15T08:00:00+00:00"
+        );
+        assert_eq!(
+            rfc3339_numeric_utc(ts("2027-01-15T08:00:00.123456Z").system_time()),
+            "2027-01-15T08:00:00.123456+00:00"
+        );
+        // Local forms: the right shape whatever this machine's zone.
+        let local = time_of(&ts("2027-01-15T08:00:00Z"));
+        assert_eq!(local.len(), 8, "{local}");
+        assert!(
+            local.ends_with(":00:00") || local.ends_with(":30:00") || local.ends_with(":45:00")
+        );
+        assert_eq!(when_of(&ts("2027-01-15T08:00:00Z")).len(), 14);
+    }
+
     #[test]
     fn short_keeps_ends_of_a_hash() {
         assert_eq!(short("abcdefghijklmnopqrstuvwxyz"), "abcdefgh…wxyz");
@@ -233,11 +275,13 @@ mod tests {
         // Read as an instant: five minutes ago written at +05:30 is five
         // minutes ago.
         let ist = Rfc3339Timestamp::parse(
-            utc(&at(now - std::time::Duration::from_secs(300)))
-                .with_timezone(&chrono::FixedOffset::east_opt(19_800).unwrap())
-                .to_rfc3339(),
+            Timestamp::try_from(now - std::time::Duration::from_secs(300))
+                .unwrap()
+                .display_with_offset(jiff::tz::Offset::from_seconds(19_800).unwrap())
+                .to_string(),
         )
         .unwrap();
+        assert!(ist.as_str().ends_with("+05:30"), "{ist}");
         assert_eq!(ago(Some(&ist)), "5m");
     }
 

@@ -83,7 +83,7 @@ pub struct WebvhUpdateKeys {
 }
 
 /// An Ed25519 key with the `did:key:<pk>#<pk>` id a log-entry signer needs.
-fn webvh_signing_key(label: &str) -> anyhow::Result<Secret> {
+pub(crate) fn webvh_signing_key(label: &str) -> anyhow::Result<Secret> {
     let mut key = Secret::generate_ed25519(None, None);
     let public = key
         .get_public_keymultibase()
@@ -291,7 +291,7 @@ pub async fn generate_did_webvh_as(
     // ── Opt-in extra key suites ────────────────────────────────────
     // Each requested suite contributes a signing key (`#key-2`) + a
     // key-agreement key (`#key-3`) advertised through the template's
-    // optional P-256 slots. Only P-256 is supported today. When no suite
+    // optional P-256 slots. When no suite
     // is requested the slots stay pruned, so the default document is
     // byte-identical to before.
     let include_p256 = key_suites.contains(&KeySuite::P256);
@@ -334,6 +334,21 @@ pub async fn generate_did_webvh_as(
         } else {
             None
         };
+
+    // ML-KEM key-agreement keys, injected after templating like secp256k1;
+    // they have no signing half. `ml-kem-1024` publishes ML-KEM-768 too, for
+    // senders that support only that parameter set.
+    let want_ml_kem_1024 = key_suites.contains(&KeySuite::MlKem1024);
+    let mut ml_kem: Vec<(&str, Secret)> = Vec::new();
+    if want_ml_kem_1024 || key_suites.contains(&KeySuite::MlKem768) {
+        ml_kem.push((ML_KEM_768_FRAGMENT, Secret::generate_ml_kem_768(None, None)));
+    }
+    if want_ml_kem_1024 {
+        ml_kem.push((
+            ML_KEM_1024_FRAGMENT,
+            Secret::generate_ml_kem_1024(None, None),
+        ));
+    }
 
     // ── Render the DID document ────────────────────────────────────
     // Opt-in P-256 verification methods. The objects keep the `{DID}`
@@ -403,6 +418,17 @@ pub async fn generate_did_webvh_as(
             anyhow::anyhow!("Failed to get secp256k1 key-agreement public key: {e}")
         })?;
         inject_secp256k1_vms(&mut did_document, &k1_sign_mb, &k1_ka_mb)?;
+    }
+    if !ml_kem.is_empty() {
+        let published = ml_kem
+            .iter()
+            .map(|(fragment, key)| {
+                key.get_public_keymultibase()
+                    .map(|mb| (*fragment, mb))
+                    .map_err(|e| anyhow::anyhow!("Failed to get ML-KEM public key: {e}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        opt_in_to_pq_hybrid(&mut did_document, "{DID}", &published)?;
     }
 
     // ── Authorization + pre-rotation ───────────────────────────────
@@ -484,6 +510,10 @@ pub async fn generate_did_webvh_as(
         k1_ka.id = format!("{final_did}#key-5");
         secrets.push(k1_ka);
     }
+    for (fragment, mut key) in ml_kem {
+        key.id = format!("{final_did}#{fragment}");
+        secrets.push(key);
+    }
 
     let did_doc = serde_json::to_string(result.log_entry())?;
 
@@ -523,18 +553,9 @@ fn inject_secp256k1_vms(
     signing_mb: &str,
     key_agreement_mb: &str,
 ) -> anyhow::Result<()> {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
-    let obj = did_document
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Rendered DID document is not a JSON object"))?;
-
-    let vms = obj
-        .get_mut("verificationMethod")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Rendered DID document has no `verificationMethod` array")
-        })?;
+    let vms = doc_array(did_document, "verificationMethod")?;
     vms.push(json!({
         "id": "{DID}#key-4",
         "type": "Multikey",
@@ -553,13 +574,90 @@ fn inject_secp256k1_vms(
         ("assertionMethod", "{DID}#key-4"),
         ("keyAgreement", "{DID}#key-5"),
     ] {
-        let arr = obj
-            .get_mut(field)
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| anyhow::anyhow!("Rendered DID document has no `{field}` array"))?;
-        arr.push(Value::String(kid.to_string()));
+        doc_array(did_document, field)?.push(json!(kid));
     }
 
+    Ok(())
+}
+
+/// The array `field` of a rendered DID document.
+fn doc_array<'a>(
+    did_document: &'a mut serde_json::Value,
+    field: &str,
+) -> anyhow::Result<&'a mut Vec<serde_json::Value>> {
+    did_document
+        .get_mut(field)
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("Rendered DID document has no `{field}` array"))
+}
+
+/// Whether a service's `type` (a string or an array of strings) is `want`.
+fn service_type_is(svc: &serde_json::Value, want: &str) -> bool {
+    use serde_json::Value;
+    svc.get("type").is_some_and(|t| match t {
+        Value::String(s) => s == want,
+        Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(want)),
+        _ => false,
+    })
+}
+
+/// Fragment of the ML-KEM-768 key-agreement key in a generated document.
+pub const ML_KEM_768_FRAGMENT: &str = "key-6";
+/// Fragment of the ML-KEM-1024 key-agreement key in a generated document.
+pub const ML_KEM_1024_FRAGMENT: &str = "key-7";
+
+/// The `accept` profile that, beside an ML-KEM key in `keyAgreement`, opts a
+/// DID in to hybrid post-quantum DIDComm. The key's codec picks the
+/// parameter set.
+pub const PQ_HYBRID_PROFILE: &str = "didcomm/v2;env=pq-hybrid";
+
+/// Opt a mediator DID document in to hybrid post-quantum DIDComm: each
+/// `(fragment, publicKeyMultibase)` ML-KEM key under `keyAgreement` as
+/// `{did}#{fragment}`, and the `didcomm/v2;env=pq-hybrid` profile added to
+/// every `DIDCommMessaging` endpoint's `accept` (once). Senders need both to
+/// use the hybrid envelope. `did` is the `{DID}` sentinel before SCID
+/// computation, or the DID itself when updating a published document.
+pub(crate) fn opt_in_to_pq_hybrid(
+    did_document: &mut serde_json::Value,
+    did: &str,
+    keys: &[(&str, String)],
+) -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+
+    for (fragment, key_agreement_mb) in keys {
+        let id = format!("{did}#{fragment}");
+        let vms = doc_array(did_document, "verificationMethod")?;
+        if vms.iter().any(|vm| vm["id"] == id.as_str()) {
+            anyhow::bail!("DID document already has a verification method {id}");
+        }
+        vms.push(json!({
+            "id": id,
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": key_agreement_mb,
+        }));
+        doc_array(did_document, "keyAgreement")?.push(json!(id));
+    }
+
+    let accepts: Vec<&mut Vec<Value>> = doc_array(did_document, "service")?
+        .iter_mut()
+        .filter(|svc| service_type_is(svc, "DIDCommMessaging"))
+        .filter_map(|svc| svc.get_mut("serviceEndpoint"))
+        .flat_map(|ep| match ep {
+            Value::Array(endpoints) => endpoints.iter_mut().collect::<Vec<_>>(),
+            endpoint => vec![endpoint],
+        })
+        .filter_map(|endpoint| endpoint.get_mut("accept").and_then(Value::as_array_mut))
+        .collect();
+    // No `accept` to extend would leave the key advertised but never used.
+    if accepts.is_empty() {
+        anyhow::bail!("DID document has no DIDCommMessaging endpoint with an `accept` list");
+    }
+    for accept in accepts {
+        if !accept.iter().any(|a| a == PQ_HYBRID_PROFILE) {
+            accept.push(json!(PQ_HYBRID_PROFILE));
+        }
+    }
     Ok(())
 }
 
@@ -578,18 +676,7 @@ fn inject_secp256k1_vms(
 fn augment_webvh_doc_with_tsp_service(did_document: &mut serde_json::Value) -> anyhow::Result<()> {
     use serde_json::Value;
 
-    let service_type_is = |svc: &Value, want: &str| {
-        svc.get("type").is_some_and(|t| match t {
-            Value::String(s) => s == want,
-            Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(want)),
-            _ => false,
-        })
-    };
-
-    let services = did_document
-        .get_mut("service")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| anyhow::anyhow!("Rendered DID document has no `service` array"))?;
+    let services = doc_array(did_document, "service")?;
 
     // Already advertised (e.g. a forked template) — leave it be.
     if services
@@ -904,8 +991,6 @@ mod tests {
         // Locate services by `type` rather than position — the canonical
         // preference order is not this test's concern.
         let services = doc["service"].as_array().unwrap();
-        let service_type_is =
-            |svc: &Value, want: &str| svc["type"] == json!([want]) || svc["type"] == json!(want);
         // TSP was NOT enabled, so the template's unconditional `#tsp` service
         // must be stripped — a DIDComm-only mediator must not advertise TSP.
         assert!(
@@ -1101,6 +1186,79 @@ mod tests {
         assert!(!result.did_doc.contains("{DID}"));
     }
 
+    /// The check a sender runs before it packs a hybrid envelope
+    /// (`recipient_pq_key`) finds a key only with an ML-KEM suite; every
+    /// published ML-KEM key has its stored secret, and `ml-kem-1024` also
+    /// publishes ML-KEM-768 for senders without ML-KEM-1024.
+    #[tokio::test]
+    async fn ml_kem_suites_opt_in_to_pq_hybrid() {
+        use affinidi_did_common::{DocumentExt, key_negotiation::recipient_pq_key};
+        use affinidi_secrets_resolver::secrets::KeyType;
+
+        let cases: [(&[KeySuite], &[KeyType]); 4] = [
+            (&[], &[]),
+            (&[KeySuite::MlKem768], &[KeyType::MlKem768]),
+            (
+                &[KeySuite::MlKem1024],
+                &[KeyType::MlKem768, KeyType::MlKem1024],
+            ),
+            (
+                &[KeySuite::MlKem768, KeySuite::MlKem1024],
+                &[KeyType::MlKem768, KeyType::MlKem1024],
+            ),
+        ];
+        for (suites, expected) in cases {
+            let result = generate_did_webvh(
+                "https://mediator.example.com",
+                "https://mediator.example.com/mediator/v1",
+                suites,
+                false,
+            )
+            .await
+            .unwrap();
+            let entry: Value = serde_json::from_str(&result.did_doc).unwrap();
+            let state = &entry["state"];
+            let doc: affinidi_did_common::Document = serde_json::from_value(state.clone()).unwrap();
+            let opted_in = recipient_pq_key(&doc, &doc.find_key_agreement(None)).is_some();
+            assert_eq!(opted_in, !expected.is_empty(), "{suites:?}");
+
+            let ml_kem: Vec<&Secret> = result
+                .secrets
+                .iter()
+                .filter(|s| matches!(s.get_key_type(), KeyType::MlKem768 | KeyType::MlKem1024))
+                .collect();
+            let types: Vec<KeyType> = ml_kem.iter().map(|s| s.get_key_type()).collect();
+            assert_eq!(types, expected, "{suites:?}");
+            for secret in ml_kem {
+                let vm = state["verificationMethod"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|vm| vm["id"] == secret.id.as_str())
+                    .unwrap_or_else(|| panic!("{} not published", secret.id));
+                assert_eq!(
+                    vm["publicKeyMultibase"],
+                    secret.get_public_keymultibase().unwrap().as_str()
+                );
+                assert!(
+                    state["keyAgreement"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(secret.id))
+                );
+            }
+            for endpoint in state["service"][0]["serviceEndpoint"].as_array().unwrap() {
+                let profiles = endpoint["accept"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|a| *a == PQ_HYBRID_PROFILE)
+                    .count();
+                assert_eq!(profiles, usize::from(opted_in), "{suites:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn webvh_key_ids_match_final_did() {
         let result = generate_did_webvh(
@@ -1177,8 +1335,6 @@ mod tests {
         let doc = &entry["state"];
         let services = doc["service"].as_array().unwrap();
 
-        let service_type_is =
-            |svc: &Value, want: &str| svc["type"] == json!([want]) || svc["type"] == json!(want);
         let tsp = services
             .iter()
             .find(|svc| service_type_is(svc, "TSPTransport"))

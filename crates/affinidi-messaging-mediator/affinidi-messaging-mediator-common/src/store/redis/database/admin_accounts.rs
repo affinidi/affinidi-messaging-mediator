@@ -24,7 +24,7 @@ impl Database {
         // create script even when it would change nothing.
         if !self.account_exists(admin_did_hash).await?
             && self
-                .account_create(admin_did_hash, acls, None)
+                .account_create(admin_did_hash, acls, None, false)
                 .await?
                 .is_some()
         {

@@ -116,6 +116,12 @@ pub(super) async fn handle_inbound_didcomm(
                         from = msg.from.as_deref().unwrap_or("anon"),
                         "Message unpacked"
                     );
+                    // Every layer is now known: the monitor's `received`
+                    // event goes out before anything is stored or relayed.
+                    crate::monitor::opened_envelope(
+                        metadata.post_quantum,
+                        crate::monitor::forwarded_message(&msg).as_deref(),
+                    );
 
                     // Block truly anonymous messages (no sender authentication).
                     // A message is considered authenticated if EITHER:
@@ -206,6 +212,7 @@ pub(super) async fn handle_inbound_didcomm(
                     debug!("Message processed successfully");
                     store_message(state, session, &response, &metadata).await
                 } else {
+                    crate::monitor::envelope_unopened();
                     // Direct delivery: an envelope sealed to a local recipient,
                     // which the mediator stores without opening.
                     //
@@ -261,6 +268,11 @@ pub(super) async fn handle_inbound_didcomm(
                     let sender = claimed.map_or(Sender::Anonymous, Sender::Claimed);
                     let delivery =
                         authorize_local_delivery(state, session, sender, to_did, Ingress::Direct).await?;
+                    delivery.check_pq(
+                        session,
+                        crate::monitor::classify_frame(message.as_bytes(), crate::monitor::Protocol::DidComm),
+                        None,
+                    )?;
 
                     debug!("Direct delivery message from({:?}) to({}) msg_hash({})", envelope.from_did, to_did, envelope.sha256_hash);
 
@@ -394,6 +406,7 @@ async fn peel_relay_rewrap_layers(
             peer = msg.from.as_deref().unwrap_or("anon"),
             depth, "Peeled inter-mediator relay re-wrap layer"
         );
+        crate::monitor::peeled_layer(inner.as_bytes());
         current = inner;
     }
 }

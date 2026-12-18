@@ -60,6 +60,12 @@ pub(crate) fn looks_like_tsp_bytes(bytes: &[u8]) -> bool {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RecipientHeader {
     pub kid: String,
+    /// Hybrid post-quantum envelopes only. Dropping either leaves an envelope
+    /// nobody can open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ek: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -154,18 +160,26 @@ pub async fn message_inbound_handler(
         // dual didcomm+tsp build. DIDComm bytes fall through to the unchanged path.
         #[cfg(feature = "tsp")]
         if affinidi_tsp::is_tsp(&body) {
-            state
-                .monitor
-                .received(&session.did_hash, Channel::Rest, Protocol::Tsp, &body);
-            let response = crate::monitor::with_channel(
+            let arrival =
+                state
+                    .monitor
+                    .received(&session.did_hash, Channel::Rest, Protocol::Tsp, &body);
+            let response = crate::monitor::with_arrival(
+                &state,
                 Channel::Rest,
+                &arrival,
                 handle_inbound_tsp(&state, &session, &body),
             )
             .await
             .inspect_err(|e| {
-                state
-                    .monitor
-                    .refused(&session.did_hash, Channel::Rest, Protocol::Tsp, &body, e)
+                state.monitor.refused(
+                    &session.did_hash,
+                    Channel::Rest,
+                    Protocol::Tsp,
+                    &body,
+                    arrival.envelope(),
+                    e,
+                )
             })?;
             return Ok((
                 StatusCode::OK,
@@ -224,7 +238,7 @@ pub async fn message_inbound_handler(
                 metrics::counter!(names::MESSAGES_INBOUND_TOTAL).increment(1);
                 metrics::counter!(names::MESSAGE_BYTES_INBOUND_TOTAL).increment(raw.len() as u64);
 
-                state.monitor.received(
+                let arrival = state.monitor.received(
                     &session.did_hash,
                     Channel::Rest,
                     Protocol::DidCommV1,
@@ -232,8 +246,10 @@ pub async fn message_inbound_handler(
                 );
                 // A pickup reply's deliveries are recorded once its body is
                 // written (`after_write`), not when the handler returns.
-                let (outcome, after) = crate::after_write::collect(crate::monitor::with_channel(
+                let (outcome, after) = crate::after_write::collect(crate::monitor::with_arrival(
+                    &state,
                     Channel::Rest,
+                    &arrival,
                     crate::messages::inbound_v1::handle_inbound_didcomm_v1(&state, &session, raw),
                 ))
                 .await;
@@ -243,6 +259,7 @@ pub async fn message_inbound_handler(
                         Channel::Rest,
                         Protocol::DidCommV1,
                         raw.as_bytes(),
+                        arrival.envelope(),
                         e,
                     )
                 })?;
@@ -318,7 +335,7 @@ pub async fn message_inbound_handler(
         metrics::counter!(names::MESSAGES_INBOUND_TOTAL).increment(1);
         metrics::counter!(names::MESSAGE_BYTES_INBOUND_TOTAL).increment(s.len() as u64);
 
-        state.monitor.received(
+        let arrival = state.monitor.received(
             &session.did_hash,
             Channel::Rest,
             Protocol::DidComm,
@@ -326,8 +343,10 @@ pub async fn message_inbound_handler(
         );
         // A pickup reply's deliveries are recorded once its body is written
         // (`after_write`), not when the handler returns.
-        let (response, after) = crate::after_write::collect(crate::monitor::with_channel(
+        let (response, after) = crate::after_write::collect(crate::monitor::with_arrival(
+            &state,
             Channel::Rest,
+            &arrival,
             handle_inbound(&state, &session, &s),
         ))
         .await;
@@ -337,6 +356,7 @@ pub async fn message_inbound_handler(
                 Channel::Rest,
                 Protocol::DidComm,
                 s.as_bytes(),
+                arrival.envelope(),
                 e,
             )
         })?;
@@ -372,6 +392,8 @@ mod tests {
             recipients: vec![Recipient {
                 header: RecipientHeader {
                     kid: "did:example:bob#key-1".to_string(),
+                    pq_kid: None,
+                    ek: None,
                 },
                 encrypted_key: "encrypted-key-value".to_string(),
             }],
@@ -421,5 +443,51 @@ mod tests {
         let s = serde_json::to_string(&sample()).unwrap();
         let back: InboundMessage = serde_json::from_str(&s).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), s);
+    }
+
+    /// A real ML-KEM-1024 envelope POSTed to `/inbound` survives the
+    /// `InboundMessage` round-trip and the mediator still opens it.
+    #[cfg(feature = "post-quantum")]
+    #[tokio::test]
+    async fn ml_kem_1024_envelope_opens_after_the_inbound_round_trip() {
+        use affinidi_crypto::jose::key_agreement::{Curve, PublicKeyAgreement};
+        use affinidi_crypto::ml_kem::MlKem1024PublicKey;
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq_for};
+        use affinidi_secrets_resolver::{SimpleSecretsResolver, secrets::Secret};
+
+        let did = "did:example:mediator";
+        let x = Secret::generate_x25519(Some(&format!("{did}#key-1")), None).unwrap();
+        let pq = Secret::generate_ml_kem_1024(Some(&format!("{did}#key-7")), None);
+        let plaintext = serde_json::json!({
+            "id": "rest-1024",
+            "type": "https://didcomm.org/messagepickup/3.0/status-request",
+            "body": {},
+            "to": [did],
+        });
+        let packed = anoncrypt_pq_for(
+            plaintext.to_string().as_bytes(),
+            &[PqRecipient {
+                kid: &x.id,
+                public: &PublicKeyAgreement::from_raw_bytes(Curve::X25519, x.get_public_bytes())
+                    .unwrap(),
+                pq_kid: &pq.id,
+                pq_public: &MlKem1024PublicKey::from_bytes(pq.get_public_bytes()).unwrap(),
+            }],
+        )
+        .unwrap();
+
+        let body: InboundMessage = serde_json::from_str(&packed).unwrap();
+        let stored = serde_json::to_string(&body).unwrap();
+
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let secrets = SimpleSecretsResolver::new(&[x, pq]).await;
+        let (msg, meta) = crate::didcomm_compat::unpack(&stored, &resolver, &secrets)
+            .await
+            .unwrap();
+        assert_eq!(msg.id, "rest-1024");
+        assert!(meta.post_quantum);
     }
 }

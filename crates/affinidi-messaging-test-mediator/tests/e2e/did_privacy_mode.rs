@@ -69,13 +69,13 @@ async fn online(env: &TestEnvironment, alias: &str, role: Option<AccountType>) -
 /// and return the reply body.
 async fn task(env: &TestEnvironment, from: &TestUser, type_uri: &str, payload: Value) -> Value {
     let mediator_did = env.mediator.did().to_string();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let mut doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
         "issuer": from.did,
         "recipient": mediator_did,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
     doc[ERROR_FORMAT_MEMBER] = json!(ERROR_FORMAT_DOCUMENT);
@@ -87,7 +87,7 @@ async fn task(env: &TestEnvironment, from: &TestUser, type_uri: &str, payload: V
     let doc = sign_trust_task(&doc, key, SignOptions::new())
         .await
         .expect("sign the task");
-    let secs = now.timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(now) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),

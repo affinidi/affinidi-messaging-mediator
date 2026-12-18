@@ -268,7 +268,7 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
         Command::Stats { out } => {
             let s = console.stats().await?;
             print(out, &s, |s| {
-                vec![
+                let mut lines = vec![
                     format!("version {}", s.version.as_str()),
                     format!("uptime_seconds {}", s.uptime_seconds),
                     format!(
@@ -285,7 +285,41 @@ async fn execute(console: &MediatorConsole, command: Command) -> Result<(), Fail
                         s.forwarding.queue_length,
                         n(s.forwarding.queue_limit)
                     ),
-                ]
+                ];
+                // From mediator 0.64: arrivals by envelope class, and what it
+                // can open. Absent from an older one, which is not "none".
+                // Transit (relayed or stored for accounts), and the
+                // mediator's own traffic apart from it.
+                if let Some(c) = &s.totals.received_by_envelope {
+                    lines.push(format!(
+                        "transit pq_hybrid {} classical {} unencrypted {} unknown {}",
+                        c.pq_hybrid, c.classical, c.unencrypted, c.unknown
+                    ));
+                }
+                if let Some(c) = affinidi_messaging_mediator_admin::own_by_envelope(s) {
+                    lines.push(format!(
+                        "to_mediator pq_hybrid {} classical {} unencrypted {} unknown {}",
+                        c.pq_hybrid, c.classical, c.unencrypted, c.unknown
+                    ));
+                }
+                if let Some(pq) = &s.post_quantum {
+                    let list = |v: &Option<Vec<_>>| -> String {
+                        let names: Vec<String> = v.iter().flatten().map(|k: &affinidi_messaging_mediator_admin::specs::stats::show::v0_2::PqKem| k.to_string()).collect();
+                        if names.is_empty() {
+                            "none".into()
+                        } else {
+                            names.join(",")
+                        }
+                    };
+                    lines.push(format!(
+                        "post_quantum supported {} kems {} advertised {} accept_profile {}",
+                        pq.supported,
+                        list(&pq.kems),
+                        list(&pq.advertised),
+                        pq.accept_profile.map_or("-".into(), |b| b.to_string())
+                    ));
+                }
+                lines
             });
         }
         Command::Queues {
@@ -528,7 +562,11 @@ struct PurgeAnswer {
 /// `to_rfc3339`, UTC as `+00:00`), from the instant rather than the text the
 /// mediator wrote.
 fn rfc3339(at: &affinidi_time::Rfc3339Timestamp) -> String {
-    chrono::DateTime::<chrono::Utc>::from(at.system_time()).to_rfc3339()
+    let text = affinidi_time::format_rfc3339(at.system_time()).unwrap_or_default();
+    match text.strip_suffix('Z') {
+        Some(stem) => format!("{stem}+00:00"),
+        None => text,
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +574,26 @@ mod tests {
     use super::*;
     use affinidi_messaging_sdk::errors::ATMError;
     use std::time::Duration;
+
+    /// The script output's timestamps keep the form chrono's `to_rfc3339`
+    /// wrote: UTC as `+00:00`, fraction only when there is one, whatever
+    /// offset the mediator wrote.
+    #[test]
+    fn timestamps_keep_their_output_form() {
+        let ts = |s: &str| affinidi_time::Rfc3339Timestamp::parse(s).unwrap();
+        assert_eq!(
+            rfc3339(&ts("2027-01-15T08:00:00Z")),
+            "2027-01-15T08:00:00+00:00"
+        );
+        assert_eq!(
+            rfc3339(&ts("2027-01-15T08:00:00.123Z")),
+            "2027-01-15T08:00:00.123+00:00"
+        );
+        assert_eq!(
+            rfc3339(&ts("2027-01-15T13:30:00.5+05:30")),
+            "2027-01-15T08:00:00.500+00:00"
+        );
+    }
 
     #[test]
     fn each_failure_has_its_exit_code() {

@@ -42,10 +42,10 @@ affinidi-messaging-didcomm-v1 = { workspace = true, optional = true }
 ## is publishable to crates.io while still using the in-tree path for
 ## workspace dev-builds. Pins follow the workspace's caret-pin policy
 ## (major.minor only) so transitive patch fixes resolve automatically.
-affinidi-messaging-mediator = { version = "0.63.0", path = "../affinidi-messaging-mediator", default-features = false, features = ["didcomm", "memory-backend"] }
+affinidi-messaging-mediator = { version = "0.68.0", path = "../affinidi-messaging-mediator", default-features = false, features = ["didcomm", "memory-backend"] }
 # `test-clock` compiles the advanceable `TestClock` this fixture injects via
 # `TestMediatorBuilder::clock` for fast expiry/TTL tests.
-affinidi-messaging-mediator-common = { version = "0.63.0", path = "../affinidi-messaging-mediator/affinidi-messaging-mediator-common", features = [
+affinidi-messaging-mediator-common = { version = "0.68.0", path = "../affinidi-messaging-mediator/affinidi-messaging-mediator-common", features = [
   "test-clock",
 ] }
 
@@ -101,9 +101,7 @@ affinidi-messaging-didcomm.workspace = true
 [dev-dependencies]
 ## The mediator's test-only pause points (`test-hooks`), for the race-window
 ## tests. A dev-dependency, so the fixture library itself never carries them.
-affinidi-messaging-mediator = { version = "0.63.0", path = "../affinidi-messaging-mediator", default-features = false, features = ["didcomm", "memory-backend", "test-hooks"] }
-## `issuedAt` on the hand-built Trust Task documents in tests/e2e/trust_tasks.rs.
-chrono = { workspace = true, features = ["clock"] }
+affinidi-messaging-mediator = { version = "0.68.0", path = "../affinidi-messaging-mediator", default-features = false, features = ["didcomm", "memory-backend", "test-hooks"] }
 ## Drive the SDK's DIDComm transport as the delivery layer does.
 affinidi-messaging-core.workspace = true
 ## Build hand-written authcrypt envelopes for the sender-binding tests.
@@ -121,7 +119,8 @@ trust-tasks-rs.workspace = true
 ## Verifies the mediator's signed Trust Task responses.
 trust-tasks-proof = { workspace = true, features = ["affinidi"] }
 affinidi-data-integrity.workspace = true
-## Reads the generated `Rfc3339Timestamp`s in the Trust Tasks tests as instants.
+## Reads the generated `Rfc3339Timestamp`s in the Trust Tasks tests as instants,
+## and stamps `issuedAt` on the hand-built Trust Task documents.
 affinidi-time.workspace = true
 ## Tracing subscriber for test diagnostics.
 tracing-subscriber = { workspace = true, features = ["default", "env-filter", "fmt"] }
@@ -140,7 +139,7 @@ axum.workspace = true
 ## (`soft_restart_websocket`, `tsp_*`). They lived in that crate's own tests
 ## until the mediator moved out of affinidi-tdk-rs; a dev-dependency there on
 ## this crate would make a cross-repository cycle, so they run here instead.
-affinidi-messaging-didcomm-service = { version = "0.43.0", features = ["tsp"] }
+affinidi-messaging-didcomm-service = { version = "0.46.0", features = ["tsp"] }
 ## `affinidi_tdk::messaging::ATM` for the TSP transport-adapter test.
 affinidi-tdk = { workspace = true, features = ["did-peer", "messaging"] }
 affinidi-tdk-common.workspace = true

@@ -172,12 +172,30 @@ fn settings(f: &mut Frame, area: Rect, s: &State) {
         f.render_widget(Paragraph::new("loading…").block(block), area);
         return;
     };
+    let mut lines = settings_lines(a);
+    if let Some(line) = require_pq_line(s.account_require_pq) {
+        lines.push(line);
+    }
     f.render_widget(
-        Paragraph::new(settings_lines(a))
+        Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .block(block),
         area,
     );
+}
+
+/// The settings panel's `requirePq` line; none against a mediator that
+/// doesn't serve `messaging/account` 0.3.
+pub(crate) fn require_pq_line(require_pq: Option<bool>) -> Option<Line<'static>> {
+    let on = require_pq?;
+    Some(Line::from(vec![
+        Span::raw("requirePq "),
+        if on {
+            Span::styled("✓ post-quantum only", Style::default().fg(Color::Green))
+        } else {
+            Span::styled("✗ classical accepted", Style::default().fg(Color::DarkGray))
+        },
+    ]))
 }
 
 /// What the settings panel says of account `a`.
@@ -266,14 +284,17 @@ mod tests {
     use super::*;
 
     fn account() -> AccountInfo {
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
+        let ago = |secs: u64| {
+            affinidi_time::format_rfc3339(now - std::time::Duration::from_secs(secs)).unwrap()
+        };
         serde_json::from_value(serde_json::json!({
             "did": "b".repeat(64), "accountType": "admin",
             "acl": { "sendMessages": true, "blocked": false, "accessListMode": "explicitDeny" },
             "accessListCount": 3,
             "queueLimits": { "sendQueueLimit": -1 },
-            "lastReceivedAt": (now - chrono::Duration::minutes(5)).to_rfc3339(),
-            "lastAuthenticatedAt": (now - chrono::Duration::hours(2)).to_rfc3339(),
+            "lastReceivedAt": ago(5 * 60),
+            "lastAuthenticatedAt": ago(2 * 3_600),
             "stats": {
                 "messagesReceived": 4, "bytesReceived": 2048,
                 "receivedByProtocol": { "tsp": 1, "didcomm": 3 },

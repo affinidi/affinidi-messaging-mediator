@@ -408,7 +408,29 @@ pub struct WizardConfig {
     pub did_log_target: Option<String>,
 }
 
+/// Why an ML-KEM suite (`ml-kem-768`, `ml-kem-1024`) is refused outside a DIDComm did:webvh mediator.
+pub const ML_KEM_NEEDS_DIDCOMM_WEBVH: &str = "an ML-KEM key suite (ml-kem-768, ml-kem-1024) needs did_method = 'did:webvh' with DIDComm enabled";
+
 impl WizardConfig {
+    /// Refuse an ML-KEM suite where it would be dropped or unusable: only a
+    /// locally generated did:webvh carries the key, and only a DIDComm build
+    /// has the `post-quantum` feature to load it.
+    pub fn check_key_suites(&self) -> anyhow::Result<()> {
+        if self.wants_ml_kem()
+            && !(self.didcomm_enabled && self.did_method == Some(DidMethod::Webvh))
+        {
+            anyhow::bail!(ML_KEM_NEEDS_DIDCOMM_WEBVH);
+        }
+        Ok(())
+    }
+
+    /// Whether an ML-KEM suite (`ml-kem-768` or `ml-kem-1024`) was requested. The interactive wizard then offers
+    /// only the choices that keep it: no VTA-minted DID, DIDComm on, and
+    /// did:webvh.
+    pub fn wants_ml_kem(&self) -> bool {
+        self.key_suite.iter().any(|s| s.is_ml_kem())
+    }
+
     /// Return a display string for the selected protocols.
     pub fn protocol_display(&self) -> String {
         match (self.didcomm_enabled, self.tsp_enabled) {

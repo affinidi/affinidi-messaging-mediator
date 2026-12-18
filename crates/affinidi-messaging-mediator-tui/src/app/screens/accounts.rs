@@ -29,6 +29,18 @@ pub(crate) fn account_order(a: &AccountRow, book: &AddressBook) -> (u8, String) 
     (rank, key)
 }
 
+/// The `pq` column, an account's `requirePq`: `✓` when it refuses classical
+/// or unencrypted messages; blank when the mediator doesn't serve
+/// `messaging/account` 0.3. The column is shown only while some listed
+/// account requires it.
+pub(crate) fn require_pq_cell(require_pq: Option<bool>) -> &'static str {
+    match require_pq {
+        Some(true) => "✓",
+        Some(false) => "–",
+        None => "",
+    }
+}
+
 pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
     let book = &s.book;
     let names: Vec<String> = s
@@ -38,6 +50,9 @@ pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
         .map(|a| label(book, &a.did))
         .collect();
     let name_width = fit_width(&names, 15, 40);
+    // The `pq` column only while some listed account requires it: it costs
+    // the name column room, and a column of `–` says nothing.
+    let pq_column = s.accounts_require_pq.values().any(|on| *on);
     let rows: Vec<Row> = s
         .accounts
         .rows
@@ -52,7 +67,7 @@ pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
                 AccountType::Mediator => Style::default().fg(Color::Cyan),
                 _ => Style::default(),
             };
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(name.clone()),
                 Cell::from(if book.name_of(&a.did).is_some() {
                     short(&a.did)
@@ -65,44 +80,50 @@ pub(super) fn render(f: &mut Frame, area: Rect, s: &mut State) {
                 Cell::from(human_bytes(Some(bytes))),
                 Cell::from(ago(a.last_received_at.as_ref())),
                 Cell::from(ago(a.last_authenticated_at.as_ref())),
-                Cell::from(n(a.access_list_count)),
-            ])
+            ];
+            if pq_column {
+                cells.push(Cell::from(require_pq_cell(
+                    s.accounts_require_pq.get(a.did.as_str()).copied(),
+                )));
+            }
+            cells.push(Cell::from(n(a.access_list_count)));
+            Row::new(cells)
         })
         .collect();
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(name_width),
-            Constraint::Length(14),
-            Constraint::Length(10),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(9),
-            Constraint::Length(9),
-            Constraint::Length(9),
-            Constraint::Fill(1),
-        ],
-    )
-    .header(
-        Row::new(vec![
-            "account",
-            "hash",
-            "role",
-            "receive",
-            "send",
-            "queued",
-            "msg ago",
-            "login ago",
-            "access list",
-        ])
-        .style(header_style()),
-    )
-    .row_highlight_style(selected_style())
-    .block(Block::default().borders(Borders::ALL).title(format!(
-        " Accounts — {}{} ",
-        count_shown(s.accounts.rows.len(), None, s.accounts.next.is_some()),
-        loaded_ago(s.accounts_loaded)
-    )));
+    let mut widths = vec![
+        Constraint::Length(name_width),
+        Constraint::Length(14),
+        Constraint::Length(10),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(9),
+    ];
+    let mut header = vec![
+        "account",
+        "hash",
+        "role",
+        "receive",
+        "send",
+        "queued",
+        "msg ago",
+        "login ago",
+    ];
+    if pq_column {
+        widths.push(Constraint::Length(3));
+        header.push("pq");
+    }
+    widths.push(Constraint::Fill(1));
+    header.push("access list");
+    let table = Table::new(rows, widths)
+        .header(Row::new(header).style(header_style()))
+        .row_highlight_style(selected_style())
+        .block(Block::default().borders(Borders::ALL).title(format!(
+            " Accounts — {}{} ",
+            count_shown(s.accounts.rows.len(), None, s.accounts.next.is_some()),
+            loaded_ago(s.accounts_loaded)
+        )));
     f.render_stateful_widget(table, area, &mut s.accounts.table);
 }
 
@@ -115,6 +136,13 @@ mod tests {
             "did": hash, "accountType": role, "acl": {},
         }))
         .expect("an account row")
+    }
+
+    #[test]
+    fn the_require_pq_column_is_blank_against_an_older_mediator() {
+        assert_eq!(require_pq_cell(None), "");
+        assert_eq!(require_pq_cell(Some(false)), "–");
+        assert_eq!(require_pq_cell(Some(true)), "✓");
     }
 
     #[test]

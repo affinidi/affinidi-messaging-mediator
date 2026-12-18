@@ -27,6 +27,16 @@ pub(crate) async fn run_tui(args: &Args) -> anyhow::Result<()> {
         ));
     }
 
+    // An ML-KEM `--key-suite` with a DID method that cannot carry it: refuse
+    // before the operator spends time in the wizard.
+    if args.key_suite.iter().any(|s| s.is_ml_kem())
+        && args
+            .did_method
+            .is_some_and(|m| crate::app::DidMethod::from(m) != crate::app::DidMethod::Webvh)
+    {
+        anyhow::bail!(crate::app::ML_KEM_NEEDS_DIDCOMM_WEBVH);
+    }
+
     // Early, friendly re-run check against the existing config's backend,
     // before the operator spends time in the wizard. The binding check runs
     // again against the backend actually chosen, right before anything is

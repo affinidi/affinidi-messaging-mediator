@@ -87,7 +87,6 @@ use affinidi_messaging_mediator_common::store::prelude::*;
 #[cfg(feature = "didcomm")]
 use affinidi_messaging_sdk::protocols::discover_features::DiscoverFeatures;
 use axum::extract::{FromRef, FromRequestParts};
-use chrono::{DateTime, Utc};
 use common::{config::Config, did_rate_limiter::DidRateLimiter, jwt_auth::AuthError};
 use dashmap::DashMap;
 use http::request::Parts;
@@ -179,7 +178,7 @@ pub struct SharedData {
     /// [`common::config::overrides`].
     pub live_limits: common::config::overrides::LiveLimits,
     /// Timestamp when the mediator service was started.
-    pub service_start_timestamp: DateTime<Utc>,
+    pub service_start_timestamp: std::time::SystemTime,
     /// Cached DID resolver for resolving DID documents.
     pub did_resolver: DIDCacheClient,
     /// The latest queue survey, published by the statistics task and served by
@@ -319,7 +318,10 @@ impl Debug for SharedData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedData")
             .field("config", &self.config)
-            .field("service_start_timestamp", &self.service_start_timestamp)
+            .field(
+                "service_start_timestamp",
+                &common::time::rfc3339(self.service_start_timestamp),
+            )
             .finish()
     }
 }

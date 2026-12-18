@@ -44,7 +44,7 @@ pub(super) async fn consume_acl_get(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use acl::get::v0_1::{Entry, Response, Vid};
 
@@ -272,7 +272,7 @@ pub(super) async fn consume_access_list_update(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use access_list::update::v0_1::{Response, Vid};
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -372,7 +372,7 @@ pub(super) async fn consume_access_list_list(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use access_list::list::v0_1::{Response, ResponseNextCursor, Vid};
     validate_tt_basic(&typed, session, mediator_did, now)?;

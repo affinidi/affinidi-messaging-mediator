@@ -1211,6 +1211,20 @@ pub(crate) async fn process(
 
         let data = decode_first_attachment(msg, session, attachments)?;
 
+        // A local recipient that requires post-quantum protection takes the
+        // relayed message only when it is protected by a hybrid KEM, judged from
+        // its protected header without decrypting it (`messaging/account/update`
+        // 0.3). The forward addressed to this mediator is not what counts.
+        if remote_endpoint.is_none() {
+            let require_pq = state.database.account_require_pq(&next_did_hash).await?;
+            crate::messages::delivery_gate::pq_refusal(
+                require_pq,
+                session,
+                crate::monitor::classify_frame(data.as_bytes(), crate::monitor::Protocol::DidComm),
+                Some(msg.id.to_string()),
+            )?;
+        }
+
         let expires_at = if let Some(expires_at) = msg.expires_time {
             let now = state.clock.unix_secs();
 

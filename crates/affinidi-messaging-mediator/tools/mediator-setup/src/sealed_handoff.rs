@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-use chrono::Duration;
 use rand::TryRng;
 use serde_json::Value;
 use tracing::{info, warn};
@@ -51,7 +50,7 @@ use crate::vta::{ProvisionResultV2, VtaIntent, VtaSession};
 /// freshness window has to absorb realistic operator latency.
 /// 7 days mirrors the VTA-team v1 CLI convention for `vta bootstrap
 /// provision-integration` requests.
-const DEFAULT_VALIDITY_OFFLINE: Duration = Duration::days(7);
+const OFFLINE_VALIDITY: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3_600);
 
 /// Template variable the VTA's `didcomm-mediator` template reads to
 /// pin the webvh hosting server for the minted DID's did.jsonl log.
@@ -374,7 +373,7 @@ impl SealedHandoffState {
                 let mut builder = ProvisionRequestBuilder::new(DEFAULT_MEDIATOR_TEMPLATE)
                     .vars(vars)
                     .context_hint(self.context_id.clone())
-                    .validity(DEFAULT_VALIDITY_OFFLINE)
+                    .validity(OFFLINE_VALIDITY)
                     .admin_template(DEFAULT_VTA_ADMIN_TEMPLATE);
                 if let Some(ref label) = self.run_label {
                     builder = builder.label(label.clone()).note(label.clone());
@@ -1238,6 +1237,9 @@ fn provision_from_template_payload(payload: TemplateBootstrapPayload) -> Provisi
         digest: String::new(),
         summary,
         payload,
+        // A v1 bundle never carries keys by role (vta-sdk 0.115): those come
+        // only from a key-role template minted at level 2.
+        role_keys: None,
     }
 }
 
@@ -1247,6 +1249,12 @@ mod tests {
     use vta_sdk::sealed_transfer::{
         AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1, seal_payload,
     };
+
+    /// The offline request's freshness window is still exactly 7 days.
+    #[test]
+    fn the_offline_validity_is_seven_days() {
+        assert_eq!(OFFLINE_VALIDITY.as_secs(), 7 * 24 * 3_600);
+    }
 
     /// `finalize_request` writes the request JSON to the current directory.
     /// Run it in a fresh temp CWD while holding `crate::cwd_lock()`. Without

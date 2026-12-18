@@ -156,18 +156,32 @@ pub(crate) async fn handle_inbound_tsp(
     }
 
     let identity = state.tsp_identity().await?;
-    let sender = resolve_tsp_vid(state, &meta.sender, &session.session_id).await?;
-    let unpacked =
-        affinidi_tsp::message::direct::unpack(raw, &identity.decryption_key, &sender.signing_key)
-            .map_err(|e| {
-            tsp_problem(
+    // Under the mediator's own posture (`tsp_identity`): the classical path
+    // unchanged when it holds no post-quantum key, otherwise every active key
+    // hybrid-first, and under `pq` nothing classical or unencrypted.
+    let (unpacked, opened) = identity
+        .open(&state.did_resolver, raw, &meta.sender)
+        .await
+        .map_err(|e| match e {
+            crate::tsp_identity::TspPathError::Resolve(e) => {
+                tsp_resolve_problem(&meta.sender, &session.session_id, &e)
+            }
+            crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(
                 session,
                 error_codes::MESSAGE_ENVELOPE_READ,
                 "message.tsp.unpack",
                 format!("couldn't unpack TSP layer addressed to mediator: {e}"),
                 StatusCode::BAD_REQUEST,
-            )
+            ),
         })?;
+    // The key that opened it says the class, whatever the layer's length.
+    crate::monitor::tsp_receiver_key(Some(opened.is_post_quantum()));
+    if !matches!(
+        unpacked.message_type,
+        TspMessageType::Routed | TspMessageType::Nested
+    ) {
+        crate::monitor::envelope_unopened();
+    }
 
     if let Some(refused) = member_refusal
         && !matches!(
@@ -302,6 +316,11 @@ pub(crate) async fn handle_inbound_tsp(
                     StatusCode::BAD_REQUEST,
                 )
             })?;
+            let (RoutePlan::ToNext { inner, .. }
+            | RoutePlan::Reseal { inner, .. }
+            | RoutePlan::DeliverLocal { inner, .. }) = &plan;
+            crate::monitor::peeled_tsp_layer(inner);
+            crate::monitor::envelope_unopened();
 
             match plan {
                 // Last relay hop: `next` is the final recipient named in the route
@@ -332,6 +351,20 @@ pub(crate) async fn handle_inbound_tsp(
                     remaining,
                     inner,
                 } => {
+                    // A routed layer is packed with Ed25519 and X25519 only
+                    // (`pack_routed` takes no other keys), so a `pq` mediator
+                    // cannot relay one without a classical hop.
+                    if identity.require_pq() {
+                        return Err(tsp_problem(
+                            session,
+                            error_codes::MESSAGE_PACK_ERROR,
+                            "message.tsp.reseal",
+                            "this mediator's posture is pq, and a routed TSP hop can only be \
+                             re-sealed classically"
+                                .to_string(),
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                        ));
+                    }
                     let next_vid = resolve_tsp_vid(state, &next, &session.session_id).await?;
                     let resealed = pack_routed(
                         &inner,
@@ -398,6 +431,8 @@ pub(crate) async fn handle_inbound_tsp(
                     StatusCode::BAD_REQUEST,
                 )
             })?;
+            crate::monitor::peeled_tsp_layer(&unpacked.payload);
+            crate::monitor::envelope_unopened();
             // The inner receiver is the far endpoint's own VID — `VID_b2` in
             // §5.3.3's notation — so it is used to route and then dropped,
             // never written to the durable queue.
@@ -442,7 +477,15 @@ pub(crate) async fn handle_inbound_tsp(
                             e.to_string(),
                         )
                     })?;
-                return dispatch_tsp_trust_task(state, session, &meta.sender, doc, &raw).await;
+                return dispatch_tsp_trust_task(
+                    state,
+                    session,
+                    &meta.sender,
+                    doc,
+                    &raw,
+                    opened.is_post_quantum(),
+                )
+                .await;
             }
             deliver_tsp_local(state, session, &meta.sender, raw).await
         }
@@ -484,6 +527,7 @@ async fn dispatch_tsp_trust_task(
     sender_vid: &str,
     doc: trust_tasks_rs::TrustTask<serde_json::Value>,
     raw: &serde_json::Value,
+    opened_pq: bool,
 ) -> Result<InboundMessageResponse, MediatorError> {
     let now_secs = state.clock.unix_secs();
     // A refusal is threaded to the task, as the DIDComm dispatcher threads
@@ -522,7 +566,6 @@ async fn dispatch_tsp_trust_task(
     };
 
     let identity = state.tsp_identity().await?;
-    let recipient = resolve_tsp_vid(state, sender_vid, &session.session_id).await?;
 
     let payload = serde_json::to_vec(&response).map_err(|e| {
         tsp_problem(
@@ -535,25 +578,30 @@ async fn dispatch_tsp_trust_task(
     })?;
 
     // Rev 3 seals under HPKE-**Base**, so the sender's own X25519 secret does
-    // not enter the KEM and `pack` does not take it. Sender authenticity is the
-    // ESSR sender field plus the outer Ed25519 signature instead.
-    let packed = affinidi_tsp::message::direct::pack(
-        &payload,
-        affinidi_tsp::MessageType::Direct,
-        &identity.vid,
-        sender_vid,
-        &identity.signing_key,
-        &recipient.encryption_key,
-    )
-    .map_err(|e| {
-        tsp_problem(
-            session,
-            error_codes::MESSAGE_PACK_ERROR,
-            "message.tsp.trust_task.seal",
-            format!("could not seal the Trust Task response: {e}"),
-            StatusCode::INTERNAL_SERVER_ERROR,
+    // not enter the KEM. Sender authenticity is the ESSR sender field plus the
+    // outer signature instead. A request opened with the hybrid key is answered
+    // under the hybrid too (§10.3), never downgraded to X25519.
+    let packed = identity
+        .seal(
+            &state.did_resolver,
+            sender_vid,
+            &payload,
+            affinidi_tsp::MessageType::Direct,
+            opened_pq,
         )
-    })?;
+        .await
+        .map_err(|e| match e {
+            crate::tsp_identity::TspPathError::Resolve(e) => {
+                tsp_resolve_problem(sender_vid, &session.session_id, &e)
+            }
+            crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(
+                session,
+                error_codes::MESSAGE_PACK_ERROR,
+                "message.tsp.trust_task.seal",
+                format!("could not seal the Trust Task response: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        })?;
 
     // The answer to `messaging/mux/ack`, or its refusal, is pushed to the
     // connection only, not stored: acknowledging is idempotent, so a lost answer is recovered by
@@ -664,6 +712,20 @@ pub(super) async fn deliver_opaque(
     ingress: Ingress,
 ) -> Result<InboundMessageResponse, MediatorError> {
     let delivery = authorize_local_delivery(state, session, sender, to_vid, ingress).await?;
+    // Only now, for a recipient the gate admitted: a lookup before it would
+    // let any sender make the mediator resolve a DID of its choosing.
+    classify_by_receiver_key(state, to_vid).await;
+    if delivery.require_pq {
+        // The message the account receives: on a relay arm the inner layer,
+        // not the envelope addressed to the mediator. An HPKE ciphertext is
+        // classified by the receiver's published key type, or not at all.
+        let class = match crate::monitor::classify_tsp_stored(bytes) {
+            Ok(class) => class,
+            Err(()) => receiver_key_class(state, to_vid).await,
+        };
+        delivery.check_pq(session, class, None)?;
+    }
+    crate::monitor::envelope_unopened();
 
     // Store in the form the recipient's protocol expects, so a pickup client can
     // recognise and decode it. A TSP message is stored as base64url(qb2) = its
@@ -705,6 +767,81 @@ pub(super) async fn deliver_opaque(
     Ok(InboundMessageResponse::Stored(stored))
 }
 
+/// Classify the HPKE-sealed TSP frame being handled, addressed to `receiver`,
+/// by the encryption key the receiver VID publishes (event 0.4 rule 11) —
+/// only when its length left the KEM open, and only once.
+///
+/// Both KEMs share one ciphertext code and a receiver splits the ciphertext
+/// by its own key's type, so a VID publishing exactly one TSP encryption key
+/// type says which sealed the message: the `MLKEM768-X25519` hybrid is
+/// post-quantum (ML-KEM-768), X25519 classical. A VID publishing both, or
+/// neither, or one that does not resolve, leaves the class unknown — the
+/// sender chose, and the wire does not say. Delivery goes on either way.
+///
+/// Called only after the delivery gate has admitted `receiver` as a local
+/// recipient, so the DID resolved is an account's own, never one a sender
+/// picked; and bounded by [`RECEIVER_KEY_LOOKUP`], so a slow resolution
+/// costs the class, not the delivery.
+#[cfg(feature = "tsp")]
+async fn classify_by_receiver_key(state: &SharedData, receiver: &str) {
+    if !crate::monitor::tsp_awaits_receiver_key() {
+        return;
+    }
+    let types = tokio::time::timeout(
+        RECEIVER_KEY_LOOKUP,
+        affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
+            .encryption_key_types(receiver),
+    )
+    .await;
+    crate::monitor::tsp_receiver_key(match types {
+        Ok(Ok(types)) => sealed_hybrid(&types),
+        _ => None,
+    });
+}
+
+/// The class of an HPKE-sealed TSP message for `receiver`, by the one TSP
+/// encryption key type its document publishes; `None` when it publishes more
+/// than one, or the lookup fails (`messaging/account/update` 0.3 rule 3).
+#[cfg(feature = "tsp")]
+async fn receiver_key_class(
+    state: &SharedData,
+    receiver: &str,
+) -> Option<crate::monitor::Protection> {
+    let types = tokio::time::timeout(
+        RECEIVER_KEY_LOOKUP,
+        affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
+            .encryption_key_types(receiver),
+    )
+    .await;
+    match types {
+        Ok(Ok(types)) => sealed_hybrid(&types).map(|pq| {
+            if pq {
+                crate::monitor::Protection::PqHybrid(crate::monitor::Kem::MlKem768)
+            } else {
+                crate::monitor::Protection::Classical
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// How long classifying an HPKE-sealed TSP message may wait on its
+/// receiver's DID document. A local account's document is normally cached.
+#[cfg(feature = "tsp")]
+const RECEIVER_KEY_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a message HPKE-sealed to a VID publishing `types` used the hybrid
+/// KEM: `None` unless it publishes exactly one TSP encryption key type.
+#[cfg(feature = "tsp")]
+fn sealed_hybrid(types: &[affinidi_tsp::vid::EncryptionKeyType]) -> Option<bool> {
+    use affinidi_tsp::vid::EncryptionKeyType;
+    match types {
+        [EncryptionKeyType::X25519] => Some(false),
+        [EncryptionKeyType::MlKem768X25519] => Some(true),
+        _ => None,
+    }
+}
+
 /// Resolve a DID-based TSP VID to its keys + endpoints.
 #[cfg(feature = "tsp")]
 pub(crate) async fn resolve_tsp_vid(
@@ -715,19 +852,27 @@ pub(crate) async fn resolve_tsp_vid(
     affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
         .resolve_did(did)
         .await
-        .map_err(|e| {
-            MediatorError::problem(
-                error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
-                session_id,
-                None,
-                ProblemReportSorter::Error,
-                ProblemReportScope::Protocol,
-                "message.tsp.resolve",
-                "couldn't resolve TSP VID: {1}",
-                vec![format!("{did}: {e}")],
-                StatusCode::BAD_GATEWAY,
-            )
-        })
+        .map_err(|e| tsp_resolve_problem(did, session_id, &e))
+}
+
+/// The problem report for a TSP VID that does not resolve to usable keys.
+#[cfg(feature = "tsp")]
+pub(crate) fn tsp_resolve_problem(
+    did: &str,
+    session_id: &str,
+    e: &affinidi_tsp::TspError,
+) -> MediatorError {
+    MediatorError::problem(
+        error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
+        session_id,
+        None,
+        ProblemReportSorter::Error,
+        ProblemReportScope::Protocol,
+        "message.tsp.resolve",
+        "couldn't resolve TSP VID: {1}",
+        vec![format!("{did}: {e}")],
+        StatusCode::BAD_GATEWAY,
+    )
 }
 
 /// Build a TSP protocol problem report with a single human-readable message.
@@ -797,5 +942,20 @@ mod tsp_tests {
             is_tsp(&decoded),
             "decoded bytes are a recognisable TSP message"
         );
+    }
+}
+
+#[cfg(all(test, feature = "tsp"))]
+mod tests {
+    use super::sealed_hybrid;
+    use affinidi_tsp::vid::EncryptionKeyType::{MlKem768X25519, X25519};
+
+    #[test]
+    fn only_a_single_published_key_type_classifies() {
+        assert_eq!(sealed_hybrid(&[X25519]), Some(false));
+        assert_eq!(sealed_hybrid(&[MlKem768X25519]), Some(true));
+        // The sender chose between them; the wire does not say which.
+        assert_eq!(sealed_hybrid(&[MlKem768X25519, X25519]), None);
+        assert_eq!(sealed_hybrid(&[]), None);
     }
 }

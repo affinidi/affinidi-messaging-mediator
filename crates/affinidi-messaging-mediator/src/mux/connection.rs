@@ -102,9 +102,7 @@ impl From<EventFrame> for axum::extract::ws::Message {
 }
 
 fn rfc3339(secs: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::common::time::rfc3339_at_unix_secs(secs)
 }
 
 fn ctx<'a>(state: &'a SharedData, verifier: &'a StatementVerifier) -> Ctx<'a> {
@@ -192,7 +190,7 @@ fn watch<'a>(
         state
             .monitor
             .emit_membership(|| crate::monitor::MembershipEvent {
-                at: chrono::Utc::now(),
+                at: affinidi_time::now(),
                 change,
                 principal: principal_hash.to_string(),
                 member: m.member_hash.to_string(),
@@ -300,18 +298,6 @@ pub async fn seal_document(
             return None;
         }
     };
-    let recipient =
-        match crate::messages::inbound::resolve_tsp_vid(state, recipient_did, what).await {
-            Ok(r) => r,
-            Err(e) => {
-                let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
-                    &e.to_string(),
-                    recipient_did,
-                );
-                warn!("{what} not sealed, recipient VID unresolved: {e}");
-                return None;
-            }
-        };
     let bytes = match serde_json::to_vec(signed) {
         Ok(b) => b,
         Err(e) => {
@@ -319,16 +305,26 @@ pub async fn seal_document(
             return None;
         }
     };
-    match affinidi_tsp::message::direct::pack(
-        &bytes,
-        affinidi_tsp::MessageType::Direct,
-        &identity.vid,
-        recipient_did,
-        &identity.signing_key,
-        &recipient.encryption_key,
-    ) {
+    match identity
+        .seal(
+            &state.did_resolver,
+            recipient_did,
+            &bytes,
+            affinidi_tsp::MessageType::Direct,
+            false,
+        )
+        .await
+    {
         Ok(packed) => Some(packed.bytes),
-        Err(e) => {
+        Err(crate::tsp_identity::TspPathError::Resolve(e)) => {
+            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                &e.to_string(),
+                recipient_did,
+            );
+            warn!("{what} not sealed, recipient VID unresolved: {e}");
+            None
+        }
+        Err(crate::tsp_identity::TspPathError::Crypto(e)) => {
             let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
                 &e.to_string(),
                 recipient_did,

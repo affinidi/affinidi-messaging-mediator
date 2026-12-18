@@ -19,7 +19,7 @@ pub(super) async fn consume_audit_list(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use audit::list::v0_1::Response;
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -171,7 +171,7 @@ pub(super) async fn consume_config_show(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::common::config::overrides::{KeyClass, class_of, parse_stored};
     use config::show::v0_1::{ConfigField, ConfigFieldKey, ConfigFieldSource, Response};

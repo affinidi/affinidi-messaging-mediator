@@ -13,7 +13,7 @@ pub(super) async fn consume_account_get(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     // Framework basics: addressed to this mediator and not expired.
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -84,7 +84,7 @@ pub(super) async fn consume_account_list(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
 
@@ -183,13 +183,18 @@ pub(super) async fn consume_account_list(
 ///
 /// Guards run before anything is applied so a refused member refuses the whole
 /// update. Returns the account's realized view after the change.
+///
+/// `require_pq` is a 0.3 request's `requirePq` (`None` at 0.1 and 0.2, and
+/// when omitted). The account's own controller may always set or clear it, with
+/// no self-manage capability; an admin may for any account it may modify.
 pub(super) async fn consume_account_update(
     typed: TrustTask<account::update::v0_1::Payload>,
+    require_pq: Option<bool>,
     state: &SharedData,
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use account::update::v0_1::AccountType as WireType;
 
@@ -296,6 +301,24 @@ pub(super) async fn consume_account_update(
             StatusCode::FORBIDDEN,
         ));
     }
+    // `requirePq` is the account owner's own protection: the controller sets
+    // or clears it without any self-manage capability, and is never refused
+    // `selfChangeDenied` for it (`messaging/account/update` 0.3).
+    if require_pq.is_some()
+        && !check_permissions(
+            session,
+            std::slice::from_ref(&target_hash),
+            state.config.security.block_remote_admin_msgs,
+            sender_kid,
+        )
+    {
+        return Err(tt_problem(
+            session,
+            "permissionDenied",
+            format!("not permitted to update account {target_hash}"),
+            StatusCode::FORBIDDEN,
+        ));
+    }
     if let Some(acl_value) = &acl_value {
         // A non-admin may only change flags it is permitted to self-manage.
         if !is_admin {
@@ -349,6 +372,7 @@ pub(super) async fn consume_account_update(
         send_queue_limit: queue_limits.and_then(|(send, _)| send),
         receive_queue_limit: queue_limits.and_then(|(_, receive)| receive),
         role,
+        require_pq,
     };
     if !state.database.account_update(&target_hash, &update).await? {
         // Removed between the read above and the write: nothing was applied.
@@ -389,6 +413,15 @@ pub(super) async fn consume_account_update(
             format!("type -> {new_type}"),
         )
         .await;
+    }
+    if let Some(require_pq) = update.require_pq {
+        // The shared audit vocabulary has no action for it yet; logged instead.
+        tracing::info!(
+            account = %target_hash,
+            by = %session.did_hash,
+            require_pq,
+            "account post-quantum requirement changed"
+        );
     }
     if update.acls.is_some() || update.role.is_some() {
         // A live mux connection carrying the account as a member drops it now
@@ -545,7 +578,7 @@ pub(super) async fn consume_account_remove(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
 
@@ -695,12 +728,16 @@ pub(super) fn is_configured_account(state: &SharedData, target_hash: &str) -> bo
 /// An account that already exists is refused with `alreadyExists` and left
 /// exactly as it was; `messaging/account/update` changes an existing account.
 /// Returns the created account's realized view.
+///
+/// `require_pq` is a 0.3 request's `requirePq`; omitted, the account starts
+/// with no requirement.
 pub(super) async fn consume_account_add(
     typed: TrustTask<account::add::v0_1::Payload>,
+    require_pq: Option<bool>,
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     use account::add::v0_1::AccountType as WireType;
 
@@ -749,7 +786,7 @@ pub(super) async fn consume_account_add(
 
     let account = state
         .database
-        .account_create(&target_hash, &acls, None)
+        .account_create(&target_hash, &acls, None, require_pq == Some(true))
         .await?
         .ok_or_else(|| {
             tt_problem(

@@ -152,11 +152,11 @@ fn is_offsetless_datetime(s: &str) -> bool {
 pub fn parse_utc_timestamp(input: &str) -> Result<SystemTime, ParseTimeError> {
     let s = input.trim();
     match s.parse::<Timestamp>() {
-        Ok(at) => Ok(at.into()),
+        Ok(at) => SystemTime::try_from(at).map_err(detail),
         Err(_) if is_offsetless_datetime(s) => s
             .parse::<DateTime>()
-            .and_then(|dt| dt.to_zoned(TimeZone::UTC))
-            .map(|at| at.timestamp().into())
+            .and_then(|dt| dt.to_zoned_datetime(TimeZone::UTC))
+            .and_then(|at| SystemTime::try_from(at.timestamp()))
             .map_err(detail),
         Err(e) => Err(detail(e)),
     }

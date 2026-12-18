@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use crate::error::{ConsoleError, Result, bounded};
 use crate::grants::{BulkRevokeOutcome, GrantKey, GrantRevokeResult, GrantSelection};
 use crate::identity::Identity;
-use crate::live::{LiveStream, MembershipFilter, MonitorFeed, MonitorFilter};
+use crate::live::{LiveStream, MembershipFilter, MonitorFeed, MonitorFilter, SubscribeVersion};
 use crate::purge::{PurgePlan, PurgeRequest, pinned_to_preview, transit_margin_secs};
 
 /// Which account a call acts on: `None` is the console's own.
@@ -148,6 +148,12 @@ pub struct MediatorConsole {
 /// built on: `messaging/stats`, `queue`, `message` and `monitor`.
 pub const OPERATIONS_SINCE: (u64, u64, u64) = (0, 28, 20);
 
+/// Most DIDs [`MediatorConsole::pqc_survey`] resolves in one survey.
+pub const PQC_SURVEY_MAX: usize = 500;
+
+/// Most DID resolutions [`MediatorConsole::pqc_survey`] runs at once.
+pub const PQC_SURVEY_CONCURRENCY: usize = 8;
+
 /// The first mediator release that serves `config/patch`.
 pub const CONFIG_PATCH_SINCE: (u64, u64, u64) = (0, 28, 27);
 
@@ -174,6 +180,30 @@ pub const ACTIVITY_SINCE: (u64, u64, u64) = (0, 28, 33);
 /// The first mediator release that serves each account's lifetime counters
 /// (`includeStats` on `account/get` and `account/list`).
 pub const STATS_SINCE: (u64, u64, u64) = (0, 28, 36);
+
+/// The first mediator release that serves `messaging/account` 0.3: each
+/// account's `requirePq` opt-in (refuse classical or unencrypted messages).
+pub const ACCOUNT_REQUIRE_PQ_SINCE: (u64, u64, u64) = (0, 67, 0);
+
+/// The first mediator release that reports how messages were protected on
+/// arrival: `messaging/monitor/subscribe` 0.3 (its events' envelope class)
+/// and `messaging/stats/show` 0.2 (lifetime counts by class, and its
+/// post-quantum support).
+pub const ENVELOPE_REPORTING_SINCE: (u64, u64, u64) = (0, 64, 0);
+
+/// The `ext` namespace this mediator adds to `messaging/stats/show` 0.2.
+pub const MEDIATOR_STATS_EXT: &str = "com.affinidi.mediator";
+
+/// The mediator's own traffic by envelope protection: the messages addressed
+/// to it that it acted on (pickups, Trust Tasks, discovery, pings), which
+/// `totals.receivedByEnvelope` leaves out. `None` from a mediator that does
+/// not report it.
+pub fn own_by_envelope(
+    stats: &stats::show::v0_2::Response,
+) -> Option<stats::show::v0_2::EnvelopeCounts> {
+    let ext = serde_json::to_value(stats.ext.as_ref()?).ok()?;
+    serde_json::from_value(ext.get(MEDIATOR_STATS_EXT)?.get("ownByEnvelope")?.clone()).ok()
+}
 
 impl MediatorConsole {
     /// Connect as `identity`, with a private SDK instance and the default
@@ -469,6 +499,51 @@ impl MediatorConsole {
     pub fn mediator_did(&self) -> &str {
         &self.mediator_did
     }
+
+    /// Resolve `did` and read what its document publishes for post-quantum
+    /// DIDComm. Bounded by the request timeout. Resolution only: nothing is
+    /// sent to the mediator.
+    ///
+    /// did:web, did:webvh and did:scid resolution fetch from the host the DID
+    /// names. The SDK's resolver keeps its default host policy,
+    /// `HostPolicy::PublicOnly` (affinidi-did-resolver-cache-sdk): it
+    /// refuses loopback, private and link-local hosts, whether named directly
+    /// or resolved by DNS. The console never relaxes that.
+    pub async fn pqc_of(&self, did: &str) -> Result<crate::pqc::DidPqc> {
+        let resolve = self.atm.get_tdk().did_resolver().resolve(did);
+        let resolved = tokio::time::timeout(self.request_timeout, resolve)
+            .await
+            .map_err(|_| ConsoleError::Invalid(format!("resolving {did}: timed out")))?
+            .map_err(|e| ConsoleError::Invalid(format!("resolving {did}: {e}")))?;
+        Ok(crate::pqc::DidPqc::assess(did, &resolved.doc))
+    }
+
+    /// The mediator's post-quantum readiness: its DID document, and what its
+    /// release can open.
+    pub async fn mediator_pqc(&self) -> Result<crate::pqc::MediatorPqc> {
+        Ok(crate::pqc::MediatorPqc {
+            did: self.pqc_of(&self.mediator_did).await?,
+            release: self
+                .mediator_version
+                .as_deref()
+                .and_then(crate::pqc::MediatorRelease::of),
+        })
+    }
+
+    /// [`pqc_of`](Self::pqc_of) for the first [`PQC_SURVEY_MAX`] of `dids`, in
+    /// the order given, at most [`PQC_SURVEY_CONCURRENCY`] at a time. The
+    /// result is shorter than `dids` when more were given: the rest are not
+    /// resolved.
+    pub async fn pqc_survey(&self, dids: &[String]) -> Vec<Result<crate::pqc::DidPqc>> {
+        use futures_util::stream::{self, StreamExt};
+        // Owned DIDs: a stream of borrowed ones makes the future fail the
+        // `Send` bound a spawned caller needs (a higher-ranked lifetime).
+        stream::iter(dids.iter().take(PQC_SURVEY_MAX).cloned())
+            .map(|d| async move { self.pqc_of(&d).await })
+            .buffered(PQC_SURVEY_CONCURRENCY)
+            .collect()
+            .await
+    }
     /// Whether the connected account administers the mediator or manages
     /// only itself, as the mediator's record of it said at connect time.
     pub fn mode(&self) -> Mode {
@@ -533,14 +608,49 @@ impl MediatorConsole {
     /// administrator ([`ConsoleError::NotPermitted`] otherwise) and a mediator
     /// that serves the operations tasks ([`ConsoleError::Refused`] with
     /// `protocol.trust_task.unsupported` otherwise).
-    pub async fn stats(&self) -> Result<stats::show::v0_1::Response> {
+    ///
+    /// Asked at 0.2, which adds the received counts by envelope class and the
+    /// mediator's post-quantum support; a mediator that predates it
+    /// ([`ENVELOPE_REPORTING_SINCE`], or one that refuses 0.2 as an
+    /// unsupported type) is asked at 0.1, whose answer reads as 0.2 without
+    /// those members.
+    pub async fn stats(&self) -> Result<stats::show::v0_2::Response> {
         self.require_admin("mediator statistics")?;
         self.require_operations("messaging/stats/show")?;
+        if self.serves_since(ENVELOPE_REPORTING_SINCE) {
+            match self
+                .call(
+                    "messaging/stats/show",
+                    self.atm.trust_tasks().stats_show_v0_2(&self.profile),
+                )
+                .await
+            {
+                Err(e) if e.is_unsupported() => {}
+                other => return other,
+            }
+        }
+        let v0_1 = self.stats_v0_1().await?;
+        serde_json::to_value(&v0_1)
+            .and_then(serde_json::from_value)
+            .map_err(|e| ConsoleError::Unexpected(format!("stats/show 0.1 as 0.2: {e}")))
+    }
+
+    /// `messaging/stats/show` 0.1, for a mediator that predates 0.2.
+    /// Superseded in the SDK, but it is what such a mediator speaks.
+    #[allow(deprecated)]
+    async fn stats_v0_1(&self) -> Result<stats::show::v0_1::Response> {
         self.call(
             "messaging/stats/show",
             self.atm.trust_tasks().stats_show(&self.profile),
         )
         .await
+    }
+
+    /// Whether this mediator reports how messages were protected on arrival
+    /// ([`ENVELOPE_REPORTING_SINCE`]). Open when the version can't be read:
+    /// the monitor and the stats fall back on a refusal.
+    pub fn serves_envelope_reporting(&self) -> bool {
+        self.serves_since(ENVELOPE_REPORTING_SINCE)
     }
 
     /// One page of this mediator's live mux connections (DID
@@ -761,6 +871,130 @@ impl MediatorConsole {
         .await
     }
 
+    /// Whether this mediator serves each account's `requirePq`
+    /// (`messaging/account` 0.3). Closed when the version can't be read: a
+    /// mediator that predates 0.3 refuses it over DIDComm and never answers it
+    /// over TSP, so asking blind could hang the view.
+    pub fn serves_require_pq(&self) -> bool {
+        self.mediator_version
+            .as_deref()
+            .and_then(parse_version)
+            .is_some_and(|v| v >= ACCOUNT_REQUIRE_PQ_SINCE)
+    }
+
+    /// Whether `target` (the console's own account when `None`) refuses
+    /// classical or unencrypted messages: `Some` from `messaging/account/get`
+    /// 0.3, `None` when this mediator doesn't serve 0.3
+    /// ([`serves_require_pq`](Self::serves_require_pq)). Another account needs
+    /// an administrator.
+    pub async fn require_pq_of(&self, target: Target) -> Result<Option<bool>> {
+        self.require_target(&target, "another account")?;
+        if !self.serves_require_pq() {
+            return Ok(None);
+        }
+        let account = self
+            .call(
+                "messaging/account/get",
+                self.atm
+                    .trust_tasks()
+                    .account_get_v0_3(&self.profile, target),
+            )
+            .await?;
+        Ok(Some(account.require_pq.unwrap_or(false)))
+    }
+
+    /// One page of every account with its `requirePq`, from
+    /// `messaging/account/list` 0.3; `None` when this mediator doesn't serve
+    /// 0.3, so the caller keeps its 0.2 view.
+    pub async fn accounts_require_pq(
+        &self,
+        cursor: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Option<Vec<(String, bool)>>> {
+        self.require_admin("the account list")?;
+        if !self.serves_require_pq() {
+            return Ok(None);
+        }
+        let page = self
+            .call(
+                "messaging/account/list",
+                self.atm
+                    .trust_tasks()
+                    .account_list_v0_3(&self.profile, cursor, limit, None),
+            )
+            .await?;
+        Ok(Some(
+            page.accounts
+                .iter()
+                .map(|a| (a.did.to_string(), a.require_pq.unwrap_or(false)))
+                .collect(),
+        ))
+    }
+
+    /// Turn `target`'s `requirePq` on or off (`messaging/account/update` 0.3).
+    /// An account may always set its own; another account needs an
+    /// administrator. Refused locally when this mediator doesn't serve 0.3.
+    pub async fn set_require_pq(&self, target: Target, require_pq: bool) -> Result<bool> {
+        self.require_target(&target, "another account")?;
+        if !self.serves_require_pq() {
+            return Err(ConsoleError::Invalid(
+                "this mediator does not serve requirePq (messaging/account 0.3); upgrade it".into(),
+            ));
+        }
+        let account = self
+            .call(
+                "messaging/account/update",
+                self.atm
+                    .trust_tasks()
+                    .account_set_require_pq(&self.profile, target, require_pq),
+            )
+            .await?;
+        Ok(account.require_pq.unwrap_or(false))
+    }
+
+    /// Apply an account update that changes `requirePq` together with any of
+    /// role, capability flags and queue limits, as one `messaging/account/update`
+    /// 0.3 request: the mediator checks every member before it writes any, so
+    /// the account is changed whole or not at all. The same rules as
+    /// [`update_account`](Self::update_account) and
+    /// [`set_require_pq`](Self::set_require_pq) apply. Returns the account's
+    /// `requirePq` as the mediator stored it.
+    pub async fn update_account_with_require_pq(
+        &self,
+        target: Target,
+        role: Option<account::update::v0_2::AccountType>,
+        acl: Option<account::update::v0_2::MediatorAcl>,
+        limits: Option<account::update::v0_2::QueueLimits>,
+        require_pq: bool,
+    ) -> Result<bool> {
+        self.require_target(&target, "another account")?;
+        if !self.serves_require_pq() {
+            return Err(ConsoleError::Invalid(
+                "this mediator does not serve requirePq (messaging/account 0.3); upgrade it".into(),
+            ));
+        }
+        if let Some(role) = &role {
+            self.require_admin("changing a role")?;
+            if *role != account::update::v0_2::AccountType::Standard {
+                self.require_root("granting a privileged role needs a rootAdmin")?;
+            }
+        }
+        let account = self
+            .call(
+                "messaging/account/update",
+                self.atm.trust_tasks().account_update_v0_3(
+                    &self.profile,
+                    target,
+                    role.as_ref().map(to_v0_3).transpose()?,
+                    acl.as_ref().map(to_v0_3).transpose()?,
+                    limits.as_ref().map(to_v0_3).transpose()?,
+                    Some(require_pq),
+                ),
+            )
+            .await?;
+        Ok(account.require_pq.unwrap_or(false))
+    }
+
     /// The ACL of each of `did_hashes` (`messaging/acl/get`), and the ones
     /// the mediator does not know. Any account but the console's own needs
     /// an administrator.
@@ -950,7 +1184,7 @@ impl MediatorConsole {
         // Taken before the request leaves, so the instant is never later than
         // the one the mediator counted at: pinning the purge to it can only
         // leave out, never add, a message.
-        let previewed_at = chrono::Utc::now();
+        let previewed_at = affinidi_time::now();
         let preview = self.run_purge(&request, true).await?;
         Ok(PurgePlan {
             matched: preview.matched,
@@ -984,7 +1218,7 @@ impl MediatorConsole {
     pub async fn purge(&self, plan: PurgePlan) -> Result<queue::purge::v0_1::Response> {
         let request = pinned_to_preview(
             &plan,
-            chrono::Utc::now(),
+            affinidi_time::now(),
             transit_margin_secs(self.request_timeout),
         );
         self.run_purge(&request, false).await
@@ -1073,7 +1307,13 @@ impl MediatorConsole {
                 &self.profile,
                 filter,
                 membership,
-                self.serves_mux_admin(),
+                if self.serves_envelope_reporting() {
+                    SubscribeVersion::V0_3
+                } else if self.serves_mux_admin() {
+                    SubscribeVersion::V0_2
+                } else {
+                    SubscribeVersion::V0_1
+                },
                 self.request_timeout,
             )
             .await
@@ -1335,6 +1575,16 @@ async fn bounded_connect<T>(
 }
 
 /// Mode and capabilities from the mediator's record of the account.
+/// A `messaging/account/update` 0.2 member as its 0.3 form. The two versions
+/// share these members' wire shape (0.3 adds `requirePq` beside them), so the
+/// JSON of one reads as the other; anything that does not is refused rather
+/// than sent changed.
+fn to_v0_3<A: serde::Serialize, B: serde::de::DeserializeOwned>(member: &A) -> Result<B> {
+    serde_json::to_value(member)
+        .and_then(serde_json::from_value)
+        .map_err(|e| ConsoleError::Invalid(format!("account update member: {e}")))
+}
+
 fn classify(account: &account::get::v0_2::Account) -> (Mode, Capabilities) {
     use account::get::v0_2::AccountType;
     let (admin, root) = match account.account_type {
@@ -1408,7 +1658,7 @@ async fn probe_version(atm: &ATM, profile: &ATMProfile) -> Option<String> {
 }
 
 /// `major.minor.patch`, ignoring any pre-release or build suffix.
-fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     let core = v.split(['-', '+']).next()?;
     let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))

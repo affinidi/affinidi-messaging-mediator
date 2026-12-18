@@ -29,7 +29,6 @@ use affinidi_messaging_mediator_common::store::{PurgeFilter, ops};
 use affinidi_messaging_mediator_common::types::accounts::AccountType;
 use affinidi_messaging_mediator_common::types::audit::AuditAction;
 use affinidi_messaging_mediator_common::types::messages::{Folder, MessageProtocol};
-use chrono::{DateTime, Utc};
 use http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -66,19 +65,142 @@ pub(crate) async fn consume_stats_show(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     require_admin(session, "messaging/stats/show")?;
+    let (response, _) = stats_body(state, now).await?;
+    let response: stats::show::v0_1::Response = from_json(response)?;
+    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
+        .map_err(serialize_err)
+}
 
+/// Handle `messaging/stats/show` 0.2: 0.1's telemetry, plus the received
+/// frames counted by envelope protection (`totals.receivedByEnvelope`,
+/// `totals.receivedByPqKem`) and the mediator's post-quantum support
+/// (`postQuantum`).
+pub(crate) async fn consume_stats_show_v0_2(
+    typed: TrustTask<stats::show::v0_2::Payload>,
+    state: &SharedData,
+    session: &Session,
+    mediator_did: &str,
+    now: SystemTime,
+) -> Result<Value, MediatorError> {
+    validate_tt_basic(&typed, session, mediator_did, now)?;
+    require_admin(session, "messaging/stats/show")?;
+    let (mut response, totals) = stats_body(state, now).await?;
+    let non_negative = |v: i64| v.max(0) as u64;
+    response["totals"]["receivedByEnvelope"] = json!({
+        "pqHybrid": non_negative(totals.received_pq_hybrid),
+        "classical": non_negative(totals.received_classical),
+        "unencrypted": non_negative(totals.received_unencrypted),
+        "unknown": non_negative(totals.received_unclassified),
+    });
+    // A member only for a parameter set this build can open.
+    let mut by_kem = json!({});
+    for kem in supported_kems() {
+        by_kem[kem] = json!(non_negative(match *kem {
+            "mlkem768" => totals.received_mlkem768,
+            _ => totals.received_mlkem1024,
+        }));
+    }
+    response["totals"]["receivedByPqKem"] = by_kem;
+    // `receivedByEnvelope` counts transit only; the mediator's own traffic
+    // (pickups, Trust Tasks, discovery, pings) is reported here instead.
+    // Beside the other namespaces `stats_body` set, never in place of them.
+    response["ext"][STATS_EXT_NAMESPACE] = json!({
+        "ownByEnvelope": {
+            "pqHybrid": non_negative(totals.own_pq_hybrid),
+            "classical": non_negative(totals.own_classical),
+            "unencrypted": non_negative(totals.own_unencrypted),
+            "unknown": non_negative(totals.own_unclassified),
+        }
+    });
+    if let Some(pq) = post_quantum_support(state).await {
+        response["postQuantum"] = pq;
+    }
+    let response: stats::show::v0_2::Response = from_json(response)?;
+    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
+        .map_err(serialize_err)
+}
+
+/// The `ext` namespace of `messaging/stats/show` 0.2 members this mediator
+/// adds: `ownByEnvelope`, the messages addressed to the mediator that it acted
+/// on, by envelope protection.
+pub(crate) const STATS_EXT_NAMESPACE: &str = "com.affinidi.mediator";
+
+/// The ML-KEM parameter sets this build can open, as `PqKem` names.
+fn supported_kems() -> &'static [&'static str] {
+    if cfg!(feature = "post-quantum") {
+        &["mlkem768", "mlkem1024"]
+    } else {
+        &[]
+    }
+}
+
+/// `messaging/stats/show` 0.2 `postQuantum`: what this build can open, and
+/// what the mediator's own DID document advertises. `None` (the member is
+/// omitted, read as unknown) when the document cannot be resolved; then
+/// nothing is said rather than that it advertises nothing.
+async fn post_quantum_support(state: &SharedData) -> Option<Value> {
+    #[cfg_attr(not(feature = "post-quantum"), allow(unused_mut))]
+    let mut pq = json!({
+        "supported": cfg!(feature = "post-quantum"),
+        "kems": supported_kems(),
+    });
+    #[cfg(feature = "post-quantum")]
+    {
+        use affinidi_crypto::ml_kem::ParameterSet;
+        use affinidi_did_common::document::DocumentExt;
+        use affinidi_did_common::key_negotiation::{advertises_pq_hybrid, select_ml_kem_key};
+        let did = &state.config.mediator_did;
+        let doc = match state.did_resolver.resolve(did).await {
+            Ok(resolved) => resolved.doc,
+            Err(e) => {
+                tracing::debug!(did = %did, "stats/show: mediator DID not resolved for postQuantum: {e}");
+                return None;
+            }
+        };
+        let ka = doc.find_key_agreement(None);
+        let advertised: Vec<&str> = [
+            (ParameterSet::MlKem768, "mlkem768"),
+            (ParameterSet::MlKem1024, "mlkem1024"),
+        ]
+        .into_iter()
+        .filter(|(set, _)| select_ml_kem_key(&doc, &ka, *set).is_some())
+        .map(|(_, name)| name)
+        .collect();
+        pq["advertised"] = json!(advertised);
+        pq["acceptProfile"] = json!(advertises_pq_hybrid(&doc));
+    }
+    #[cfg(not(feature = "post-quantum"))]
+    let _ = state;
+    Some(pq)
+}
+
+/// The body `messaging/stats/show` 0.1 answers with, and the store totals it
+/// was built from (0.2 adds to both).
+async fn stats_body(
+    state: &SharedData,
+    now: SystemTime,
+) -> Result<
+    (
+        Value,
+        affinidi_messaging_mediator_common::store::MetadataStats,
+    ),
+    MediatorError,
+> {
     let totals = state.database.get_global_stats().await?;
     let forward_queue_length = state.database.forward_queue_len().await?;
     let non_negative = |v: i64| v.max(0) as u64;
 
     let mut response = json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "startedAt": state.service_start_timestamp,
-        "uptimeSeconds": non_negative(now.signed_duration_since(state.service_start_timestamp).num_seconds()),
+        "startedAt": crate::common::time::rfc3339(state.service_start_timestamp),
+        "uptimeSeconds": non_negative(crate::common::time::signed_secs_between(
+            now,
+            state.service_start_timestamp,
+        )),
         "connections": {
             "websocketActive": state
                 .active_websocket_count
@@ -131,17 +253,14 @@ pub(crate) async fn consume_stats_show(
     }
     if let Some(snapshot) = state.queue_snapshot.latest() {
         response["queues"] = json!({
-            "surveyedAt": snapshot.taken_at,
+            "surveyedAt": crate::common::time::rfc3339(snapshot.taken_at),
             "accounts": snapshot.survey.accounts_surveyed,
             "truncated": snapshot.survey.truncated,
             "receive": aggregate_depth(&snapshot.survey.inbox),
             "send": aggregate_depth(&snapshot.survey.outbox),
         });
     }
-
-    let response: stats::show::v0_1::Response = from_json(response)?;
-    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
-        .map_err(serialize_err)
+    Ok((response, totals))
 }
 
 /// A folder's totals as a `QueueDepth`. `saturation` is the highest single
@@ -172,7 +291,7 @@ pub(crate) async fn consume_queue_list(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use queue::list::v0_1::{PayloadSort, Queue};
 
@@ -232,7 +351,7 @@ pub(crate) async fn consume_queue_status(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
 
@@ -458,7 +577,7 @@ pub(crate) async fn consume_message_list(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use message::list::v0_1::Queue;
 
@@ -579,7 +698,7 @@ pub(crate) async fn consume_message_list(
                 "msgId": m.msg_id,
                 "queue": queue_name,
                 "size": m.size,
-                "receivedAt": millis_to_datetime(m.timestamp),
+                "receivedAt": millis_to_rfc3339(m.timestamp),
             });
             if let Some(from) = &m.from_address {
                 meta["from"] = json!(from);
@@ -616,7 +735,7 @@ pub(crate) async fn consume_message_get(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let payload = &typed.payload;
@@ -680,7 +799,7 @@ pub(crate) async fn consume_message_get(
         "msgId": stored.msg_id,
         "queue": if receive { "receive" } else { "send" },
         "size": stored.size,
-        "receivedAt": millis_to_datetime(stored.timestamp),
+        "receivedAt": millis_to_rfc3339(stored.timestamp),
         "protocol": wire_protocol(&body),
     });
     if let Some(from) = &stored.from_address {
@@ -728,7 +847,7 @@ pub(crate) async fn consume_message_status(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     if authz::require_capability(&session.acls, Capability::Local).is_err() {
@@ -764,7 +883,7 @@ pub(crate) async fn consume_message_status(
             };
             let mut status = json!({ "msgId": id, "state": name });
             if let Some(at_ms) = at_ms {
-                status["at"] = json!(millis_to_datetime(at_ms));
+                status["at"] = json!(millis_to_rfc3339(at_ms));
             }
             status
         })
@@ -775,9 +894,9 @@ pub(crate) async fn consume_message_status(
         .map_err(serialize_err)
 }
 
-/// A `messaging/monitor/subscribe` request, read the same way at either
-/// version: 0.2 extends 0.1 with `traffic` and `membership`, which a 0.1
-/// request never carries.
+/// A `messaging/monitor/subscribe` request, read the same way at every
+/// version: 0.2 extends 0.1 with `traffic` and `membership`, and 0.3 the
+/// filter with `envelopes`, which an older request never carries.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SubscribeRequest {
@@ -797,7 +916,7 @@ pub(crate) async fn consume_monitor_subscribe(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     transport: super::trust_tasks::TaskTransport,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -813,7 +932,7 @@ pub(crate) async fn consume_monitor_subscribe(
     .await?;
     let response: monitor::subscribe::v0_1::Response = from_json(json!({
         "subscriptionId": granted.subscription_id,
-        "expiresAt": granted.expires_at,
+        "expiresAt": crate::common::time::rfc3339(granted.expires_at),
         "filter": granted.tap.filter.to_json(),
         "maxEventsPerSecond": granted.max_eps,
     }))?;
@@ -832,7 +951,7 @@ pub(crate) async fn consume_monitor_subscribe_v0_2(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     transport: super::trust_tasks::TaskTransport,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
@@ -848,7 +967,7 @@ pub(crate) async fn consume_monitor_subscribe_v0_2(
     .await?;
     let mut response = json!({
         "subscriptionId": granted.subscription_id,
-        "expiresAt": granted.expires_at,
+        "expiresAt": crate::common::time::rfc3339(granted.expires_at),
         "filter": granted.tap.filter.to_json(),
         "maxEventsPerSecond": granted.max_eps,
     });
@@ -859,6 +978,45 @@ pub(crate) async fn consume_monitor_subscribe_v0_2(
         response["membership"] = m.to_json();
     }
     let response: monitor::subscribe::v0_2::Response = from_json(response)?;
+    serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
+        .map_err(serialize_err)
+}
+
+/// Handle `messaging/monitor/subscribe` 0.3: as 0.2, plus the `envelopes`
+/// traffic filter. Its batches are `messaging/monitor/event` 0.4, whose
+/// traffic events say how each message was protected as it arrived.
+pub(crate) async fn consume_monitor_subscribe_v0_3(
+    typed: TrustTask<monitor::subscribe::v0_3::Payload>,
+    state: &SharedData,
+    session: &Session,
+    mediator_did: &str,
+    now: SystemTime,
+    transport: super::trust_tasks::TaskTransport,
+) -> Result<Value, MediatorError> {
+    validate_tt_basic(&typed, session, mediator_did, now)?;
+    let request: SubscribeRequest =
+        from_json(serde_json::to_value(&typed.payload).map_err(serialize_err)?)?;
+    let granted = monitor_subscribe(
+        request,
+        crate::monitor::EventVersion::V0_4,
+        state,
+        session,
+        transport,
+    )
+    .await?;
+    let mut response = json!({
+        "subscriptionId": granted.subscription_id,
+        "expiresAt": crate::common::time::rfc3339(granted.expires_at),
+        "filter": granted.tap.filter.to_json(),
+        "maxEventsPerSecond": granted.max_eps,
+    });
+    if !granted.tap.traffic {
+        response["traffic"] = json!(false);
+    }
+    if let Some(m) = &granted.tap.membership {
+        response["membership"] = m.to_json();
+    }
+    let response: monitor::subscribe::v0_3::Response = from_json(response)?;
     serde_json::to_value(typed.respond_with(Uuid::new_v4().to_string(), response))
         .map_err(serialize_err)
 }
@@ -1071,7 +1229,7 @@ pub(crate) async fn consume_monitor_unsubscribe(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let subscription_id = typed.payload.subscription_id.to_string();
@@ -1139,7 +1297,7 @@ pub(crate) async fn consume_message_delete(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let payload = &typed.payload;
@@ -1348,7 +1506,7 @@ pub(crate) async fn consume_queue_purge(
     session: &Session,
     sender_kid: &Option<String>,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use queue::purge::v0_1::Queue;
 
@@ -1522,7 +1680,7 @@ fn apply_delivery_state(meta: &mut Value, state: Option<DeliveryState>) {
     match state.first_delivered_at_ms {
         Some(ms) => {
             meta["deliveryState"] = json!("delivered");
-            meta["deliveredAt"] = json!(millis_to_datetime(ms));
+            meta["deliveredAt"] = json!(millis_to_rfc3339(ms));
         }
         None => meta["deliveryState"] = json!("queued"),
     }
@@ -1537,8 +1695,10 @@ fn wire_protocol(body: &str) -> &'static str {
     }
 }
 
-fn millis_to_datetime(ms: u64) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(ms as i64).unwrap_or_default()
+/// A store timestamp (Unix milliseconds) as the response writes it: UTC, `Z`,
+/// `.mmm` only when the milliseconds are not zero.
+fn millis_to_rfc3339(ms: u64) -> String {
+    crate::common::time::rfc3339_at_unix_millis(ms)
 }
 
 /// One page of the ranking, as a `queue/list` response body.
@@ -1574,11 +1734,14 @@ fn ranked_page(
 
     let mut response = json!({
         "queues": page,
-        "snapshotAt": snapshot.taken_at,
+        "snapshotAt": crate::common::time::rfc3339(snapshot.taken_at),
         "truncated": snapshot.survey.truncated,
     });
     if next < ranked.len() {
-        response["nextCursor"] = json!(format!("{}:{next}", snapshot.taken_at.timestamp()));
+        response["nextCursor"] = json!(format!(
+            "{}:{next}",
+            affinidi_time::unix_seconds(snapshot.taken_at)
+        ));
     }
     response
 }
@@ -1668,7 +1831,7 @@ fn account_type_name(role: &AccountType) -> Option<&'static str> {
 /// against the snapshot it was issued from.
 fn parse_cursor(cursor: &str, snapshot: &QueueSnapshot) -> Option<usize> {
     let (taken, offset) = cursor.split_once(':')?;
-    (taken.parse::<i64>().ok()? == snapshot.taken_at.timestamp()).then_some(())?;
+    (taken.parse::<i64>().ok()? == affinidi_time::unix_seconds(snapshot.taken_at)).then_some(())?;
     offset.parse().ok()
 }
 
@@ -1705,7 +1868,7 @@ pub(crate) async fn consume_config_patch(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::common::config::overrides::{
         KeyClass, PatchPlan, parse_stored, plan_patch, with_fields_from,
@@ -1828,7 +1991,7 @@ pub(crate) async fn consume_config_reload(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, MediatorError> {
     use crate::common::config::limits::LimitsConfig;
     use crate::common::config::overrides::{config_path, parse_stored, reload_plan};
@@ -2007,7 +2170,7 @@ mod tests {
 
     fn snapshot(accounts: Vec<AccountQueues>) -> QueueSnapshot {
         QueueSnapshot {
-            taken_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            taken_at: crate::common::time::from_unix_secs(1_800_000_000),
             survey: QueueSurvey {
                 accounts,
                 ..QueueSurvey::default()
@@ -2034,6 +2197,10 @@ mod tests {
         let first = ranked_page(&snap, true, PayloadSort::Count, 1, 0, 2);
         assert_eq!(dids(&first), ["b", "c"]);
         let cursor = first["nextCursor"].as_str().unwrap();
+        // Wire forms unchanged from the chrono build: the instant as chrono
+        // serialized it, the cursor keyed by its Unix seconds.
+        assert_eq!(first["snapshotAt"], "2027-01-15T08:00:00Z");
+        assert_eq!(cursor, "1800000000:2");
         let offset = parse_cursor(cursor, &snap).expect("cursor is valid for its snapshot");
         let second = ranked_page(&snap, true, PayloadSort::Count, 1, offset, 2);
         assert_eq!(dids(&second), ["a"]);

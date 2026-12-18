@@ -82,6 +82,7 @@ pub(super) fn vid_form(task: ServedTask, mode: DidPrivacyMode) -> Option<VidForm
             | ServedTask::QueuePurge
             | ServedTask::MonitorSubscribe
             | ServedTask::MonitorSubscribeV0_2
+            | ServedTask::MonitorSubscribeV0_3
     )
     .then_some(VidForm::Sha256)
 }

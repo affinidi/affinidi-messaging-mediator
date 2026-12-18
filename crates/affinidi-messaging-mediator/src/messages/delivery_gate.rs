@@ -89,6 +89,52 @@ pub(crate) struct LocalDelivery {
     /// Who the stored message is attributed to — its queue gates, its stats,
     /// the sender recorded on it. See [`attribute`].
     pub(crate) from_did_hash: String,
+    /// The recipient's post-quantum requirement (`requirePq`): checked with
+    /// [`LocalDelivery::check_pq`] against the class of the message stored.
+    pub(crate) require_pq: bool,
+}
+
+impl LocalDelivery {
+    /// Refuse the message for a recipient that requires post-quantum
+    /// protection when it is classified `classical` or `unencrypted`
+    /// (`messaging/account/update` 0.3, "The post-quantum requirement").
+    ///
+    /// `class` is the message addressed to the recipient, as stored, not the
+    /// envelope addressed to the mediator. A message that cannot be classified
+    /// (`None`) is never refused here: the recipient's own agent is the final
+    /// check.
+    pub(crate) fn check_pq(
+        &self,
+        session: &Session,
+        class: Option<crate::monitor::Protection>,
+        msg_id: Option<String>,
+    ) -> Result<(), MediatorError> {
+        pq_refusal(self.require_pq, session, class, msg_id)
+    }
+}
+
+/// [`LocalDelivery::check_pq`], for a path that reads `require_pq` itself.
+pub(crate) fn pq_refusal(
+    require_pq: bool,
+    session: &Session,
+    class: Option<crate::monitor::Protection>,
+    msg_id: Option<String>,
+) -> Result<(), MediatorError> {
+    use crate::monitor::Protection;
+    if !require_pq || !matches!(class, Some(Protection::Classical | Protection::Unencrypted)) {
+        return Ok(());
+    }
+    Err(MediatorError::problem(
+        error_codes::PQ_REQUIRED,
+        &session.session_id,
+        msg_id,
+        ProblemReportSorter::Error,
+        ProblemReportScope::Protocol,
+        "trust.crypto.pq-required",
+        "The recipient requires post-quantum protection",
+        vec![],
+        StatusCode::FORBIDDEN,
+    ))
 }
 
 /// Decide whether `session` may store a message from `sender` in `to_did`'s
@@ -183,6 +229,7 @@ pub(crate) async fn authorize_local_delivery(
 
     Ok(LocalDelivery {
         from_did_hash: attribute(session, sender),
+        require_pq: recipient.require_pq,
     })
 }
 
@@ -304,5 +351,32 @@ mod tests {
         assert!(check_claimed_sender(&s, Some("did:scid:vh:1:QmScid"), "x", None).is_ok());
         assert!(check_claimed_sender(&s, Some("did:example:mallory"), "x", None).is_err());
         assert!(check_claimed_sender(&s, None, "anonymous", None).is_err());
+    }
+
+    #[test]
+    fn require_pq_refuses_only_classified_classical_or_unencrypted() {
+        use crate::monitor::{Kem, Protection};
+        let s = session("did:example:alice", true);
+        let refused = |require_pq, class| match pq_refusal(require_pq, &s, class, Some("m1".into()))
+        {
+            Ok(()) => false,
+            Err(MediatorError::MediatorError(code, _, msg_id, report, status, _)) => {
+                assert_eq!(status, 403);
+                assert_eq!(code, error_codes::PQ_REQUIRED);
+                assert_eq!(msg_id.as_deref(), Some("m1"));
+                assert_eq!(report.code, "e.p.trust.crypto.pq-required");
+                true
+            }
+            Err(other) => panic!("unexpected error {other:?}"),
+        };
+        assert!(refused(true, Some(Protection::Classical)));
+        assert!(refused(true, Some(Protection::Unencrypted)));
+        assert!(!refused(true, Some(Protection::PqHybrid(Kem::MlKem768))));
+        assert!(!refused(true, Some(Protection::PqHybrid(Kem::MlKem1024))));
+        // Unclassifiable is never refused.
+        assert!(!refused(true, None));
+        // No requirement, nothing refused.
+        assert!(!refused(false, Some(Protection::Unencrypted)));
+        assert!(!refused(false, Some(Protection::Classical)));
     }
 }

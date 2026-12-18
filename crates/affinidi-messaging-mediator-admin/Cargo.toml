@@ -18,7 +18,11 @@ affinidi-messaging-sdk.workspace = true
 affinidi-messaging-core.workspace = true
 ## The account a did:scid names: its `src` locator is not part of the
 ## identity (`scid` module, 0.4.4).
-affinidi-did-common.workspace = true
+## `post-quantum`: the ML-KEM key selection and `pq-hybrid` accept-profile
+## checks the PQC readiness report (`pqc` module) reads documents with.
+affinidi-did-common = { workspace = true, features = ["post-quantum"] }
+## ML-KEM and ML-DSA parameter sets and their multicodecs (`pqc` module).
+affinidi-crypto = { workspace = true, features = ["ml-kem", "ml-dsa"] }
 affinidi-messaging-didcomm.workspace = true
 affinidi-tdk-common.workspace = true
 affinidi-secrets-resolver.workspace = true
@@ -26,7 +30,8 @@ trust-tasks-rs.workspace = true
 ## The clock, and the std-time view of the generated `Rfc3339Timestamp`s.
 affinidi-time.workspace = true
 async-trait.workspace = true
-chrono = { workspace = true, features = ["clock", "serde"] }
+## Resolves the address book's DIDs side by side for the PQC report.
+futures-util = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha256.workspace = true
@@ -37,8 +42,10 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-affinidi-messaging-test-mediator = { version = "0.63.0", path = "../affinidi-messaging-test-mediator" }
-affinidi-messaging-mediator-common = { version = "0.63.0", path = "../affinidi-messaging-mediator/affinidi-messaging-mediator-common" }
+## Multikey-encodes generated ML-KEM keys for the `pqc` module's test documents.
+affinidi-encoding = "0.2.4"
+affinidi-messaging-test-mediator = { version = "0.68.0", path = "../affinidi-messaging-test-mediator" }
+affinidi-messaging-mediator-common = { version = "0.68.0", path = "../affinidi-messaging-mediator/affinidi-messaging-mediator-common" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uuid = { workspace = true, features = ["v4"] }
 

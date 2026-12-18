@@ -14,7 +14,6 @@ use affinidi_messaging_mediator_common::{
     did_identity::did_hash,
     store::mux::{self, MuxCapability, MuxGrant, MuxScope, MuxStoreError},
 };
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -96,14 +95,12 @@ impl TaskError {
 }
 
 fn rfc3339(secs: u64) -> String {
-    DateTime::<Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::common::time::rfc3339_at_unix_secs(secs)
 }
 
 fn parse_rfc3339(s: &str) -> Result<u64, TaskError> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|t| t.timestamp().max(0) as u64)
+    affinidi_time::parse_rfc3339(s)
+        .map(crate::common::time::unix_secs)
         .map_err(|e| TaskError::bad(format!("expiresAt: {e}")))
 }
 

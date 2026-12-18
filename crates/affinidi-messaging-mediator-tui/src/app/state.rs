@@ -8,11 +8,11 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+use affinidi_messaging_mediator_admin::pqc::{DidPqc, MediatorPqc};
 use affinidi_messaging_mediator_admin::{
     AddressBook, BulkRevokeOutcome, ConnState, GrantKey, GrantRevokeResult, MediatorConsole, Mode,
     audit_specs, config_specs, specs,
 };
-use chrono::{DateTime, Utc};
 use ratatui::widgets::TableState;
 
 use super::Tab;
@@ -22,7 +22,7 @@ use crate::logs::LogCapture;
 use crate::quota::ColorDepth;
 
 /// `messaging/stats/show`.
-pub type StatsReport = specs::stats::show::v0_1::Response;
+pub type StatsReport = specs::stats::show::v0_2::Response;
 /// One account in the queue ranking (`messaging/queue/list`).
 pub type QueueRow = specs::queue::list::v0_1::QueueSummary;
 /// Both queues of one account (`messaging/queue/status`).
@@ -37,6 +37,36 @@ pub type AccountRow = specs::account::list::v0_2::Account;
 pub type AccountInfo = specs::account::get::v0_2::Account;
 /// One configuration key (`config/show`).
 pub type ConfigRow = config_specs::show::v0_1::ConfigField;
+/// The PQC screen's report: the mediator, this console's own DID, and every
+/// DID in the address book, read from their DID documents. Errors are kept
+/// as text: one DID that does not resolve says so in its row.
+#[derive(Clone, Debug)]
+pub struct PqcReport {
+    /// The mediator's DID and release.
+    pub mediator: Result<MediatorPqc, String>,
+    /// The DID this console is connected as.
+    pub me: Result<DidPqc, String>,
+    /// The address book's DIDs, in its order.
+    pub known: Vec<PqcRow>,
+    /// Address-book entries that give only an account hash: no DID to read.
+    pub bare: usize,
+    /// Address-book DIDs past the survey's cap
+    /// ([`PQC_SURVEY_MAX`](affinidi_messaging_mediator_admin::PQC_SURVEY_MAX)),
+    /// not resolved.
+    pub over_cap: usize,
+}
+
+/// One address-book DID on the PQC screen.
+#[derive(Clone, Debug)]
+pub struct PqcRow {
+    /// Its address-book name.
+    pub name: String,
+    /// The DID.
+    pub did: String,
+    /// What its document publishes, or why it could not be read.
+    pub pqc: Result<DidPqc, String>,
+}
+
 /// A page of live mux connections (`messaging/mux/connections`).
 pub type MuxPage = specs::mux::connections::v0_1::Response;
 /// One stored mux grant (`messaging/mux/admin-list`).
@@ -312,7 +342,7 @@ pub(crate) struct State {
     pub stats: Option<StatsReport>,
     pub queues: Paged<QueueRow>,
     /// When the ranking shown was surveyed.
-    pub queues_snapshot: Option<DateTime<Utc>>,
+    pub queues_snapshot: Option<affinidi_time::Rfc3339Timestamp>,
     pub queue_send: bool,
     /// Index into [`SORTS`].
     pub sort: usize,
@@ -324,6 +354,12 @@ pub(crate) struct State {
     pub message_send: bool,
     /// The Account tab's account: role, ACL, limits.
     pub account_info: Option<AccountInfo>,
+    /// The Account tab's account's `requirePq`, from `messaging/account/get`
+    /// 0.3; `None` against a mediator that doesn't serve 0.3.
+    pub account_require_pq: Option<bool>,
+    /// Each listed account's `requirePq` by hash, from
+    /// `messaging/account/list` 0.3; empty against an older mediator.
+    pub accounts_require_pq: std::collections::HashMap<String, bool>,
 
     pub audit: Paged<AuditRow>,
     pub accounts: Paged<AccountRow>,
@@ -333,6 +369,10 @@ pub(crate) struct State {
     pub mux: Option<MuxPage>,
     pub mux_table: TableState,
     pub grants: Grants,
+    /// The PQC screen's last report, and when it was read.
+    pub pqc: Option<PqcReport>,
+    pub pqc_loaded: Option<Instant>,
+    pub pqc_table: TableState,
 
     pub monitor: MonitorPane,
     pub popup: Option<Popup>,
@@ -368,6 +408,8 @@ impl State {
             messages: Paged::default(),
             message_send: false,
             account_info: None,
+            account_require_pq: None,
+            accounts_require_pq: Default::default(),
             audit: Paged::default(),
             accounts: Paged::default(),
             accounts_loaded: None,
@@ -378,6 +420,9 @@ impl State {
                 table: TableState::default().with_selected(Some(0)),
                 ..Grants::default()
             },
+            pqc: None,
+            pqc_loaded: None,
+            pqc_table: TableState::default().with_selected(Some(0)),
             monitor: MonitorPane::new(),
             popup: None,
             notice: None,
@@ -410,9 +455,10 @@ impl State {
                 // Last, so the other tabs keep their number keys.
                 Tab::Mux,
                 Tab::Grants,
+                Tab::Pqc,
             ]
         } else {
-            vec![Tab::Account]
+            vec![Tab::Account, Tab::Pqc]
         }
     }
 
@@ -438,6 +484,11 @@ impl State {
         let m = self.messages.selected()?;
         let peer = if self.message_send { &m.to } else { &m.from };
         peer.as_ref().map(|p| p.to_string())
+    }
+
+    /// The PQC screen's selected address-book DID.
+    pub fn selected_pqc(&self) -> Option<&PqcRow> {
+        self.pqc.as_ref()?.known.get(self.pqc_table.selected()?)
     }
 
     /// The selected live mux connection's principal DID.

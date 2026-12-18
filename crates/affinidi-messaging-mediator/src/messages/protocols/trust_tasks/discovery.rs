@@ -48,7 +48,7 @@ pub(super) fn consume_discovery_v0_5(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let response = registry(state).respond_to_v0_5(&typed.payload);
@@ -62,7 +62,7 @@ pub(super) fn consume_discovery_v0_4(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     let response = registry(state).respond_to_v0_4(&typed.payload);

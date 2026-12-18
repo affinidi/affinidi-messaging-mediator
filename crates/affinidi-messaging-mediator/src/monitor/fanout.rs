@@ -51,7 +51,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use affinidi_messaging_mediator_common::time::unix_timestamp_millis;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast::error::RecvError, mpsc};
 use tracing::{debug, info, warn};
@@ -168,7 +167,8 @@ enum Record {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireEvent {
-    at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    at: std::time::SystemTime,
     change: String,
     principal: String,
     member: String,
@@ -438,7 +438,7 @@ mod tests {
 
     fn event() -> MembershipEvent {
         MembershipEvent {
-            at: Utc::now(),
+            at: affinidi_time::now(),
             change: MembershipChange::Detached,
             principal: "p".into(),
             member: "m".into(),
@@ -464,6 +464,27 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&WireEvent::from(&e)).unwrap()).unwrap();
         let back = wire.into_event().expect("known values");
         assert_eq!(back.to_json(), e.to_json());
+    }
+
+    /// An event published by an instance still on a chrono build (a rolling
+    /// upgrade) reads here, and this build writes `at` exactly as chrono
+    /// serialized a `DateTime<Utc>`.
+    #[test]
+    fn the_wire_form_is_unchanged() {
+        for at in [
+            "2027-01-15T08:00:00Z",
+            "2027-01-15T08:00:00.123Z",
+            "2027-01-15T08:00:00.123456Z",
+            "2027-01-15T08:00:00.123456789Z",
+        ] {
+            let text = format!(
+                r#"{{"at":"{at}","change":"detached","principal":"p","member":"m","wire":"tsp","source":"attach","reason":"revokedByPrincipal","sessionId":"s"}}"#
+            );
+            let wire: WireEvent = serde_json::from_str(&text).unwrap();
+            assert_eq!(serde_json::to_string(&wire).unwrap(), text);
+            let event = wire.into_event().expect("known values");
+            assert_eq!(event.to_json()["occurredAt"], at);
+        }
     }
 
     #[test]

@@ -10,6 +10,424 @@ mediator-tui 0.11.0); they are no longer updated.
 
 Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
 
+## 0.67.0 (release/0.67)
+
+### Breaking — A `pq` mediator refuses classical and unencrypted TSP
+
+- When the mediator's DID's effective posture is `pq`, a TSP message addressed
+  to it that is Ed25519-signed, sealed to X25519, sealed-box or signed-only is
+  refused (`message.tsp.unpack`), it will not seal to a recipient without an
+  `MLKEM768-X25519` key, and it refuses to re-seal a routed hop (routed layers
+  are classical only). Opaque pass-through to local accounts is unaffected. No
+  posture is `pq` unless its DID declares it with the full suite; a VTA
+  refuses to set `pq` today.
+
+### Breaking — refusing deliveries for a `requirePq` account
+
+- A sender to an account that sets `requirePq` now gets a problem report for
+  a classical or unencrypted message that was queued before (R3.6). Nothing
+  changes for an account that does not set it.
+
+### Fixed — the console reports a post-quantum key that does not decode
+
+`DidPqc` lists the DID's keys whose public key does not decode
+(`undecodable_keys`), and `MediatorPqc::issues` reports each one first as
+`MediatorIssue::UndecodableKey`. A corrupted or tampered key used to read as
+"no key", so the DID looked classical rather than broken.
+
+### Added — Post-quantum TSP: ML-DSA-65 signatures and the MLKEM768-X25519 hybrid KEM
+
+- With `post-quantum` and `tsp` (both on by default), the mediator loads its
+  own ML-DSA-65 key (under `authentication`) and `MLKEM768-X25519` key (under
+  `keyAgreement`) when its DID publishes them and its operating secrets hold
+  their private halves. It has no posture setting of its own: it follows its
+  DID's effective `cryptoPosture` (`vta/dids/_shared/0.5` §21).
+- Holding neither key, and not `pq`, every TSP path is unchanged: Ed25519 and
+  X25519, as before.
+- Otherwise, a message addressed to the mediator is opened with its active
+  keys hybrid-first and verified with the sender's key of the scheme its
+  signature names (ML-DSA-65 now verifies too). A message the mediator seals
+  (Trust Task replies, mux events) goes to the key the recipient's document
+  chooses, signed with ML-DSA-65 when the recipient is `hybrid` or `pq`. A
+  reply to a message opened with the hybrid key is sealed under the hybrid
+  too, never downgraded.
+- The console's post-quantum screen shows the mediator's TSP posture and its
+  `MLKEM768-X25519` and ML-DSA-65 keys.
+- Requires affinidi-tsp 0.7.3, affinidi-crypto 0.5.5, affinidi-secrets-resolver
+  0.7.5 and affinidi-did-common 0.6.6.
+
+### Added — `messaging/account` 0.3: an account's post-quantum requirement
+
+- The mediator serves `messaging/account/{add,get,list,update}` 0.3 beside
+  0.1 and 0.2. `add` and `update` take `requirePq`; every account view at 0.3
+  returns it. It is stored per account and off unless set; an `update` that
+  leaves it out keeps it.
+- The account's own controller may set or clear `requirePq` without any
+  self-manage capability, and is never refused `selfChangeDenied` for it. An
+  administrator may set it on any account it may modify.
+- While it is on, a message for the account classified `classical` or
+  `unencrypted` (`messaging/monitor/event` 0.4 rule 11, at the layer
+  addressed to the account) is refused with `e.p.trust.crypto.pq-required`
+  (error code 112) and a `refused` monitor event. Refused: DIDComm v1, a JWE
+  without a hybrid ML-KEM `alg`, JWS and plaintext, a TSP sealed box, a TSP
+  message HPKE-sealed to a receiver that publishes only an X25519 key, and
+  signed-only TSP. A message that cannot be classified (a TSP HPKE message
+  for a receiver publishing more than one TSP key, or whose document cannot
+  be read) is never refused. Messages already queued are not touched.
+- Stored in Redis as the `REQUIRE_PQ` field of the account's `DID:<hash>`
+  hash, and in the fjall and memory stores beside the account; fjall records
+  written before this release read as off. `AccountUpdate` and
+  `DeliveryDecision` gain `require_pq`, and `AccountStore` gains
+  `account_require_pq`.
+- `account/add` with `requirePq` writes it in the same atomic step that
+  creates the account, so the account is never visible without it.
+  `AccountStore::account_create` gains a `require_pq` argument (breaking for
+  a store implemented outside this workspace).
+
+### Added — The console shows and toggles each account's `requirePq`
+
+Against a mediator that serves `messaging/account` 0.3 (0.67.0 and later), the
+Accounts tab gains a `pq` column while any listed account requires it
+(`account/list` 0.3), the Account tab's
+settings panel shows it (`account/get` 0.3), and the account editor (`e`) has a
+`requirePq` row that saves through `account/update` 0.3. Against an older or
+unidentified mediator the console keeps its 0.2 view and offers no row.
+`MediatorConsole` adds `serves_require_pq`, `require_pq_of`,
+`accounts_require_pq` and `set_require_pq`.
+
+An edit saves `requirePq` on its own: it is sent as `account/update` 0.3 and the
+role, flags and limits as 0.2, so the editor refuses an edit changing both
+rather than send two requests the mediator could apply only in part.
+
+### Added — Trust Task proof sets: the mediator verifies them, and signs with one when its DID is hybrid or pq
+
+A request whose `proof` is a set (Trust Tasks §4.7.4) is verified member by
+member, all or nothing; with `post-quantum`, `mldsa65-jcs-2024` is an allowed
+suite beside `eddsa`. A single Ed25519 proof from a classical client is
+accepted as before, and the published-algorithm rule stays off.
+
+A mediator whose DID's effective posture is `hybrid` or `pq`, and whose
+secrets hold its `authentication` Ed25519 and ML-DSA-65 keys, signs its Trust
+Task responses with an Ed25519 + ML-DSA-65 proof set (`proofPurpose`
+`authentication`). A classical mediator keeps the single Ed25519 proof.
+Requires trust-tasks-proof 0.49 (its `ml-dsa` feature is on under
+`post-quantum`).
+
+### Added — the TSP MLKEM768-X25519 key from a VTA bundle
+
+- With the `vta` feature, an operating secret of key type `mlkem768x25519`
+  (vta-sdk 0.112) is loaded from its 32-byte seed, chosen by its key type and
+  never by its multibase prefix. A build without `post-quantum` skips it with
+  a warning. The operational ML-DSA-65 key loads as before, from its seed
+  multicodec.
+- Requires vta-sdk 0.112.
+
+## 0.66.0 (release/0.66)
+
+### Changed — didwebvh-rs 0.11 and vta-sdk 0.111
+
+Moves to didwebvh-rs 0.11 (with affinidi-did-resolver-cache-sdk 0.11.3) and
+vta-sdk 0.111, which is built on it. did:webvh resolution now refuses a log
+whose `parameters.method` is unknown (it was read as `did:webvh:1.0`) and
+verifies every proof of a proof set. The lockfile takes vta-signing 0.3.1,
+which vta-sdk 0.111 needs.
+
+### Fixed — `affinidi-messaging-mediator-admin` requires `affinidi-messaging-sdk` 0.55.3
+
+- The admin crate decodes `monitor/event` 0.4 with `decode_monitor_event_v0_4`,
+  added in `affinidi-messaging-sdk` 0.55.3, but required only 0.55.2, so a
+  consumer whose lockfile held 0.55.2 (pnm's messaging console) failed to
+  compile it. The workspace requirement is now 0.55.3.
+
+### Fixed — The console's traffic pane shows the post-quantum share, and the PQC tab its full status
+
+- The live traffic pane's title carried the rate, the protocol mix, the
+  post-quantum mix and the drop counts on one line, wider than the pane, so
+  the post-quantum share was what got cut off. The mix now sits on the
+  pane's bottom edge, protection first. Each count appears once, with its
+  share beside it: `pq 1 (25%) · classical 3`, `tsp 4 (14%) · didcomm 25`.
+- The PQC tab's status column fits its longest verdict
+  (`classical (method can't opt in)` was cut at 24 characters), and the
+  build line says published builds include `post-quantum` instead of only
+  that the mediator does not report it.
+
+## 0.65.0 (release/0.65)
+
+### Breaking — The admin crate speaks monitor/subscribe 0.3 and stats/show 0.2
+
+These are breaking for code built on `affinidi-messaging-mediator-admin`:
+
+- `MonitorFilter` and `MembershipFilter` are now the `monitor/subscribe`
+  0.3 types. `MonitorFilter` gains `envelopes`.
+- `MonitorEvent` and `MembershipEvent` are now the `monitor/event` 0.4
+  types, with `envelope` and `pq_kem`.
+- `MediatorConsole::stats` returns `stats/show` 0.2, with
+  `totals.received_by_envelope`, `totals.received_by_pq_kem` and
+  `post_quantum`.
+
+A feed asks at 0.3 first. A mediator that refuses it as an unsupported
+type is asked at 0.2, then at 0.1, while the feed asks nothing the lower
+version cannot give:
+
+- an `envelopes` filter needs 0.3;
+- membership events need 0.2.
+
+`MonitorFeed::reports_envelopes` says whether the feed's events carry the
+class. `stats` falls back to 0.1 the same way, and reads its answer as 0.2
+without the new members. `ENVELOPE_REPORTING_SINCE` (0.64.0) and
+`MediatorConsole::serves_envelope_reporting` are new, and
+`EnvelopeProtection` and `PqKem` are re-exported.
+
+### Changed — did:key verification methods follow did-key spec #78
+
+Moves to affinidi-did-common 0.6.5, affinidi-data-integrity 0.11.1 and
+didwebvh-rs 0.10.2, which implement w3c-ccg/did-key-spec#78. An ML-DSA did:key
+resolves with the `did:key:u…#vm` verification method, so a sender signing with
+the spec form verifies. A base58btc (`z`) ML-DSA did:key is refused, as the spec
+requires. The mediator's own did:keys are Ed25519, whose `did:key:z…#z…` form is
+unchanged.
+
+### Changed — A hybrid DIDComm frame's `received` monitor event is sent once its layers are opened
+
+- For a DIDComm frame whose outer envelope is hybrid post-quantum, the
+  `received` event is now sent after the mediator has opened the envelope
+  (or decided it will not), instead of before. A layer inside can lower the
+  class. An HPKE-sealed TSP frame whose class waits on its receiver's key
+  is held the same way.
+- It is still sent before anything of the message is stored, relayed or
+  refused, so the order of a message's events is unchanged. Every other
+  frame's `received` event is sent at once, as before.
+- Each inbound frame handled without error now also increments one or two
+  lifetime counters in the store: one more `HINCRBY` on the Redis `GLOBAL` hash, or one more
+  counter write on Fjall.
+
+### Added — mediator-console PQC readiness screen
+
+- New **PQC** screen (`9`; also in self-service mode). It reads DID documents
+  only and sends nothing to the mediator. It shows:
+  - which ML-KEM-1024 / ML-KEM-768 keys the mediator's DID publishes, whether
+    it accepts `didcomm/v2;env=pq-hybrid`, and its ML-DSA signing keys;
+  - what the mediator's release can open (ML-KEM-768 from 0.61, REST
+    `/inbound` from 0.63, ML-KEM-1024 from 0.64), flagging a DID that
+    advertises a key its release can't open;
+  - your own DID's readiness, and whether your messages to the mediator are
+    hybrid;
+  - every DID in the address book, with a verdict, the share that has opted
+    in, and whether a message routed to it through the mediator is hybrid on
+    both layers.
+- `mediator-admin`: new `pqc` module (`DidPqc`, `Readiness`,
+  `hybrid_between`, `MediatorRelease`, `MediatorPqc`), and
+  `MediatorConsole::pqc_of`, `mediator_pqc` and `pqc_survey`.
+  `pqc_survey` resolves at most `PQC_SURVEY_MAX` (500) DIDs,
+  `PQC_SURVEY_CONCURRENCY` (8) at a time. The screen counts the rest as not
+  checked.
+- The screen reports what DID documents advertise and what the mediator says
+  its version is. It does not observe traffic. Resolution keeps the
+  resolver's default public-hosts-only policy.
+
+### Added — The monitor and stats report how each message was protected on arrival
+
+- `messaging/monitor/subscribe` 0.3 is served. Its batches are
+  `messaging/monitor/event` 0.4. On those batches each classified traffic
+  event says how the message was protected as it arrived (`envelope`:
+  `pqHybrid`, `classical` or `unencrypted`), with the ML-KEM parameter set
+  (`pqKem`) for a hybrid one.
+  - The new `envelopes` filter selects by class. An event the mediator did
+    not classify never matches it.
+  - Subscriptions opened at 0.1 or 0.2 are served exactly as before. They
+    never receive the new members.
+- The class comes only from what needs no key: the frame's structure and
+  the JWE protected header's `alg`. It is the weakest of the layers the
+  mediator saw: the envelope addressed to it, any layer it opened, and the
+  end-to-end message a routing forward relays.
+  - DIDComm v1 envelopes are `classical`.
+  - TSP frames are classified by their payload code: a cleartext payload is
+    `unencrypted`, and a sealed box is `classical`.
+  - HPKE-sealed TSP shares one ciphertext code between X25519 and the
+    `MLKEM768-X25519` hybrid KEM, so it is classified by the receiver's
+    key. A ciphertext too short to hold a hybrid encapsulated key is
+    `classical` on sight.
+    - A layer addressed to the mediator is `classical`, because its key is
+      X25519.
+    - Any other HPKE-sealed message is classified by the encryption key
+      type the receiver VID publishes (affinidi-tsp 0.7.1):
+      - an `MLKEM768-X25519` key (provisional multicodec `0x300000`) makes it
+        `pqHybrid` with ML-KEM-768;
+      - an X25519 key makes it `classical`;
+      - a VID publishing both, or one that does not resolve, leaves it
+        unknown.
+  - A frame that cannot be classified carries no class. It is never
+    guessed.
+- `messaging/stats/show` 0.2 is served. It adds:
+  - `totals.receivedByEnvelope`: inbound frames counted by class, plus
+    `unknown`;
+  - `totals.receivedByPqKem`: hybrid frames by parameter set;
+  - `postQuantum`: whether this build can open hybrid envelopes, which
+    parameter sets, and which ML-KEM keys and accept profile the mediator's
+    own DID document advertises.
+- `totals.receivedByEnvelope` counts only the messages accepted for another
+  party: stored for an account, or queued for relay. A routing forward
+  counts as the one message it relays.
+  - Traffic addressed to the mediator that it acted on (pickups, Trust Tasks,
+    discovery, pings) is counted apart, under
+    `ext["com.affinidi.mediator"].ownByEnvelope`, so a console's own polling
+    does not dilute the share.
+  - A frame that was refused or failed is counted in neither.
+- The counts start at zero on upgrade. They are not a breakdown of
+  `receivedCount`, which counts stored messages.
+
+### Added — The console shows post-quantum protection in live traffic and lifetime counts
+
+- **Live, in the monitor.** Each arrival is tagged by how it was protected
+  on arrival (`PQ-1024`, `PQ-768`, `classic`, `plain`). The pane's title
+  shows the hybrid share of the classified arrivals beside the TSP share.
+  Unclassified arrivals are counted apart as `unknown`, never as classical.
+- **Lifetime, on the Dashboard.** Arrivals by class and ML-KEM set, and the
+  mediator's post-quantum support: what its build can open, and what its
+  own DID advertises. `mediator-console stats` prints the same.
+- **Mediator release.** These need mediator 0.64. Against an older one the
+  console says the class is not reported (`pq n/a`, `pq not reported`)
+  rather than showing a share of nothing.
+
+### Added — The console shows transit and the mediator's own traffic apart
+
+- The Dashboard's lifetime post-quantum line is now two lines:
+  - `transit`: messages the mediator relayed or stored for accounts
+    (`totals.receivedByEnvelope`), and their hybrid share;
+  - `to mediator`: the mediator's own traffic (pickups, Trust Tasks, the
+    console's own polling), from
+    `ext["com.affinidi.mediator"].ownByEnvelope`, so it no longer dilutes
+    the transit share.
+- `mediator-console stats` prints `transit …` and `to_mediator …` lines in
+  place of `arrived …`.
+- `affinidi-messaging-mediator-admin` adds `own_by_envelope()` and
+  `MEDIATOR_STATS_EXT` for reading that member.
+- From mediator 0.64, TSP arrivals in the live monitor carry a class too.
+
+## 0.64.0 (release/0.64)
+
+### Fixed — the interactive wizard refuses an `ml-kem-1024` conflict when the choice is made
+
+- `--key-suite ml-kem-1024` gets the same early refusal as `ml-kem-768`: the
+  wizard offers only did:webvh, keeps DIDComm on, and refuses the VTA intents
+  whose DID the VTA holds, before any VTA contact. An explicit
+  `--did-method peer` or `--did-method vta` with the suite is refused before
+  the wizard opens. The refusal message names both ML-KEM suites.
+
+### Added — ML-KEM-1024 for hybrid post-quantum DIDComm
+
+- New `mediator-setup` key suite `ml-kem-1024`: for a locally generated
+  did:webvh it publishes an ML-KEM-1024 key (`#key-7`, the CNSA 2.0
+  parameter set) and an ML-KEM-768 key (`#key-6`) for senders without
+  ML-KEM-1024, both beside X25519, with `didcomm/v2;env=pq-hybrid` accepted.
+  Refused for did:peer, like `ml-kem-768`.
+- New `mediator-setup --add-ml-kem --config <mediator.toml>`: appends a
+  did:webvh log entry that adds the missing ML-KEM keys to an
+  already-provisioned, self-hosted mediator DID, stores their secrets, and
+  regenerates `did-web.json` when setup wrote one. Safe to re-run. Restart the mediator afterwards; senders switch once their
+  cached DID document expires (300 s by default).
+- The mediator opens, packs and forwards `*+MLKEM1024+A256KW` envelopes, and
+  prefers ML-KEM-1024 over ML-KEM-768 when a recipient publishes both.
+
+## 0.63.0 (release/0.63)
+
+### Breaking — chrono removed from the public APIs and from every crate
+
+Part of the coordinated chrono removal across the Affinidi crates
+(affinidi/affinidi-tdk-rs#1176; chrono is unmaintained, RUSTSEC-2026-0543).
+No crate in this workspace depends on chrono any more, and no chrono type
+crosses a public API: instants are `std::time::SystemTime`, spans
+`std::time::Duration`, and the clock is read with `affinidi_time::now()`.
+
+- `affinidi-messaging-mediator`: `SharedData::service_start_timestamp` is a
+  `SystemTime` (was `chrono::DateTime<Utc>`). In the internal, doc-hidden
+  `monitor` module, `TrafficEvent::at` and `MembershipEvent::at` are
+  `SystemTime` too.
+- `affinidi-messaging-mediator-admin`: `PurgePlan::previewed_at` is a
+  `SystemTime`.
+- Nothing on the wire, in the store or in logs changes form. Every timestamp
+  is written exactly as chrono wrote it: serialized fields (`startedAt`,
+  `surveyedAt`, `snapshotAt`, `receivedAt`, `deliveredAt`, monitor
+  `occurredAt` / `expiresAt`) in UTC with `Z` and 0, 3, 6 or 9 fractional
+  digits; whole-second stamps (`issuedAt`, mux `expiresAt`, `lastReceivedAt`
+  when converted from Unix seconds) as `…:SSZ`; the health check's `Started: UTC
+  YYYY-MM-DD HH:MM:SS`; the console's script output and the setup tool's recap
+  with a `+00:00` offset. Membership events published across instances still
+  read in both directions during a rolling upgrade.
+- One difference in an error text: a `messaging/mux` request whose
+  `expiresAt` is not RFC 3339 is refused as before, with the parser's message
+  now naming the rejected value.
+- The mediator console's local-time columns read the system time zone through
+  `jiff` (already in the graph), not chrono.
+- The last transitive path to chrono (`vta-sdk` 0.109 and its `affinidi-vc`
+  0.3.4) is gone with vta-sdk 0.110; see the vta-sdk 0.110 entry.
+
+### Changed — vta-sdk 0.109: one TDK generation in the graph
+
+- The `vta` feature (default-on) and mediator-setup now use `vta-sdk` 0.109
+  (`vti-specs` 0.29, `vti-specs-vtn` 0.6.2), which is on the same chrono-free
+  generation as the rest of the workspace: SDK 0.55.1, `trust-tasks-rs` 0.46,
+  `affinidi-data-integrity` 0.11 and `affinidi-did-resolver-cache-sdk` 0.11.
+  vta-sdk 0.107 brought a second copy of the affinidi-tdk 0.53 / SDK 0.54 /
+  trust-tasks-rs 0.45 line in; that copy, and its eleven entries in
+  `scripts/version-duplicates-allow.txt`, are gone.
+- The lockfile takes `affinidi-did-resolver-cache-sdk` 0.11.1, which brings
+  `affinidi-did-webs` 0.17, `affinidi-keri-core` / `affinidi-keri-crypto` 0.11
+  and `did-scid` 0.8, each at one version. `affinidi-tdk` stays on 0.55.
+
+### Changed — vta-sdk 0.110: chrono out of the build graph
+
+- The `vta` feature (default-on) and mediator-setup now use `vta-sdk` 0.110
+  (`vti-specs` 0.30, `affinidi-vc` 0.4). It stays on the same generation as
+  the rest of the workspace: `affinidi-tdk` 0.55, SDK 0.55.1,
+  `trust-tasks-rs` 0.46, `affinidi-did-webs` 0.17 and `affinidi-keri-core`
+  0.11, each still at one version in the lockfile.
+- chrono is no longer built with any feature set: vta-sdk 0.110 and
+  `affinidi-vc` 0.4 dropped it, and they were the last path to it.
+  `deny.toml` no longer ignores RUSTSEC-2026-0543. Cargo.lock still lists an
+  unbuilt chrono entry, because of serde_with's weak optional feature.
+  cargo-audit reads the lockfile, so the `auditIgnore` in CI keeps the
+  advisory ID for that entry alone.
+- mediator-setup's offline bootstrap request validity is a plain
+  `std::time::Duration` of 7 days. vta-sdk 0.110's `validity` takes std types,
+  so the `DEFAULT_VALIDITY` multiple workaround is gone. The window is
+  unchanged.
+
+### Fixed — a hybrid post-quantum envelope POSTed to `/inbound` is no longer refused
+
+- The REST inbound handler parses the envelope and stores its re-serialised
+  form. That form dropped the per-recipient `pq_kid` and `ek` of a hybrid
+  envelope (`ECDH-ES+MLKEM768+A256KW`, `ECDH-1PU+MLKEM768+A256KW`), so the
+  mediator could not open it and answered 403. The same envelope over
+  WebSocket worked. Both fields are now kept. `/authenticate` and
+  `/authenticate/refresh` parse the same struct and are fixed too.
+- A classical envelope is stored byte for byte as before, so its message id
+  does not change.
+
+### Fixed — the interactive wizard refuses an `ml-kem-768` conflict when the choice is made
+
+- With `--key-suite ml-kem-768`, the wizard now offers only the choices that
+  keep the key: the DID step lists did:webvh only, DIDComm cannot be turned
+  off, and the VTA step refuses "Full setup" and "Offline export" (whose DID
+  the VTA holds) with a notice, before any VTA contact. Before, the conflict
+  surfaced only after the wizard, at generation.
+- An explicit `--did-method peer` or `--did-method vta` with the suite is
+  refused before the wizard opens.
+
+### Added — `mediator-setup` can opt a mediator in to hybrid post-quantum DIDComm
+
+- New key suite `ml-kem-768`: `--key-suite ml-kem-768`, or
+  `extra_key_suites = ["ml-kem-768"]` under `[identity]` in a recipe. For a
+  locally generated did:webvh it mints an ML-KEM-768 key, lists it under
+  `keyAgreement` as `#key-6`, and adds `didcomm/v2;env=pq-hybrid` to the
+  `accept` list of every `DIDCommMessaging` endpoint. Those are the two things
+  a sender checks before it uses the hybrid envelope.
+- Without the suite the generated document is unchanged.
+- Setup refuses the suite, before touching the secret backend, unless the
+  mediator is a did:webvh with DIDComm: did:peer cannot carry an ML-KEM key,
+  a VTA-managed DID takes its keys from the VTA's template, and a TSP-only
+  build lacks the `post-quantum` feature that loads the key.
+
 ## 0.62.0 (release/0.62)
 
 ### Breaking — chrono-free Trust Tasks: trust-tasks-rs 0.46, SDK 0.55, affinidi-tdk 0.55

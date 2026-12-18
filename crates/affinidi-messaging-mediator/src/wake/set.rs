@@ -2,7 +2,6 @@
 //! or takes it back.
 
 use affinidi_messaging_mediator_common::errors::MediatorError;
-use chrono::{DateTime, Utc};
 use http::StatusCode;
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
@@ -36,7 +35,7 @@ pub(crate) async fn consume_wake_set(
     state: &SharedData,
     session: &Session,
     mediator_did: &str,
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
     validate_tt_basic(&typed, session, mediator_did, now)?;
     if authz::require_capability(&session.acls, Capability::Local).is_err() {

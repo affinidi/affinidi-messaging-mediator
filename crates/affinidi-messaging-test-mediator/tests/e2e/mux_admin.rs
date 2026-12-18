@@ -96,13 +96,13 @@ async fn task(
     conforms: Conforms,
 ) -> Result<Value, Refused> {
     let mediator_did = env.mediator.did().to_string();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
         "issuer": from.did,
         "recipient": mediator_did,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
     let key = from
@@ -113,7 +113,7 @@ async fn task(
     let doc = sign_trust_task(&doc, key, SignOptions::new())
         .await
         .expect("sign the task");
-    let secs = now.timestamp() as u64;
+    let secs = affinidi_time::unix_seconds(now) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", Uuid::new_v4()),
         ENVELOPE_TYPE.to_string(),
@@ -829,7 +829,7 @@ async fn a_notice_lost_after_admin_revoke_all_is_resent_as_admin() {
             .expect("delete the notice");
     }
     assert!(stored_notices(&env, &laptop).await.is_empty());
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = affinidi_time::unix_seconds(affinidi_time::now()) as u64;
     mux_store::modify(
         &*store,
         &work.did_hash(),

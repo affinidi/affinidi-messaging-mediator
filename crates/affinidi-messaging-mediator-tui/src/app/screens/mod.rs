@@ -11,6 +11,7 @@ pub(crate) mod config;
 pub(crate) mod dashboard;
 pub(crate) mod grants;
 pub(crate) mod mux;
+pub(crate) mod pqc;
 pub(crate) mod queues;
 
 use std::time::{Duration, Instant};
@@ -69,6 +70,7 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
             Tab::Config => config::render(f, body, s),
             Tab::Mux => mux::render(f, body, s),
             Tab::Grants => grants::render(f, body, s),
+            Tab::Pqc => pqc::render(f, body, s),
         }
     }
     footer(f, rows[3], s);
@@ -82,7 +84,8 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
 /// the operations tasks still serves the audit log, the accounts and the
 /// configuration.
 pub(crate) fn available(s: &State) -> bool {
-    s.session.serves_operations || matches!(s.tab, Tab::Audit | Tab::Accounts | Tab::Config)
+    s.session.serves_operations
+        || matches!(s.tab, Tab::Audit | Tab::Accounts | Tab::Config | Tab::Pqc)
 }
 
 /// What the key table needs to know of the screen.
