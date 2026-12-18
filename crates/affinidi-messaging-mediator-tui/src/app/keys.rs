@@ -825,20 +825,6 @@ impl App {
     /// so the mediator applies all of it or none of it.
     fn save_account(&mut self, mut edit: AccountEdit) {
         let changes = edit.changes();
-        // `requirePq` travels as `account/update` 0.3 and the other members
-        // as 0.2, two requests the mediator applies separately. Sending both
-        // could leave the account half-changed if the second failed, so an
-        // edit changes one or the other.
-        if changes.require_pq.is_some()
-            && (changes.role.is_some() || changes.acl.is_some() || changes.limits.is_some())
-        {
-            self.s.set_notice(
-                "requirePq is saved on its own: save the role, flag or limit changes first, \
-                 then change requirePq",
-                true,
-            );
-            return;
-        }
         let target = (edit.target != self.s.session.did_hash).then(|| edit.target.clone());
         self.spawn(move |c| async move {
             let AccountChanges {
@@ -848,9 +834,18 @@ impl App {
                 require_pq,
             } = changes;
             let result = async {
+                let others = role.is_some() || acl.is_some() || limits.is_some();
                 if let Some(on) = require_pq {
-                    c.set_require_pq(target, on).await?;
-                } else if role.is_some() || acl.is_some() || limits.is_some() {
+                    // `requirePq` is an `account/update` 0.3 member: the other
+                    // members travel in the same 0.3 request, so the mediator
+                    // applies all of it or none of it.
+                    if others {
+                        c.update_account_with_require_pq(target, role, acl, limits, on)
+                            .await?;
+                    } else {
+                        c.set_require_pq(target, on).await?;
+                    }
+                } else if others {
                     c.update_account(target, role, acl, limits).await?;
                 }
                 Ok("account updated".to_string())
