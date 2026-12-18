@@ -190,7 +190,7 @@ impl VtaRefresher {
         state: &crate::SharedData,
     ) -> Option<Result<vta_sdk::did_secrets::DidSecretsBundle, String>> {
         use crate::tasks::vta_loopback::{
-            Loopback, LoopbackError, REPLY_TIMEOUT, StoreMailbox, choose_transport,
+            Loopback, LoopbackError, REPLY_TIMEOUT, StoreMailbox, choose_transports,
         };
         if self.mediator_did.is_empty() {
             return None;
@@ -203,24 +203,41 @@ impl VtaRefresher {
                 return None;
             }
         };
-        let transport = choose_transport(&document, &self.mediator_did, self.loopback_prefers_tsp)?;
+        let transports =
+            choose_transports(&document, &self.mediator_did, self.loopback_prefers_tsp);
+        if transports.is_empty() {
+            return None;
+        }
         let loopback = Loopback {
             mailbox: &StoreMailbox { state },
             did_resolver: &state.did_resolver,
             mediator_did: &self.mediator_did,
             timeout: REPLY_TIMEOUT,
         };
-        match loopback
-            .fetch_context_secrets(credential, &self.service_config.context.id, transport)
-            .await
-        {
-            Ok(bundle) => Some(Ok(bundle)),
-            Err(LoopbackError::Unavailable(why)) => {
-                debug!("VTA loopback does not apply ({why}); ordinary refresh");
-                None
+        let mut last_failure = None;
+        for (i, transport) in transports.iter().enumerate() {
+            match loopback
+                .fetch_context_secrets(credential, &self.service_config.context.id, *transport)
+                .await
+            {
+                Ok(bundle) => return Some(Ok(bundle)),
+                Err(LoopbackError::Unavailable(why)) => {
+                    debug!("VTA loopback does not apply ({why}); ordinary refresh");
+                    return None;
+                }
+                Err(e @ LoopbackError::Failed(_)) => {
+                    if let Some(next) = transports.get(i + 1) {
+                        warn!(
+                            error = %e,
+                            "VTA loopback over {transport:?} got no usable answer; \
+                             trying {next:?}"
+                        );
+                    }
+                    last_failure = Some(e.to_string());
+                }
             }
-            Err(e @ LoopbackError::Failed(_)) => Some(Err(e.to_string())),
         }
+        last_failure.map(Err)
     }
 
     async fn run_inner(self, shutdown_token: CancellationToken, state: Option<crate::SharedData>) {

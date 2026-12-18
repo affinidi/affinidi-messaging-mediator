@@ -96,32 +96,37 @@ fn failed(e: impl std::fmt::Display) -> LoopbackError {
     LoopbackError::Failed(e.to_string())
 }
 
-/// Which transport the loopback uses for `vta_did`, or `None` when the VTA
-/// routes neither DIDComm nor TSP through `mediator_did`.
+/// The transports the loopback may use for the VTA, in the order to try them:
+/// empty when the VTA routes neither DIDComm nor TSP through `mediator_did`.
 ///
 /// Only a service that names this mediator counts: a VTA reached through
-/// another mediator is dialled as before. With both, `prefers_tsp` picks
-/// (`[secrets] vta_loopback_transport`, DIDComm by default).
-pub(crate) fn choose_transport(
+/// another mediator is dialled as before. With both, `prefers_tsp`
+/// (`[secrets] vta_loopback_transport`, TSP by default) says which goes first;
+/// the other is the fallback when the first gets no usable answer.
+pub(crate) fn choose_transports(
     vta_document: &serde_json::Value,
     mediator_did: &str,
     #[cfg_attr(not(feature = "tsp"), allow(unused_variables))] prefers_tsp: bool,
-) -> Option<LoopbackTransport> {
+) -> Vec<LoopbackTransport> {
     let caps = vta_sdk::protocol::matching::ServiceCapabilities::from_did_document(vta_document);
     let through_us = |endpoint: Option<&String>| {
         endpoint.is_some_and(|e| !mediator_did.is_empty() && e.trim_matches('"') == mediator_did)
     };
-    let didcomm = cfg!(feature = "didcomm") && through_us(caps.didcomm.as_ref());
-    let tsp = cfg!(feature = "tsp") && through_us(caps.tsp.as_ref());
-    match (didcomm, tsp) {
-        #[cfg(feature = "tsp")]
-        (true, true) if prefers_tsp => Some(LoopbackTransport::Tsp),
-        #[cfg(feature = "didcomm")]
-        (true, _) => Some(LoopbackTransport::DidComm),
-        #[cfg(feature = "tsp")]
-        (false, true) => Some(LoopbackTransport::Tsp),
-        _ => None,
+    #[allow(unused_mut)]
+    let mut order = Vec::with_capacity(2);
+    #[cfg(feature = "didcomm")]
+    if through_us(caps.didcomm.as_ref()) {
+        order.push(LoopbackTransport::DidComm);
     }
+    #[cfg(feature = "tsp")]
+    if through_us(caps.tsp.as_ref()) {
+        if prefers_tsp {
+            order.insert(0, LoopbackTransport::Tsp);
+        } else {
+            order.push(LoopbackTransport::Tsp);
+        }
+    }
+    order
 }
 
 /// The queues a loopback refresh uses: the VTA's, to deliver into, and the
@@ -407,7 +412,10 @@ impl<M: Mailbox> Loopback<'_, M> {
         debug!(%vta_did, "VTA loopback: DIDComm request queued for the VTA");
 
         let msg_id = &msg_id;
-        self.await_reply(client_did, window, |body| async move {
+        self.await_reply(client_did, window, |body, fresh| async move {
+            if !fresh {
+                return Pick::NotOurs;
+            }
             let Ok((msg, meta)) =
                 crate::didcomm_compat::unpack(&body, self.did_resolver, secrets).await
             else {
@@ -416,12 +424,29 @@ impl<M: Mailbox> Loopback<'_, M> {
             // Only an authenticated, encrypted answer from the VTA to this very
             // message: anything else in the queue is somebody else's.
             let from_vta = msg.from.as_deref().map(bare_did) == Some(vta_did);
-            (msg.thid.as_deref() == Some(msg_id.as_str())
-                && from_vta
-                && meta.encrypted
-                && meta.authenticated)
-                .then_some(msg.body)
-                .map_or(Pick::NotOurs, Pick::Reply)
+            if msg.thid.as_deref() != Some(msg_id.as_str())
+                || !from_vta
+                || !meta.encrypted
+                || !meta.authenticated
+            {
+                return Pick::NotOurs;
+            }
+            if msg.typ.ends_with("/problem-report") {
+                // A DIDComm-level refusal (the VTA could not run the task at
+                // all); a Trust Task error comes as an envelope and is read
+                // by `open_context_secrets_reply`.
+                let comment = msg
+                    .body
+                    .get("comment")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("problem report")
+                    .to_string();
+                return Pick::Refused(comment);
+            }
+            if msg.typ != TRUST_TASK_ENVELOPE_TYPE {
+                return Pick::NotOurs;
+            }
+            Pick::Reply(msg.body)
         })
         .await
     }
@@ -495,7 +520,19 @@ impl<M: Mailbox> Loopback<'_, M> {
             }
         };
 
-        let payload = request.to_bytes().map_err(failed)?;
+        // What is queued before the request goes out cannot answer it.
+        let already_queued: HashSet<String> = self
+            .mailbox
+            .arrivals(client_did, 0)
+            .await
+            .map_err(|e| failed(format!("read the reply queue: {e}")))?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+
+        // The TSP binding (https://trusttasks.org/binding/tsp/0.1): the
+        // document rides in its envelope, which the VTA requires.
+        let payload = vta_sdk::tsp_binding::wrap_envelope(&request.to_bytes().map_err(failed)?);
         let packed = seal(&payload, MessageType::Direct)?;
         self.mailbox
             .deliver(
@@ -510,10 +547,11 @@ impl<M: Mailbox> Loopback<'_, M> {
         // The whole queue, not only what arrives from now on: the VTA's accept
         // of an invite sent on an earlier tick may be waiting there. Each
         // message is still only opened, never touched, unless it is from the
-        // VTA to the credential and answers this request or this relationship.
+        // VTA to the credential and answers this relationship or (arriving
+        // after the request) this request.
         let window = ReplyWindow {
             since_ms: 0,
-            already_queued: HashSet::new(),
+            already_queued,
         };
         let request_id = request.id();
         let identity = &identity;
@@ -521,7 +559,7 @@ impl<M: Mailbox> Loopback<'_, M> {
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let cancelled = &cancelled;
         let outcome = self
-            .await_reply(client_did, window, |body| async move {
+            .await_reply(client_did, window, |body, fresh| async move {
                 let Ok(raw) = BASE64_URL_SAFE_NO_PAD.decode(body.trim()) else {
                     return Pick::NotOurs;
                 };
@@ -552,15 +590,25 @@ impl<M: Mailbox> Loopback<'_, M> {
                             _ => Pick::NotOurs,
                         }
                     }
-                    MessageType::Direct => {
-                        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&opened.payload)
+                    MessageType::Direct if fresh => {
+                        let Ok(document) = vta_sdk::tsp_binding::open_envelope(&opened.payload)
                         else {
                             return Pick::NotOurs;
                         };
-                        if doc.get("threadId").and_then(|t| t.as_str()) == Some(request_id) {
-                            Pick::Reply(doc)
-                        } else {
-                            Pick::NotOurs
+                        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&document) else {
+                            return Pick::NotOurs;
+                        };
+                        match doc.get("threadId").and_then(|t| t.as_str()) {
+                            Some(thread) if thread == request_id => Pick::Reply(doc),
+                            // The VTA's refusal of a frame it could not read
+                            // as a request carries no thread (it never saw
+                            // the request's id). Only the VTA, sealed to the
+                            // credential, after this request went out, sends
+                            // one: that is this exchange's answer.
+                            None if is_trust_task_error(&doc) => {
+                                Pick::Refused(trust_task_error_reason(&doc))
+                            }
+                            _ => Pick::NotOurs,
                         }
                     }
                     _ => Pick::NotOurs,
@@ -578,7 +626,9 @@ impl<M: Mailbox> Loopback<'_, M> {
     }
 
     /// Read `client_did`'s queue until `answers` picks a message as the
-    /// reply, then delete that one message and return the reply. A message
+    /// reply (or as the VTA's refusal), then delete that one message and
+    /// return the reply. `answers` is told whether the message arrived after
+    /// the request went out (it was not in the window's `already_queued`). A message
     /// `answers` marks [`Pick::Ours`] (a relationship control answer) is
     /// deleted too; one it marks [`Pick::NotOurs`] is never touched. No
     /// message is read twice.
@@ -589,14 +639,15 @@ impl<M: Mailbox> Loopback<'_, M> {
         answers: F,
     ) -> Result<serde_json::Value, LoopbackError>
     where
-        F: Fn(String) -> Fut,
+        F: Fn(String, bool) -> Fut,
         Fut: std::future::Future<Output = Pick>,
     {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let ReplyWindow {
             since_ms,
-            already_queued: mut seen,
+            already_queued,
         } = window;
+        let mut seen: HashSet<String> = HashSet::new();
         loop {
             let arrivals = self
                 .mailbox
@@ -607,13 +658,20 @@ impl<M: Mailbox> Loopback<'_, M> {
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                match answers(body).await {
+                let fresh = !already_queued.contains(&id);
+                match answers(body, fresh).await {
                     Pick::Reply(reply) => {
                         self.mailbox
                             .remove(client_did, &id)
                             .await
                             .map_err(|e| failed(format!("delete the reply: {e}")))?;
                         return Ok(reply);
+                    }
+                    Pick::Refused(reason) => {
+                        if let Err(e) = self.mailbox.remove(client_did, &id).await {
+                            debug!("VTA loopback: could not delete the VTA's refusal: {e}");
+                        }
+                        return Err(failed(format!("the VTA refused the request: {reason}")));
                     }
                     #[cfg(feature = "tsp")]
                     Pick::Ours => {
@@ -635,12 +693,15 @@ impl<M: Mailbox> Loopback<'_, M> {
     }
 }
 
-/// Where the reply is looked for: messages from `since_ms` on, except those
-/// already queued when the request went out.
+/// Where the reply is looked for: messages from `since_ms` on. Those already
+/// queued when the request went out cannot answer it.
 /// What [`Loopback::await_reply`] makes of one message in the queue.
 enum Pick {
     /// The reply to this request: take it.
     Reply(serde_json::Value),
+    /// The VTA's refusal of this request, with its reason: take it and fail
+    /// now rather than wait out the timeout.
+    Refused(String),
     /// The VTA's answer to this relationship (an accept, a cancel): delete it.
     #[cfg(feature = "tsp")]
     Ours,
@@ -676,6 +737,34 @@ async fn credential_secrets(
 #[cfg(feature = "didcomm")]
 fn bare_did(kid: &str) -> &str {
     kid.split('#').next().unwrap_or(kid)
+}
+
+/// Whether `doc` is a Trust Task error document.
+#[cfg(feature = "tsp")]
+fn is_trust_task_error(doc: &serde_json::Value) -> bool {
+    doc.get("type")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t.starts_with("https://trusttasks.org/spec/trust-task-error/"))
+}
+
+/// A Trust Task error's reason, for the log: its code and message, nothing
+/// else from the document.
+#[cfg(feature = "tsp")]
+fn trust_task_error_reason(doc: &serde_json::Value) -> String {
+    let payload = doc.get("payload");
+    let field = |name: &str| {
+        payload
+            .and_then(|p| p.get(name))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .chars()
+            .take(300)
+            .collect::<String>()
+    };
+    match (field("code"), field("message")) {
+        (c, m) if c.is_empty() && m.is_empty() => "a Trust Task error".into(),
+        (c, m) => format!("{c}: {m}"),
+    }
 }
 
 #[cfg(feature = "tsp")]
@@ -811,6 +900,10 @@ mod tests {
         AsStranger,
         /// On another thread.
         OffThread,
+        /// Refuse the request as unreadable, as the VTA refuses a TSP frame
+        /// that is not a binding envelope.
+        #[cfg(feature = "tsp")]
+        RefuseUnreadable,
     }
 
     /// The VTA's signed response document to `request`.
@@ -880,9 +973,17 @@ mod tests {
                 }
                 // DIDComm.
                 #[cfg(feature = "didcomm")]
-                if let Ok((msg, _)) =
+                if let Ok((msg, meta)) =
                     crate::didcomm_compat::unpack(&body, &resolver, &vta_secrets).await
                 {
+                    // As the VTA's DIDComm inbound: routed only at the binding
+                    // envelope type, the authcrypt sender is the caller.
+                    if msg.typ != TRUST_TASK_ENVELOPE_TYPE
+                        || !meta.authenticated
+                        || msg.from.as_deref() != Some(client_did.as_str())
+                    {
+                        continue;
+                    }
                     let reply_doc = respond(msg.body.clone(), signer, answer).await;
                     let reply = affinidi_messaging_didcomm::message::Message::build(
                         uuid::Uuid::new_v4().to_string(),
@@ -947,8 +1048,24 @@ mod tests {
                             .unwrap();
                         continue;
                     }
-                    let request: Value = serde_json::from_slice(&opened.payload).unwrap();
-                    let reply_doc = respond(request, signer, answer).await;
+                    // As the VTA's tsp_inbound: the payload must be the TSP
+                    // binding envelope; anything else is refused with a
+                    // threadless malformed-request error, itself enveloped.
+                    let reply_doc = match vta_sdk::tsp_binding::open_envelope(&opened.payload) {
+                        Ok(document) if answer != Answer::RefuseUnreadable => {
+                            let request: Value = serde_json::from_slice(&document).unwrap();
+                            respond(request, signer, answer).await
+                        }
+                        Ok(_) | Err(_) => json!({
+                            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                            "type": "https://trusttasks.org/spec/trust-task-error/0.1",
+                            "issuer": vta.did,
+                            "payload": {
+                                "code": "malformedRequest",
+                                "message": "TSP payload is not a binding envelope",
+                            },
+                        }),
+                    };
                     let from = crate::tsp_identity::MediatorTspIdentity::derive(
                         &sender.did,
                         &resolver,
@@ -960,7 +1077,9 @@ mod tests {
                         .seal(
                             &resolver,
                             &client_did,
-                            &serde_json::to_vec(&reply_doc).unwrap(),
+                            &vta_sdk::tsp_binding::wrap_envelope(
+                                &serde_json::to_vec(&reply_doc).unwrap(),
+                            ),
                             MessageType::Direct,
                             false,
                         )
@@ -1108,6 +1227,33 @@ mod tests {
 
     #[cfg(feature = "tsp")]
     #[tokio::test]
+    async fn the_vtas_tsp_refusal_fails_the_refresh_at_once() {
+        let started = std::time::Instant::now();
+        let run = run(
+            LoopbackTransport::Tsp,
+            Answer::RefuseUnreadable,
+            Duration::from_secs(20),
+        )
+        .await;
+        match &run.result {
+            Err(LoopbackError::Failed(reason)) => {
+                assert!(reason.contains("malformedRequest"), "{reason}")
+            }
+            other => panic!("expected the VTA's refusal, got {:?}", other.as_ref().err()),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the refusal ends the exchange without waiting for the timeout"
+        );
+        assert_eq!(
+            run.left.len(),
+            1,
+            "the refusal was taken; the unrelated message was not"
+        );
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
     async fn a_recorded_tsp_relationship_is_not_invited_again() {
         let run = run_n(
             LoopbackTransport::Tsp,
@@ -1217,33 +1363,29 @@ mod tests {
 
     #[cfg(feature = "didcomm")]
     #[test]
-    fn the_transport_is_the_one_routed_through_this_mediator() {
+    fn the_transports_are_the_ones_routed_through_this_mediator() {
+        use LoopbackTransport::*;
         let other = "did:example:another-mediator";
-        let pick = |d, t, prefers_tsp| choose_transport(&vta_doc(d, t), MEDIATOR_DID, prefers_tsp);
-        assert_eq!(pick(None, None, false), None);
-        assert_eq!(pick(Some(other), Some(other), true), None);
-        assert_eq!(
-            pick(Some(MEDIATOR_DID), None, true),
-            Some(LoopbackTransport::DidComm)
-        );
-        assert_eq!(
-            pick(Some(MEDIATOR_DID), Some(MEDIATOR_DID), false),
-            Some(LoopbackTransport::DidComm)
-        );
+        let pick = |d, t, prefers_tsp| choose_transports(&vta_doc(d, t), MEDIATOR_DID, prefers_tsp);
+        assert_eq!(pick(None, None, true), vec![]);
+        assert_eq!(pick(Some(other), Some(other), true), vec![]);
+        assert_eq!(pick(Some(MEDIATOR_DID), None, true), vec![DidComm]);
         #[cfg(feature = "tsp")]
         {
+            // Both: the preferred first, the other as the fallback.
             assert_eq!(
                 pick(Some(MEDIATOR_DID), Some(MEDIATOR_DID), true),
-                Some(LoopbackTransport::Tsp)
+                vec![Tsp, DidComm]
             );
             assert_eq!(
-                pick(Some(other), Some(MEDIATOR_DID), false),
-                Some(LoopbackTransport::Tsp)
+                pick(Some(MEDIATOR_DID), Some(MEDIATOR_DID), false),
+                vec![DidComm, Tsp]
             );
+            assert_eq!(pick(Some(other), Some(MEDIATOR_DID), false), vec![Tsp]);
         }
         assert_eq!(
-            choose_transport(&vta_doc(Some(MEDIATOR_DID), None), "", false),
-            None
+            choose_transports(&vta_doc(Some(MEDIATOR_DID), None), "", true),
+            vec![]
         );
     }
 }

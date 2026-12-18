@@ -5,14 +5,20 @@
   client websocket back into this mediator, and no longer falls back to REST
   (which the VTA refuses for `vta/contexts/secrets`, a task that releases
   private keys). It signs the Trust Task request as the mediator's VTA
-  credential, packs it end to end for the VTA (DIDComm authcrypt, or a TSP
-  message sealed to the VTA's VID, with a relationship invite the first time),
+  credential, packs it end to end for the VTA (DIDComm authcrypt in the
+  `binding/didcomm/0.1` envelope type, or a TSP message in the
+  `binding/tsp/0.1` envelope sealed to the VTA's VID, with a relationship
+  invite the first time),
   stores it in the VTA's queue (a live VTA connection is notified), and reads
   the reply from the credential DID's queue. Only the message that answers
   this request is taken and deleted, along with the VTA's accept (or cancel)
   of this relationship; every other message there is left alone.
   The reply must be signed by the VTA and answer this request, or the refresh
   fails as before and keeps the installed secrets (affinidi-messaging-mediator#438).
+- When the VTA routes both transports here, the preferred one is tried first
+  and the other in the same refresh if it gets no usable answer. A refusal
+  from the VTA ends the attempt at once, with the VTA's reason, instead of
+  waiting out the 30 s timeout.
 - The TSP relationship is kept in the store (memory, Fjall, Redis), so a
   restart does not invite again; an exchange that gets no answer, or a cancel
   from the VTA, forgets it so the next refresh forms it again.
