@@ -176,7 +176,7 @@ pub(crate) struct ValidatedConfig {
     /// The VTA bundle cache's maximum age, `0` for never.
     #[cfg_attr(not(feature = "vta"), allow(dead_code))]
     secrets_cache_ttl_secs: u64,
-    /// `[secrets] vta_loopback_transport` is `tsp`.
+    /// `[secrets] vta_loopback_transport` is `tsp` (the default).
     #[cfg_attr(not(feature = "vta"), allow(dead_code))]
     vta_loopback_prefers_tsp: bool,
 }

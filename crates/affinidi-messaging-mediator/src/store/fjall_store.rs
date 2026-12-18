@@ -103,7 +103,7 @@ use affinidi_messaging_mediator_common::{
         MetadataStats, OUTBOX_RECEIPT_TTL, OnExpired, OutboxReceipt, PubSubRecord, RefreshRotation,
         RemovalReason, RemovedCopy, SentMessageState, Session, SessionState, SessionSweepReport,
         StatCounter, StoreHealth, StoredMessageRef, StreamingClientState, TrustTaskClaim,
-        acknowledged_until, ops, prelude::*,
+        TspRelationshipRecord, acknowledged_until, ops, prelude::*, tsp_relationship_key,
     },
     types::audit::{AUDIT_LOG_MAX_ENTRIES, AuditLogEntry, MediatorAuditLogList},
 };
@@ -278,6 +278,11 @@ fn stats_key(did_hash: &str) -> String {
 /// account.
 fn wake_key(did_hash: &str) -> String {
     format!("WAKE:{did_hash}")
+}
+
+/// `globals` key holding a [`TspRelationshipRecord`] (JSON).
+fn tsp_relationship_globals_key(our_vid: &str, their_vid: &str) -> String {
+    format!("TSPREL:{}", tsp_relationship_key(our_vid, their_vid))
 }
 
 /// `globals` key holding one of an account's activity times (a big-endian
@@ -4437,6 +4442,58 @@ impl AuxiliaryStore for FjallStore {
             .get(wake_key(did_hash).as_bytes())
             .map_err(|e| Self::db_err("wake_handle_get", e))?;
         Ok(value.map(|v| String::from_utf8_lossy(&v).into_owned()))
+    }
+
+    async fn tsp_relationship_get(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<Option<TspRelationshipRecord>, MediatorError> {
+        let value = self
+            .globals
+            .get(tsp_relationship_globals_key(our_vid, their_vid).as_bytes())
+            .map_err(|e| Self::db_err("tsp_relationship_get", e))?;
+        value
+            .map(|v| serde_json::from_slice(&v))
+            .transpose()
+            .map_err(|e| {
+                MediatorError::DatabaseError(
+                    error_codes::DB_OPERATION_ERROR,
+                    "fjall".into(),
+                    format!("tsp_relationship_get: undecodable record: {e}"),
+                )
+            })
+    }
+
+    async fn tsp_relationship_put(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+        record: &TspRelationshipRecord,
+    ) -> Result<(), MediatorError> {
+        let value = serde_json::to_vec(record).map_err(|e| {
+            MediatorError::DatabaseError(
+                error_codes::DB_OPERATION_ERROR,
+                "fjall".into(),
+                format!("tsp_relationship_put: {e}"),
+            )
+        })?;
+        self.globals
+            .insert(
+                tsp_relationship_globals_key(our_vid, their_vid).as_bytes(),
+                value,
+            )
+            .map_err(|e| Self::db_err("tsp_relationship_put", e))
+    }
+
+    async fn tsp_relationship_remove(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<(), MediatorError> {
+        self.globals
+            .remove(tsp_relationship_globals_key(our_vid, their_vid).as_bytes())
+            .map_err(|e| Self::db_err("tsp_relationship_remove", e))
     }
 
     async fn oob_discovery_store(

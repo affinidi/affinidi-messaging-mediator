@@ -9,14 +9,27 @@
   message sealed to the VTA's VID, with a relationship invite the first time),
   stores it in the VTA's queue (a live VTA connection is notified), and reads
   the reply from the credential DID's queue. Only the message that answers
-  this request is taken and deleted; every other message there is left alone.
+  this request is taken and deleted, along with the VTA's accept (or cancel)
+  of this relationship; every other message there is left alone.
   The reply must be signed by the VTA and answer this request, or the refresh
   fails as before and keeps the installed secrets (affinidi-messaging-mediator#438).
+- The TSP relationship is kept in the store (memory, Fjall, Redis), so a
+  restart does not invite again; an exchange that gets no answer, or a cancel
+  from the VTA, forgets it so the next refresh forms it again.
 - The VTA credential must be a `did:key` and must hold an account here;
   otherwise the refresh takes its previous path.
 
 ### Added — `[secrets] vta_loopback_transport`
 
-- `didcomm` (default) or `tsp`: which transport the loopback refresh uses when
-  the VTA advertises both through this mediator. Env:
+- `tsp` (default) or `didcomm`: which transport the loopback refresh uses when
+  the VTA advertises both through this mediator. TSP is the default because it
+  seals to the VTA's published key, the hybrid ML-KEM one when it has one;
+  DIDComm from a `did:key` credential is classical. Env:
   `MEDIATOR_SECRETS_VTA_LOOPBACK_TRANSPORT`.
+
+### Added — `AuxiliaryStore::tsp_relationship_{get,put,remove}`
+
+- A small typed record (`TspRelationshipRecord`: the invite's thread digest and
+  when it was sent) keyed by both VIDs, implemented for the memory, Fjall and
+  Redis stores. A third-party `MediatorStore` implementation must add the three
+  methods.

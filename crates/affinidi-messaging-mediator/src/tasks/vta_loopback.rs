@@ -24,11 +24,12 @@
 //! No socket and no REST call is made, so the mediator never dials itself.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::did_identity::did_hash;
+#[cfg(feature = "tsp")]
+use affinidi_messaging_mediator_common::store::TspRelationshipRecord;
 use affinidi_messaging_mediator_common::store::prelude::*;
 use affinidi_messaging_mediator_common::store::types::{DeletionAuthority, MessageScope};
 use affinidi_messaging_mediator_common::types::messages::Folder;
@@ -58,6 +59,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SCAN_LIMIT: u32 = 500;
 
 /// How far before now the reply window opens (see [`ReplyWindow`]).
+#[cfg(feature = "didcomm")]
 const CLOCK_MARGIN: Duration = Duration::from_secs(300);
 
 /// The transport a loopback refresh packs its request for.
@@ -138,6 +140,24 @@ pub(crate) trait Mailbox: Send + Sync {
     async fn arrivals(&self, did: &str, since_ms: u64) -> Result<Vec<(String, String)>, String>;
     /// Delete `did`'s own copy of `msg_id`.
     async fn remove(&self, did: &str, msg_id: &str) -> Result<(), String>;
+    /// The stored TSP relationship from `ours` to `theirs`.
+    #[cfg(feature = "tsp")]
+    async fn relationship(
+        &self,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<Option<TspRelationshipRecord>, String>;
+    /// Store the TSP relationship from `ours` to `theirs`.
+    #[cfg(feature = "tsp")]
+    async fn keep_relationship(
+        &self,
+        ours: &str,
+        theirs: &str,
+        record: &TspRelationshipRecord,
+    ) -> Result<(), String>;
+    /// Forget the TSP relationship from `ours` to `theirs`.
+    #[cfg(feature = "tsp")]
+    async fn forget_relationship(&self, ours: &str, theirs: &str) -> Result<(), String>;
 }
 
 /// [`Mailbox`] over the mediator's store.
@@ -175,6 +195,42 @@ impl Mailbox for StoreMailbox<'_> {
 
     async fn remove(&self, did: &str, msg_id: &str) -> Result<(), String> {
         store_remove(self.state.database.as_ref(), did, msg_id).await
+    }
+
+    #[cfg(feature = "tsp")]
+    async fn relationship(
+        &self,
+        ours: &str,
+        theirs: &str,
+    ) -> Result<Option<TspRelationshipRecord>, String> {
+        self.state
+            .database
+            .tsp_relationship_get(ours, theirs)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "tsp")]
+    async fn keep_relationship(
+        &self,
+        ours: &str,
+        theirs: &str,
+        record: &TspRelationshipRecord,
+    ) -> Result<(), String> {
+        self.state
+            .database
+            .tsp_relationship_put(ours, theirs, record)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "tsp")]
+    async fn forget_relationship(&self, ours: &str, theirs: &str) -> Result<(), String> {
+        self.state
+            .database
+            .tsp_relationship_remove(ours, theirs)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -219,30 +275,6 @@ async fn store_remove(store: &dyn MediatorStore, did: &str, msg_id: &str) -> Res
         .map_err(|e| e.to_string())
 }
 
-/// The VTAs a TSP relationship invite has been sent to, as
-/// `(credential DID, VTA DID)`. Kept for the life of the process: after a
-/// restart the invite is sent again, which the VTA's relationship state
-/// machine treats as a re-send (or a re-establishment) rather than an error.
-#[derive(Clone, Default)]
-pub(crate) struct TspRelationships(Arc<Mutex<HashSet<(String, String)>>>);
-
-impl TspRelationships {
-    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
-    fn invited(&self, ours: &str, theirs: &str) -> bool {
-        self.0
-            .lock()
-            .map(|s| s.contains(&(ours.to_string(), theirs.to_string())))
-            .unwrap_or(false)
-    }
-
-    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
-    fn record(&self, ours: &str, theirs: &str) {
-        if let Ok(mut s) = self.0.lock() {
-            s.insert((ours.to_string(), theirs.to_string()));
-        }
-    }
-}
-
 /// One loopback `vta/contexts/secrets` exchange.
 pub(crate) struct Loopback<'a, M: Mailbox> {
     pub mailbox: &'a M,
@@ -251,8 +283,6 @@ pub(crate) struct Loopback<'a, M: Mailbox> {
     /// path.
     #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
     pub mediator_did: &'a str,
-    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
-    pub relationships: &'a TspRelationships,
     pub timeout: Duration,
 }
 
@@ -297,32 +327,15 @@ impl<M: Mailbox> Loopback<'_, M> {
             .await
             .map_err(failed)?;
 
-        // The reply is looked for among messages that arrive after the request
-        // goes out: what is already in the queue is noted now and never read,
-        // let alone taken. The window starts a little early because a store's
-        // message ids carry its own clock, which may not be ours.
-        let since_ms = now_ms().saturating_sub(CLOCK_MARGIN.as_millis() as u64);
-        let already_queued: HashSet<String> = self
-            .mailbox
-            .arrivals(client_did, since_ms)
-            .await
-            .map_err(|e| failed(format!("read the reply queue: {e}")))?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        let window = ReplyWindow {
-            since_ms,
-            already_queued,
-        };
         let reply = match transport {
             #[cfg(feature = "didcomm")]
             LoopbackTransport::DidComm => {
-                self.didcomm_exchange(client_did, vta_did, &secrets, &request, window)
+                self.didcomm_exchange(client_did, vta_did, &secrets, &request)
                     .await?
             }
             #[cfg(feature = "tsp")]
             LoopbackTransport::Tsp => {
-                self.tsp_exchange(client_did, vta_did, &secrets, &request, window)
+                self.tsp_exchange(client_did, vta_did, &secrets, &request)
                     .await?
             }
         };
@@ -336,6 +349,27 @@ impl<M: Mailbox> Loopback<'_, M> {
         Ok(bundle)
     }
 
+    /// The reply is looked for among messages that arrive after the request
+    /// goes out: what is already in the queue is noted now and never read, let
+    /// alone taken. The window starts a little early because a store's message
+    /// ids carry its own clock, which may not be ours.
+    #[cfg(feature = "didcomm")]
+    async fn window_from_now(&self, client_did: &str) -> Result<ReplyWindow, LoopbackError> {
+        let since_ms = now_ms().saturating_sub(CLOCK_MARGIN.as_millis() as u64);
+        let already_queued: HashSet<String> = self
+            .mailbox
+            .arrivals(client_did, since_ms)
+            .await
+            .map_err(|e| failed(format!("read the reply queue: {e}")))?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        Ok(ReplyWindow {
+            since_ms,
+            already_queued,
+        })
+    }
+
     #[cfg(feature = "didcomm")]
     async fn didcomm_exchange(
         &self,
@@ -343,8 +377,8 @@ impl<M: Mailbox> Loopback<'_, M> {
         vta_did: &str,
         secrets: &ThreadedSecretsResolver,
         request: &DetachedRequest,
-        window: ReplyWindow,
     ) -> Result<serde_json::Value, LoopbackError> {
+        let window = self.window_from_now(client_did).await?;
         let now = now_ms() / 1000;
         let msg_id = uuid::Uuid::new_v4().to_string();
         let message = affinidi_messaging_didcomm::message::Message::build(
@@ -374,9 +408,11 @@ impl<M: Mailbox> Loopback<'_, M> {
 
         let msg_id = &msg_id;
         self.await_reply(client_did, window, |body| async move {
-            let (msg, meta) = crate::didcomm_compat::unpack(&body, self.did_resolver, secrets)
-                .await
-                .ok()?;
+            let Ok((msg, meta)) =
+                crate::didcomm_compat::unpack(&body, self.did_resolver, secrets).await
+            else {
+                return Pick::NotOurs;
+            };
             // Only an authenticated, encrypted answer from the VTA to this very
             // message: anything else in the queue is somebody else's.
             let from_vta = msg.from.as_deref().map(bare_did) == Some(vta_did);
@@ -385,6 +421,7 @@ impl<M: Mailbox> Loopback<'_, M> {
                 && meta.encrypted
                 && meta.authenticated)
                 .then_some(msg.body)
+                .map_or(Pick::NotOurs, Pick::Reply)
         })
         .await
     }
@@ -396,9 +433,8 @@ impl<M: Mailbox> Loopback<'_, M> {
         vta_did: &str,
         secrets: &ThreadedSecretsResolver,
         request: &DetachedRequest,
-        window: ReplyWindow,
     ) -> Result<serde_json::Value, LoopbackError> {
-        use affinidi_tsp::message::control::ControlMessage;
+        use affinidi_tsp::message::control::{ControlMessage, ControlType};
         use affinidi_tsp::{DidVidResolver, MessageType};
         use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 
@@ -421,26 +457,43 @@ impl<M: Mailbox> Loopback<'_, M> {
                 .map_err(|e| failed(format!("seal to the VTA: {e}")))
         };
 
-        if !self.relationships.invited(client_did, vta_did) {
-            // §7.2.2: the VTA admits application messages only inside a
-            // relationship. An invite is enough for that; its reply path is
-            // this mediator, then the credential, as the messaging SDK sends.
-            let invite = ControlMessage::invite_routed(vec![
-                self.mediator_did.to_string(),
-                client_did.to_string(),
-            ]);
-            let packed = seal(&invite.encode(), MessageType::Control)?;
-            self.mailbox
-                .deliver(
-                    vta_did,
-                    client_did,
-                    &BASE64_URL_SAFE_NO_PAD.encode(&packed.bytes),
-                )
-                .await
-                .map_err(|e| failed(format!("deliver the TSP invite: {e}")))?;
-            self.relationships.record(client_did, vta_did);
-            debug!(%vta_did, "VTA loopback: TSP relationship invite queued for the VTA");
-        }
+        let digest = match self
+            .mailbox
+            .relationship(client_did, vta_did)
+            .await
+            .map_err(|e| failed(format!("read the TSP relationship: {e}")))?
+        {
+            Some(record) => record.invite_digest,
+            None => {
+                // §7.2.2: the VTA admits application messages only inside a
+                // relationship. An invite is enough for that; its reply path
+                // is this mediator, then the credential, as the messaging SDK
+                // sends. Recorded durably, so a restart does not invite again.
+                let invite = ControlMessage::invite_routed(vec![
+                    self.mediator_did.to_string(),
+                    client_did.to_string(),
+                ]);
+                let packed = seal(&invite.encode(), MessageType::Control)?;
+                self.mailbox
+                    .deliver(
+                        vta_did,
+                        client_did,
+                        &BASE64_URL_SAFE_NO_PAD.encode(&packed.bytes),
+                    )
+                    .await
+                    .map_err(|e| failed(format!("deliver the TSP invite: {e}")))?;
+                let record = TspRelationshipRecord {
+                    invite_digest: hex_lower(&packed.thread_digest),
+                    invited_at: now_ms() / 1000,
+                };
+                self.mailbox
+                    .keep_relationship(client_did, vta_did, &record)
+                    .await
+                    .map_err(|e| failed(format!("record the TSP relationship: {e}")))?;
+                debug!(%vta_did, "VTA loopback: TSP relationship invite queued for the VTA");
+                record.invite_digest
+            }
+        };
 
         let payload = request.to_bytes().map_err(failed)?;
         let packed = seal(&payload, MessageType::Direct)?;
@@ -454,34 +507,81 @@ impl<M: Mailbox> Loopback<'_, M> {
             .map_err(|e| failed(format!("deliver to the VTA's queue: {e}")))?;
         debug!(%vta_did, "VTA loopback: TSP request queued for the VTA");
 
-        let request_id = request.id().to_string();
+        // The whole queue, not only what arrives from now on: the VTA's accept
+        // of an invite sent on an earlier tick may be waiting there. Each
+        // message is still only opened, never touched, unless it is from the
+        // VTA to the credential and answers this request or this relationship.
+        let window = ReplyWindow {
+            since_ms: 0,
+            already_queued: HashSet::new(),
+        };
+        let request_id = request.id();
         let identity = &identity;
-        self.await_reply(client_did, window, |body| {
-            let request_id = request_id.clone();
-            async move {
-                let raw = BASE64_URL_SAFE_NO_PAD.decode(body.trim()).ok()?;
+        let digest = digest.as_str();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let cancelled = &cancelled;
+        let outcome = self
+            .await_reply(client_did, window, |body| async move {
+                let Ok(raw) = BASE64_URL_SAFE_NO_PAD.decode(body.trim()) else {
+                    return Pick::NotOurs;
+                };
                 if !affinidi_tsp::is_tsp(&raw) {
-                    return None;
+                    return Pick::NotOurs;
                 }
                 // Opening verifies the VTA's signature over the message.
-                let (opened, _) = identity.open(self.did_resolver, &raw, vta_did).await.ok()?;
-                if opened.sender != vta_did
-                    || opened.receiver != client_did
-                    || opened.message_type != MessageType::Direct
-                {
-                    return None;
+                let Ok((opened, _)) = identity.open(self.did_resolver, &raw, vta_did).await else {
+                    return Pick::NotOurs;
+                };
+                if opened.sender != vta_did || opened.receiver != client_did {
+                    return Pick::NotOurs;
                 }
-                let doc: serde_json::Value = serde_json::from_slice(&opened.payload).ok()?;
-                (doc.get("threadId").and_then(|t| t.as_str()) == Some(request_id.as_str()))
-                    .then_some(doc)
+                match opened.message_type {
+                    MessageType::Control => {
+                        // An accept or a cancel naming this relationship's
+                        // invite: answered, so it is removed from the queue.
+                        let Some(control) = opened.control else {
+                            return Pick::NotOurs;
+                        };
+                        let names_ours = control.reply.is_some_and(|r| hex_lower(&r) == digest);
+                        match control.control_type {
+                            ControlType::RelationshipFormingAccept if names_ours => Pick::Ours,
+                            ControlType::RelationshipCancel if names_ours => {
+                                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                                Pick::Ours
+                            }
+                            _ => Pick::NotOurs,
+                        }
+                    }
+                    MessageType::Direct => {
+                        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&opened.payload)
+                        else {
+                            return Pick::NotOurs;
+                        };
+                        if doc.get("threadId").and_then(|t| t.as_str()) == Some(request_id) {
+                            Pick::Reply(doc)
+                        } else {
+                            Pick::NotOurs
+                        }
+                    }
+                    _ => Pick::NotOurs,
+                }
+            })
+            .await;
+        if outcome.is_err() || cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            // No answer, or the VTA ended the relationship: it may no longer
+            // hold it, so the next refresh forms it again.
+            if let Err(e) = self.mailbox.forget_relationship(client_did, vta_did).await {
+                debug!("VTA loopback: could not forget the TSP relationship: {e}");
             }
-        })
-        .await
+        }
+        outcome
     }
 
-    /// Read `client_did`'s queue until `answers` accepts a message, then
-    /// delete that one message and return what `answers` made of it. A
-    /// message `answers` refuses is never touched, and is not read twice.
+    /// Read `client_did`'s queue until `answers` picks a message as the
+    /// reply, then delete that one message and return the reply. A message
+    /// `answers` marks [`Pick::Ours`] (a relationship control answer) is
+    /// deleted too; one it marks [`Pick::NotOurs`] is never touched. No
+    /// message is read twice.
     async fn await_reply<F, Fut>(
         &self,
         client_did: &str,
@@ -490,7 +590,7 @@ impl<M: Mailbox> Loopback<'_, M> {
     ) -> Result<serde_json::Value, LoopbackError>
     where
         F: Fn(String) -> Fut,
-        Fut: std::future::Future<Output = Option<serde_json::Value>>,
+        Fut: std::future::Future<Output = Pick>,
     {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let ReplyWindow {
@@ -507,12 +607,21 @@ impl<M: Mailbox> Loopback<'_, M> {
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                if let Some(reply) = answers(body).await {
-                    self.mailbox
-                        .remove(client_did, &id)
-                        .await
-                        .map_err(|e| failed(format!("delete the reply: {e}")))?;
-                    return Ok(reply);
+                match answers(body).await {
+                    Pick::Reply(reply) => {
+                        self.mailbox
+                            .remove(client_did, &id)
+                            .await
+                            .map_err(|e| failed(format!("delete the reply: {e}")))?;
+                        return Ok(reply);
+                    }
+                    #[cfg(feature = "tsp")]
+                    Pick::Ours => {
+                        if let Err(e) = self.mailbox.remove(client_did, &id).await {
+                            debug!("VTA loopback: could not delete a relationship answer: {e}");
+                        }
+                    }
+                    Pick::NotOurs => {}
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -528,6 +637,17 @@ impl<M: Mailbox> Loopback<'_, M> {
 
 /// Where the reply is looked for: messages from `since_ms` on, except those
 /// already queued when the request went out.
+/// What [`Loopback::await_reply`] makes of one message in the queue.
+enum Pick {
+    /// The reply to this request: take it.
+    Reply(serde_json::Value),
+    /// The VTA's answer to this relationship (an accept, a cancel): delete it.
+    #[cfg(feature = "tsp")]
+    Ours,
+    /// Somebody else's: leave it.
+    NotOurs,
+}
+
 struct ReplyWindow {
     since_ms: u64,
     already_queued: HashSet<String>,
@@ -558,6 +678,17 @@ fn bare_did(kid: &str) -> &str {
     kid.split('#').next().unwrap_or(kid)
 }
 
+#[cfg(feature = "tsp")]
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -575,6 +706,7 @@ mod tests {
     use super::*;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use serde_json::{Value, json};
+    use std::sync::Arc;
 
     const MEDIATOR_DID: &str = "did:example:this-mediator";
 
@@ -621,6 +753,36 @@ mod tests {
         }
         async fn remove(&self, did: &str, msg_id: &str) -> Result<(), String> {
             store_remove(self.store.as_ref(), did, msg_id).await
+        }
+        #[cfg(feature = "tsp")]
+        async fn relationship(
+            &self,
+            ours: &str,
+            theirs: &str,
+        ) -> Result<Option<TspRelationshipRecord>, String> {
+            self.store
+                .tsp_relationship_get(ours, theirs)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(feature = "tsp")]
+        async fn keep_relationship(
+            &self,
+            ours: &str,
+            theirs: &str,
+            record: &TspRelationshipRecord,
+        ) -> Result<(), String> {
+            self.store
+                .tsp_relationship_put(ours, theirs, record)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(feature = "tsp")]
+        async fn forget_relationship(&self, ours: &str, theirs: &str) -> Result<(), String> {
+            self.store
+                .tsp_relationship_remove(ours, theirs)
+                .await
+                .map_err(|e| e.to_string())
         }
     }
 
@@ -761,6 +923,28 @@ mod tests {
                     .unwrap();
                     let (opened, _) = me.open(&resolver, &raw, &client_did).await.unwrap();
                     if opened.message_type == MessageType::Control {
+                        // Accept the invite, back to the requester's queue.
+                        let accept = affinidi_tsp::message::control::ControlMessage::accept(
+                            opened.thread_digest,
+                        );
+                        let packed = me
+                            .seal(
+                                &resolver,
+                                &client_did,
+                                &accept.encode(),
+                                MessageType::Control,
+                                false,
+                            )
+                            .await
+                            .unwrap();
+                        mailbox
+                            .deliver(
+                                &client_did,
+                                &vta.did,
+                                &BASE64_URL_SAFE_NO_PAD.encode(&packed.bytes),
+                            )
+                            .await
+                            .unwrap();
                         continue;
                     }
                     let request: Value = serde_json::from_slice(&opened.payload).unwrap();
@@ -797,7 +981,15 @@ mod tests {
     }
 
     struct Run {
+        /// The last fetch's outcome.
         result: Result<DidSecretsBundle, LoopbackError>,
+        /// The store the run used.
+        #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+        store: Arc<dyn MediatorStore>,
+        #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+        client: String,
+        #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+        vta: String,
         /// What is left in the requester's queue.
         left: Vec<(String, String)>,
         /// What the VTA's queue received.
@@ -805,9 +997,21 @@ mod tests {
     }
 
     async fn run(transport: LoopbackTransport, answer: Answer, timeout: Duration) -> Run {
+        run_n(transport, answer, timeout, 1).await
+    }
+
+    /// `fetches` refreshes in a row against one store and one VTA, as a
+    /// mediator does across ticks (and, the store being durable, restarts).
+    async fn run_n(
+        transport: LoopbackTransport,
+        answer: Answer,
+        timeout: Duration,
+        fetches: usize,
+    ) -> Run {
         let (client, vta, stranger) = (party(), party(), party());
+        let store: Arc<dyn MediatorStore> = Arc::new(crate::store::MemoryStore::new());
         let mailbox = Arc::new(MemMailbox {
-            store: Arc::new(crate::store::MemoryStore::new()),
+            store: store.clone(),
             accounts: [client.did.clone(), vta.did.clone()].into(),
         });
         // Somebody else's message, already waiting for the requester.
@@ -827,19 +1031,23 @@ mod tests {
             answer,
         ));
         let resolver = resolver().await;
-        let relationships = TspRelationships::default();
-        let result = Loopback {
-            mailbox: mailbox.as_ref(),
-            did_resolver: &resolver,
-            mediator_did: MEDIATOR_DID,
-            relationships: &relationships,
-            timeout,
+        let mut result = Err(LoopbackError::Unavailable("no fetch".into()));
+        for _ in 0..fetches {
+            result = Loopback {
+                mailbox: mailbox.as_ref(),
+                did_resolver: &resolver,
+                mediator_did: MEDIATOR_DID,
+                timeout,
+            }
+            .fetch_context_secrets(&credential(&client, &vta), "mediator", transport)
+            .await;
         }
-        .fetch_context_secrets(&credential(&client, &vta), "mediator", transport)
-        .await;
         mock.abort();
         Run {
             result,
+            store,
+            client: client.did.clone(),
+            vta: vta.did.clone(),
             left: mailbox.arrivals(&client.did, 0).await.unwrap(),
             vta_queue: mailbox.arrivals(&vta.did, 0).await.unwrap(),
         }
@@ -886,6 +1094,34 @@ mod tests {
             2,
             "a relationship invite, then the request"
         );
+        // The VTA's accept was taken from the queue with the reply (the
+        // unrelated message alone is left, see `assert_fetched`), and the
+        // relationship is on record.
+        let record = run
+            .store
+            .tsp_relationship_get(&run.client, &run.vta)
+            .await
+            .unwrap()
+            .expect("the relationship is recorded");
+        assert_eq!(record.invite_digest.len(), 64);
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn a_recorded_tsp_relationship_is_not_invited_again() {
+        let run = run_n(
+            LoopbackTransport::Tsp,
+            Answer::Faithfully,
+            Duration::from_secs(10),
+            2,
+        )
+        .await;
+        assert_fetched(&run);
+        assert_eq!(
+            run.vta_queue.len(),
+            3,
+            "one invite, then a request for each refresh"
+        );
     }
 
     #[cfg(feature = "didcomm")]
@@ -925,7 +1161,19 @@ mod tests {
         )
         .await;
         assert!(matches!(run.result, Err(LoopbackError::Failed(_))));
-        assert_eq!(run.left.len(), 2, "neither message was taken");
+        assert_eq!(
+            run.left.len(),
+            2,
+            "the accept was taken; the unrelated message and the off-thread answer were not"
+        );
+        assert!(
+            run.store
+                .tsp_relationship_get(&run.client, &run.vta)
+                .await
+                .unwrap()
+                .is_none(),
+            "an exchange that got no answer forgets the relationship, so the next forms it again"
+        );
     }
 
     #[cfg(feature = "didcomm")]
@@ -941,7 +1189,6 @@ mod tests {
             mailbox: &mailbox,
             did_resolver: &resolver,
             mediator_did: MEDIATOR_DID,
-            relationships: &TspRelationships::default(),
             timeout: Duration::from_secs(1),
         }
         .fetch_context_secrets(

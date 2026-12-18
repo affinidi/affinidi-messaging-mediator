@@ -529,6 +529,32 @@ pub enum TrustTaskClaim {
     Conflict,
 }
 
+/// A TSP relationship this mediator formed on behalf of one of its own local
+/// identities — the VTA loopback refresh's relationship from the mediator's VTA
+/// credential to the VTA — as [`AuxiliaryStore::tsp_relationship_put`] keeps
+/// it. Holding one means the invite has been sent, so a restart does not send
+/// another.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TspRelationshipRecord {
+    /// The invite's TSP thread digest, hex: what the peer's accept (and a
+    /// cancel) names, so the answer can be recognised as belonging to this
+    /// relationship.
+    pub invite_digest: String,
+    /// When the invite was sent, Unix seconds.
+    pub invited_at: u64,
+}
+
+/// The key a backend files the relationship between `our_vid` and `their_vid`
+/// under: both DIDs hashed, so it is short and free of separators.
+pub fn tsp_relationship_key(our_vid: &str, their_vid: &str) -> String {
+    format!(
+        "{}:{}",
+        crate::did_identity::did_hash(our_vid),
+        crate::did_identity::did_hash(their_vid)
+    )
+}
+
 /// Told of each message the expiry sweep removes: its id, and its metadata as
 /// it was just before the delete. See
 /// [`MessageStore::sweep_expired_messages_observed`].

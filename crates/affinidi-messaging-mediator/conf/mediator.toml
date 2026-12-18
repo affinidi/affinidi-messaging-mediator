@@ -90,8 +90,9 @@ mediator_did = ""
 ### When the VTA is a local account of this mediator, the refresh places its
 ### request in the VTA's queue directly instead of dialling this mediator. If
 ### the VTA advertises both DIDComm and TSP through this mediator, this picks
-### one: "didcomm" (default) or "tsp".
-# vta_loopback_transport = "didcomm"
+### one: "tsp" (default; sealed to the VTA's published key, hybrid ML-KEM when
+### it has one) or "didcomm".
+# vta_loopback_transport = "tsp"
 ### ****************************************************************************************************************************
 ### Server configuration
 ### ****************************************************************************************************************************

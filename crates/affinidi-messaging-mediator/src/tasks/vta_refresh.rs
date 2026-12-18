@@ -80,10 +80,9 @@ pub struct VtaRefresher {
     pub mediator_did: String,
     /// With a VTA that advertises both DIDComm and TSP through this mediator,
     /// whether the loopback refresh uses TSP (`[secrets]
-    /// vta_loopback_transport`). DIDComm by default.
+    /// vta_loopback_transport`). TSP by default: it seals to the VTA's
+    /// published key, the hybrid ML-KEM one when there is one.
     pub loopback_prefers_tsp: bool,
-    /// The VTAs the loopback refresh has sent a TSP relationship invite to.
-    pub(crate) tsp_relationships: crate::tasks::vta_loopback::TspRelationships,
 }
 
 impl VtaRefresher {
@@ -105,13 +104,12 @@ impl VtaRefresher {
             // [`Self::with_mediator_did`]; `new` keeps its original signature so
             // this stays a non-breaking addition.
             mediator_did: String::new(),
-            loopback_prefers_tsp: false,
-            tsp_relationships: Default::default(),
+            loopback_prefers_tsp: true,
         }
     }
 
-    /// Prefer TSP for the loopback refresh when the VTA offers both DIDComm
-    /// and TSP through this mediator.
+    /// Whether the loopback refresh prefers TSP (the default) when the VTA
+    /// offers both DIDComm and TSP through this mediator.
     pub fn with_loopback_prefers_tsp(mut self, prefers_tsp: bool) -> Self {
         self.loopback_prefers_tsp = prefers_tsp;
         self
@@ -210,7 +208,6 @@ impl VtaRefresher {
             mailbox: &StoreMailbox { state },
             did_resolver: &state.did_resolver,
             mediator_did: &self.mediator_did,
-            relationships: &self.tsp_relationships,
             timeout: REPLY_TIMEOUT,
         };
         match loopback

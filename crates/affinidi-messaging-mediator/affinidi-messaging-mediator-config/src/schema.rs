@@ -212,8 +212,9 @@ pub struct SecretsConfigRaw {
     #[serde(default)]
     pub cache_ttl: Option<String>,
     /// The transport the VTA refresh uses when the VTA is a local account of
-    /// this mediator and advertises both DIDComm and TSP through it: `didcomm`
-    /// or `tsp`. Defaults to `didcomm`. A VTA that advertises one of them gets
+    /// this mediator and advertises both DIDComm and TSP through it: `tsp` or
+    /// `didcomm`. Defaults to `tsp`, which seals to the VTA's published key
+    /// (the hybrid ML-KEM one when it has one). A VTA that advertises one of them gets
     /// that one whatever this says.
     #[serde(default)]
     pub vta_loopback_transport: Option<String>,

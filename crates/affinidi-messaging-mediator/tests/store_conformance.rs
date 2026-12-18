@@ -2258,6 +2258,54 @@ async fn check_scid_sources(store: Arc<dyn MediatorStore>) {
     );
 }
 
+/// TSP relationship records (the VTA loopback refresh's): one per pair of
+/// VIDs, either way round a different pair, replaced by a later put, removed by
+/// a remove, and removing an absent one is not an error.
+async fn check_tsp_relationships(store: Arc<dyn MediatorStore>) {
+    use affinidi_messaging_mediator_common::store::TspRelationshipRecord;
+    let (ours, theirs) = ("did:key:z6MkOurs", "did:example:vta");
+    assert_eq!(
+        store.tsp_relationship_get(ours, theirs).await.unwrap(),
+        None
+    );
+    store.tsp_relationship_remove(ours, theirs).await.unwrap();
+
+    let first = TspRelationshipRecord {
+        invite_digest: "aa".repeat(32),
+        invited_at: 1,
+    };
+    let second = TspRelationshipRecord {
+        invite_digest: "bb".repeat(32),
+        invited_at: 2,
+    };
+    store
+        .tsp_relationship_put(ours, theirs, &first)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tsp_relationship_get(ours, theirs).await.unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        store.tsp_relationship_get(theirs, ours).await.unwrap(),
+        None,
+        "the reverse direction is another relationship"
+    );
+    store
+        .tsp_relationship_put(ours, theirs, &second)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.tsp_relationship_get(ours, theirs).await.unwrap(),
+        Some(second)
+    );
+    store.tsp_relationship_remove(ours, theirs).await.unwrap();
+    assert_eq!(
+        store.tsp_relationship_get(ours, theirs).await.unwrap(),
+        None
+    );
+}
+
 /// Wake records (`messaging/wake/set`): one per account, replaced whole by a
 /// later set, removed by a clear, and removed with the account (Consumer
 /// rule 7).
@@ -5035,6 +5083,7 @@ async fn check_db0_in_sequence(store: Arc<dyn MediatorStore>) {
     check_non_ids_name_nothing(store.clone()).await;
     check_scid_sources(store.clone()).await;
     check_wake_handles(store.clone()).await;
+    check_tsp_relationships(store.clone()).await;
     check_expiry_sweep_reports_each_message(store.clone()).await;
     check_config_overrides(store.clone()).await;
     check_outbox_receipts(store.clone()).await;
@@ -5159,6 +5208,10 @@ macro_rules! conformance_for {
             #[tokio::test]
             async fn wake_handles() {
                 check_wake_handles(ready($ctor).await).await;
+            }
+            #[tokio::test]
+            async fn tsp_relationships() {
+                check_tsp_relationships(ready($ctor).await).await;
             }
             #[tokio::test]
             async fn expiry_sweep_reports_each_message() {
