@@ -181,3 +181,8 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 uninlined_format_args = "warn"
 
+
+# TEST BRANCH ONLY — never merge. Pins vta-sdk to VTI PR #3407 (unreleased) so this
+# branch builds on a staging server. The real PR is #441, which waits for the release.
+[patch.crates-io]
+vta-sdk = { git = "https://github.com/OpenVTC/verifiable-trust-infrastructure", rev = "f60f07c1def96575682c0dee6e85884ccb4f0855" }
