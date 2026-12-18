@@ -10,13 +10,13 @@
 //!   holds a DID.
 //! - `permissive`: DIDs only. Every account and access-list entry holds its
 //!   DID ([`AuxiliaryStore::did_record_set`]): recorded at login
-//!   ([`remember`]), at start for the mediator and the root admin
-//!   ([`record_privileged`]), and when a Trust Task names one
+//!   (`did_privacy::remember`), at start for the mediator and the root admin
+//!   ([`record_privileged`](crate::did_privacy::record_privileged)), and when a Trust Task names one
 //!   (`trust_tasks::vid_form`).
 //!
 //! The store records the mode it was last started in. A start in the other
 //! mode is refused unless `security.did_privacy_mode_change` confirms that
-//! exact change ([`apply_at_start`]). A confirmed change removes every account
+//! exact change ([`apply_at_start`](crate::did_privacy::apply_at_start)). A confirmed change removes every account
 //! but the mediator's and the configured root admin's, with their access
 //! lists and queued messages, clears both privileged accounts' access lists
 //! and every DID record, and then records the new mode. Nothing kept under one
