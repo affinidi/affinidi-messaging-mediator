@@ -118,8 +118,8 @@ pub(crate) async fn bootstrap_vta(
     match probe {
         CircularProbe::Circular { mediator_did } => {
             // Try the cached bundle first — when fresh, skip the VTA
-            // round-trip entirely. The post-listener refresh task will
-            // re-fetch once DIDComm to ourselves is reachable.
+            // round-trip entirely. The post-listener refresh task re-fetches
+            // once the listener is up.
             match cache.load().await {
                 Ok(Some(bundle)) => {
                     info!(
@@ -128,8 +128,9 @@ pub(crate) async fn bootstrap_vta(
                         secrets = bundle.secrets.len(),
                         "VTA self-mediated: routing via this mediator. \
                          Skipping initial VTA contact and booting from cache. \
-                         The periodic refresh task will reach the VTA over DIDComm \
-                         once the listener is up."
+                         The periodic refresh task will reach the VTA once the \
+                         listener is up (through this mediator's own store when the \
+                         VTA is a local account here, over TSP or DIDComm)."
                     );
                     return Ok(StartupResult {
                         did: bundle.did.clone(),

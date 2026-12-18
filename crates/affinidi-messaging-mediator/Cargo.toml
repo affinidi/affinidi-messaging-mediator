@@ -147,6 +147,9 @@ tsp = [
   "dep:trust-tasks-rs",
   "dep:trust-tasks-proof",
   "dep:affinidi-data-integrity",
+  # The TSP binding envelope (`vta_sdk::tsp_binding`) the VTA loopback refresh
+  # wraps its request in and opens the VTA's reply from.
+  "vta-sdk?/tsp",
 ]
 
 ## Secret storage backends — forwarded to `mediator-common`'s `secrets-*`
