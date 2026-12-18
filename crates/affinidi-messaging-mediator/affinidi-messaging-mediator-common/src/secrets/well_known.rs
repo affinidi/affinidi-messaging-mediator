@@ -230,6 +230,17 @@ impl AdminCredential {
 
 const KIND_VTA_BUNDLE: &str = "vta-cached-bundle";
 
+/// The VTA cache as read: [`MediatorSecrets::read_vta_cached_bundle`].
+#[derive(Debug)]
+pub enum VtaCacheRead {
+    /// No entry, or one that failed HMAC verification.
+    Absent,
+    /// A verified entry within its TTL.
+    Fresh(VtaCachedBundle),
+    /// A verified entry past its TTL.
+    Expired(VtaCachedBundle),
+}
+
 /// `Debug` shows the timestamps but never the bundle (operating private
 /// keys) or its HMAC.
 #[derive(Clone, Serialize, Deserialize)]
@@ -296,8 +307,25 @@ impl VtaCachedBundle {
         constant_time_eq(self.hmac.as_bytes(), expected.as_bytes())
     }
 
-    fn is_expired(&self, now_secs: u64) -> bool {
-        self.ttl_secs > 0 && now_secs.saturating_sub(self.fetched_at) > self.ttl_secs
+    /// Whether the entry is past its TTL, with `configured_ttl_secs` (the
+    /// mediator's current `[secrets] cache_ttl`) applied on read as well as
+    /// on write. An entry written with no expiry (`0`) never expires, and a
+    /// configured `0` lifts any expiry: the documented escape hatch, which
+    /// otherwise reached only the next successful write (#438). A configured
+    /// TTL can lengthen an entry's lifetime, never shorten it: a shorter value
+    /// takes effect at the next write, as before.
+    fn is_expired_under(&self, now_secs: u64, configured_ttl_secs: Option<u64>) -> bool {
+        let ttl = match configured_ttl_secs {
+            Some(0) => return false,
+            Some(configured) => self.ttl_secs.max(configured),
+            None => self.ttl_secs,
+        };
+        self.ttl_secs > 0 && now_secs.saturating_sub(self.fetched_at) > ttl
+    }
+
+    /// Seconds since the bundle was fetched.
+    pub fn age_secs(&self, now_secs: u64) -> u64 {
+        now_secs.saturating_sub(self.fetched_at)
     }
 
     /// Past half its TTL: rewrite even unchanged content, so a restart
@@ -567,20 +595,39 @@ impl MediatorSecrets {
     /// should treat all three as "no cache available". An HMAC failure
     /// or expiry is logged at `warn`.
     pub async fn load_vta_cached_bundle(&self) -> Result<Option<VtaCachedBundle>> {
+        match self.read_vta_cached_bundle(None).await? {
+            VtaCacheRead::Fresh(cached) => Ok(Some(cached)),
+            VtaCacheRead::Expired(cached) => {
+                warn!(
+                    fetched_at = cached.fetched_at,
+                    ttl_secs = cached.ttl_secs,
+                    "VTA cache has exceeded its TTL; treating as absent",
+                );
+                Ok(None)
+            }
+            VtaCacheRead::Absent => Ok(None),
+        }
+    }
+
+    /// Read the VTA cache, telling a fresh entry from an expired one. Both
+    /// have passed HMAC verification; anything that has not is
+    /// [`VtaCacheRead::Absent`]. `configured_ttl_secs` is the mediator's
+    /// current `[secrets] cache_ttl`, applied on read (see
+    /// [`VtaCachedBundle`]'s expiry rule); `None` judges the entry by the TTL
+    /// it was written with alone.
+    ///
+    /// An expired entry is returned rather than dropped so a caller with no
+    /// other way to obtain its keys — a self-mediated mediator, whose VTA
+    /// routes through it — can still boot from it, loudly (#438).
+    pub async fn read_vta_cached_bundle(
+        &self,
+        configured_ttl_secs: Option<u64>,
+    ) -> Result<VtaCacheRead> {
         let Some(bytes) = self.store.get(VTA_LAST_KNOWN_BUNDLE).await? else {
-            return Ok(None);
+            return Ok(VtaCacheRead::Absent);
         };
         let cached: VtaCachedBundle =
             Envelope::open(&bytes, VTA_LAST_KNOWN_BUNDLE, KIND_VTA_BUNDLE)?;
-
-        if cached.is_expired(now_unix()) {
-            warn!(
-                fetched_at = cached.fetched_at,
-                ttl_secs = cached.ttl_secs,
-                "VTA cache has exceeded its TTL; treating as absent",
-            );
-            return Ok(None);
-        }
 
         // HMAC requires the admin credential; if it's missing we can't
         // verify, so we refuse to trust the cache. In practice the
@@ -590,7 +637,7 @@ impl MediatorSecrets {
                 "VTA cache present but no admin credential available to verify \
                  its HMAC; treating as absent"
             );
-            return Ok(None);
+            return Ok(VtaCacheRead::Absent);
         };
         let key = admin.derive_cache_hmac_key();
         if !cached.verify_hmac(&key) {
@@ -599,9 +646,12 @@ impl MediatorSecrets {
                  a different admin credential or has been tampered with; \
                  treating as absent"
             );
-            return Ok(None);
+            return Ok(VtaCacheRead::Absent);
         }
-        Ok(Some(cached))
+        if cached.is_expired_under(now_unix(), configured_ttl_secs) {
+            return Ok(VtaCacheRead::Expired(cached));
+        }
+        Ok(VtaCacheRead::Fresh(cached))
     }
 
     /// Write a fresh VTA bundle snapshot. The HMAC is computed against
@@ -1159,6 +1209,95 @@ mod tests {
             .await
             .unwrap();
         assert!(secrets.load_vta_cached_bundle().await.unwrap().is_none());
+    }
+
+    /// Write a verifying entry fetched `age` seconds ago with `ttl`.
+    async fn put_aged_entry(secrets: &MediatorSecrets, age: u64, ttl: u64) {
+        let admin = secrets.load_admin_credential().await.unwrap().unwrap();
+        let mut cached = VtaCachedBundle {
+            fetched_at: now_unix() - age,
+            ttl_secs: ttl,
+            hmac: String::new(),
+            bundle: serde_json::json!({"did": "did:example:mediator"}),
+        };
+        cached.hmac = cached.compute_hmac(&admin.derive_cache_hmac_key());
+        let bytes = Envelope::new(KIND_VTA_BUNDLE, cached).seal().unwrap();
+        secrets
+            .store
+            .put(VTA_LAST_KNOWN_BUNDLE, &bytes)
+            .await
+            .unwrap();
+    }
+
+    /// #438: an expired entry is told apart from an absent one, and the
+    /// configured `cache_ttl` applies on read — `0` lifts the expiry, a longer
+    /// value extends it, a shorter one never shortens it.
+    #[tokio::test]
+    async fn an_expired_vta_cache_reads_as_expired_and_the_configured_ttl_applies() {
+        let secrets = helper();
+        secrets
+            .store_admin_credential(&sample_admin())
+            .await
+            .unwrap();
+        assert!(matches!(
+            secrets.read_vta_cached_bundle(None).await.unwrap(),
+            VtaCacheRead::Absent
+        ));
+
+        // 35 days old, written with a 30-day TTL (the issue's case).
+        put_aged_entry(&secrets, 35 * 86_400, 30 * 86_400).await;
+        assert!(matches!(
+            secrets.read_vta_cached_bundle(None).await.unwrap(),
+            VtaCacheRead::Expired(_)
+        ));
+        assert!(secrets.load_vta_cached_bundle().await.unwrap().is_none());
+        assert!(matches!(
+            secrets.read_vta_cached_bundle(Some(0)).await.unwrap(),
+            VtaCacheRead::Fresh(_)
+        ));
+        assert!(matches!(
+            secrets
+                .read_vta_cached_bundle(Some(365 * 86_400))
+                .await
+                .unwrap(),
+            VtaCacheRead::Fresh(_)
+        ));
+        assert!(matches!(
+            secrets.read_vta_cached_bundle(Some(86_400)).await.unwrap(),
+            VtaCacheRead::Expired(_)
+        ));
+
+        // Within its own TTL, a shorter configured TTL does not expire it.
+        put_aged_entry(&secrets, 2 * 86_400, 30 * 86_400).await;
+        assert!(matches!(
+            secrets.read_vta_cached_bundle(Some(86_400)).await.unwrap(),
+            VtaCacheRead::Fresh(_)
+        ));
+        // Written with no expiry (the setup tool's seed): never expires.
+        put_aged_entry(&secrets, 400 * 86_400, 0).await;
+        assert!(matches!(
+            secrets.read_vta_cached_bundle(Some(86_400)).await.unwrap(),
+            VtaCacheRead::Fresh(_)
+        ));
+    }
+
+    /// An expired entry is offered only when it verifies: one written under
+    /// another admin credential is absent, expired or not.
+    #[tokio::test]
+    async fn an_expired_vta_cache_that_does_not_verify_is_absent() {
+        let secrets = helper();
+        secrets
+            .store_admin_credential(&sample_admin())
+            .await
+            .unwrap();
+        put_aged_entry(&secrets, 35 * 86_400, 30 * 86_400).await;
+        let mut rotated = sample_admin();
+        rotated.private_key_multibase = "z-different-key".into();
+        secrets.store_admin_credential(&rotated).await.unwrap();
+        assert!(matches!(
+            secrets.read_vta_cached_bundle(None).await.unwrap(),
+            VtaCacheRead::Absent
+        ));
     }
 
     #[tokio::test]
