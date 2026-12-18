@@ -630,10 +630,22 @@ the VTA's DID document advertises a `DIDCommMessaging` endpoint and REST
 otherwise. There is no configuration knob.
 
 If the VTA uses *this* mediator as its own DIDComm mediator, the two depend
-on each other. The mediator logs a `CIRCULAR DEPENDENCY` warning at startup
-and still starts, because the startup fetch falls back to REST. The
-background refresh detects this case and always uses REST. Before
-production, consider giving the VTA a separate mediator.
+on each other: DIDComm to the VTA routes through the mediator, which is not
+up yet at startup. The mediator detects this and boots from its cached keys.
+A current VTA releases private keys only over a channel confidential end to
+end (DIDComm or TSP) or sealed to its recipient, never over REST, so in this
+topology:
+
+- **The cache is never refreshed.** The background refresh cannot reach the
+  VTA without dialling the mediator itself, and REST is refused. Set
+  `[secrets] cache_ttl = "0"` so the cached entry does not expire.
+- **An expired cache still boots.** When the cached entry has passed its TTL
+  and REST is refused, the mediator boots from the expired entry and logs an
+  `ERROR` saying so, rather than not starting. Keys rotated at the VTA since
+  the entry was written are not applied until you re-run the sealed handoff
+  (`mediator-setup --force-reprovision`).
+
+Before production, give the VTA a separate mediator.
 
 ## Troubleshooting
 
@@ -646,6 +658,7 @@ setup. It is destructive: it replaces existing keys.
 | Phase 2 fails: `sealed payload was the wrong variant` | Recipe says `sealed-mint` but VTA ran `vta contexts reprovision` (or vice versa) | Match `vta_mode` to the VTA-side command. `sealed-mint` expects `provision-integration`; `sealed-export` expects `contexts reprovision` |
 | Mediator starts but logs `VTA integration DEGRADED` | The VTA was unreachable or returned an error; the mediator loaded its cached keys | Check the preceding SDK warning. The mediator serves on the cached keys and refreshes on the next successful VTA call |
 | Mediator fails: `VTA is unreachable (or rejected the request) and no cached secrets exist` | The VTA can't be reached and the cache (`mediator_vta_last_known_bundle`) is empty | Make the VTA reachable, or re-run `mediator-setup`, which writes the cache |
+| Mediator logs `BOOTING FROM AN EXPIRED CACHE` | The VTA is self-mediated through this mediator and refused key export over REST; the cached entry is past its TTL | Set `[secrets] cache_ttl = "0"`; re-run the sealed handoff (`mediator-setup --force-reprovision`) to refresh the keys. See [How the mediator reaches the VTA](#how-the-mediator-reaches-the-vta-after-setup) |
 | Mediator or wizard stops with a secret-store migration error | An older per-key secret layout couldn't be moved into `mediator_secrets_bundle` | Follow the message; see [When migration fails](secrets-backend.md#when-migration-fails) |
 | macOS asks for keychain access repeatedly | Each rebuilt binary has a new code signature | Click "Always Allow" on each prompt |
 | Wizard reports `backend unreachable` | The backend's credentials aren't in the environment | AWS: the standard credential chain (e.g. `AWS_ACCESS_KEY_ID`). Vault: `VAULT_TOKEN` (or the `?auth=` method's variables). Encrypted file: `MEDIATOR_FILE_BACKEND_PASSPHRASE`. Keyring: an unlocked OS keychain |

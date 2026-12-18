@@ -19,8 +19,9 @@
 //! to a fresh cache once the mediator is live.
 
 use crate::common::config::vta_cache::MediatorSecretCache;
-use affinidi_messaging_mediator_common::MediatorSecrets;
-use tracing::{debug, info, warn};
+use affinidi_messaging_mediator_common::VtaCacheRead;
+use tracing::{debug, error, info, warn};
+use vta_sdk::did_secrets::DidSecretsBundle;
 use vta_sdk::integration::{
     self, SecretCache, SecretSource, StartupResult, TransportPreference, VtaIntegrationError,
     VtaServiceConfig,
@@ -47,20 +48,19 @@ pub(crate) enum CircularProbe {
 /// `Unknown` so the caller falls back to the default `Auto` flow.
 pub(crate) async fn probe_circular_dependency(
     vta_did: &str,
-    secrets: &MediatorSecrets,
+    cache: &MediatorSecretCache,
 ) -> CircularProbe {
-    let cached_did = match secrets.load_vta_cached_bundle().await {
-        Ok(Some(cached)) => cached
+    // The DID is read from an expired entry too: an expired cache is exactly
+    // when a self-mediated mediator most needs to know it is self-mediated
+    // (#438). The entry has passed HMAC verification either way.
+    let cached_did = match cache.read().await {
+        VtaCacheRead::Fresh(cached) | VtaCacheRead::Expired(cached) => cached
             .bundle
             .get("did")
             .and_then(|v| v.as_str())
             .map(str::to_owned),
-        Ok(None) => {
+        VtaCacheRead::Absent => {
             debug!("Circular probe: no cached bundle, can't compare");
-            return CircularProbe::Unknown;
-        }
-        Err(e) => {
-            debug!("Circular probe: cache read failed: {e}");
             return CircularProbe::Unknown;
         }
     };
@@ -104,16 +104,16 @@ pub(crate) async fn probe_circular_dependency(
 /// | Probe result   | Cache         | Action                                                  |
 /// |----------------|---------------|---------------------------------------------------------|
 /// | Circular       | Fresh         | Skip live fetch — boot from cache, log circular notice  |
-/// | Circular       | Stale/missing | Force `PreferRest`, run normal startup                  |
+/// | Circular       | Expired       | `PreferRest`; if that fails, boot from the expired entry |
+/// | Circular       | Missing       | Force `PreferRest`, run normal startup                  |
 /// | NotCircular    | (any)         | Default `Auto` startup (current behaviour)              |
 /// | Unknown        | (any)         | Default `Auto` startup (probe must never block boot)    |
 pub(crate) async fn bootstrap_vta(
     service_config: &VtaServiceConfig,
     cache: &MediatorSecretCache,
-    secrets: &MediatorSecrets,
 ) -> Result<StartupResult, VtaIntegrationError> {
     let vta_did = &service_config.auth.credential.vta_did;
-    let probe = probe_circular_dependency(vta_did, secrets).await;
+    let probe = probe_circular_dependency(vta_did, cache).await;
 
     match probe {
         CircularProbe::Circular { mediator_did } => {
@@ -156,14 +156,66 @@ pub(crate) async fn bootstrap_vta(
                 }
             }
 
-            // No fresh cache — REST is the only escape. Force PreferRest
-            // so the SDK skips the (futile) DIDComm tier entirely.
+            // No fresh cache. Try REST, skipping the (futile) DIDComm tier:
+            // a VTA that still releases keys over REST answers it.
             let mut cfg = service_config.clone();
             cfg.context.transport_preference = TransportPreference::PreferRest;
-            integration::startup(&cfg, cache).await
+            let fetched = integration::startup(&cfg, cache).await;
+            if fetched.is_ok() {
+                return fetched;
+            }
+            // A current VTA refuses key export over REST (it releases a
+            // private key only end to end), DIDComm to the VTA routes through
+            // this mediator, which is not up, and the cache is past its TTL.
+            // Nothing else can work in this topology, so an expired entry
+            // whose HMAC verifies is better than not starting at all (#438).
+            match expired_bundle(cache).await {
+                Some((bundle, age_secs, ttl_secs)) => {
+                    error!(
+                        mediator_did = %mediator_did,
+                        vta_did = %vta_did,
+                        age_secs,
+                        ttl_secs,
+                        secrets = bundle.secrets.len(),
+                        "VTA self-mediated and unreachable for a fresh bundle: BOOTING FROM AN \
+                         EXPIRED CACHE. The operating keys are the ones last fetched from the \
+                         VTA; any rotation since then is not applied. Set `[secrets] cache_ttl \
+                         = \"0\"` to stop the entry expiring, and re-run the sealed handoff \
+                         (mediator-setup --force-reprovision) to refresh it."
+                    );
+                    Ok(StartupResult {
+                        did: bundle.did.clone(),
+                        bundle,
+                        source: SecretSource::Cache,
+                        client: None,
+                    })
+                }
+                None => fetched,
+            }
         }
         CircularProbe::NotCircular | CircularProbe::Unknown => {
             integration::startup(service_config, cache).await
+        }
+    }
+}
+
+/// The cache's expired entry, with its age and the TTL it was written with,
+/// when it verifies and still reads as a bundle.
+async fn expired_bundle(cache: &MediatorSecretCache) -> Option<(DidSecretsBundle, u64, u64)> {
+    let VtaCacheRead::Expired(cached) = cache.read().await else {
+        return None;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let age = cached.age_secs(now);
+    let ttl = cached.ttl_secs;
+    match serde_json::from_value::<DidSecretsBundle>(cached.bundle) {
+        Ok(bundle) => Some((bundle, age, ttl)),
+        Err(e) => {
+            warn!("Could not deserialise the expired VTA bundle: {e}");
+            None
         }
     }
 }

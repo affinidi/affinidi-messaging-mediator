@@ -11,6 +11,10 @@ backend = "aws_secrets://us-east-1/prod/mediator/"   # env MEDIATOR_SECRETS_BACK
 cache_ttl = "30d"                          # VTA cache TTL, a duration ("30d", "12h"); default 30d, 0 = never expires
 ```
 
+`cache_ttl` applies when the cached VTA bundle is read as well as when it is
+written: `0` lifts the expiry of an entry already written with one, and a
+longer value extends it. A shorter value takes effect at the next write.
+
 There is no default backend. The shipped `conf/mediator.toml` leaves
 `backend` commented out with the choices listed, so every deployment picks
 one (`mediator-setup` sets it); the mediator refuses to start until it is set,
