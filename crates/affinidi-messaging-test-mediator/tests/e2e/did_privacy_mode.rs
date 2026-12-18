@@ -28,6 +28,10 @@ use uuid::Uuid;
 
 const ACCOUNT_GET: &str = "https://trusttasks.org/spec/messaging/account/get/0.1";
 const ACCOUNT_GET_V0_2: &str = "https://trusttasks.org/spec/messaging/account/get/0.2";
+const ACCOUNT_GET_V0_3: &str = "https://trusttasks.org/spec/messaging/account/get/0.3";
+const ACCOUNT_UPDATE_V0_3: &str = "https://trusttasks.org/spec/messaging/account/update/0.3";
+const ACCOUNT_LIST_V0_3: &str = "https://trusttasks.org/spec/messaging/account/list/0.3";
+const MONITOR_SUBSCRIBE_V0_3: &str = "https://trusttasks.org/spec/messaging/monitor/subscribe/0.3";
 const ACCOUNT_REMOVE: &str = "https://trusttasks.org/spec/messaging/account/remove/0.1";
 const ACCOUNT_LIST: &str = "https://trusttasks.org/spec/messaging/account/list/0.1";
 const ACCESS_LIST_UPDATE: &str = "https://trusttasks.org/spec/messaging/access-list/update/0.1";
@@ -167,6 +171,29 @@ async fn a_strict_mediator_carries_hashes_and_says_so() {
     let refused = task(&env, &alice, ACCOUNT_GET, json!({ "did": alice.did })).await;
     refused_as_malformed(&refused);
 
+    // messaging/account 0.3 follows the mode too, and keeps its requirePq.
+    assert_eq!(vid_form(&found, ACCOUNT_GET_V0_3), Some("sha256"));
+    assert_eq!(vid_form(&found, ACCOUNT_UPDATE_V0_3), Some("sha256"));
+    assert_eq!(vid_form(&found, MONITOR_SUBSCRIBE_V0_3), Some("sha256"));
+    let updated = task(
+        &env,
+        &alice,
+        ACCOUNT_UPDATE_V0_3,
+        json!({ "did": alice.did_hash(), "requirePq": true }),
+    )
+    .await;
+    assert_eq!(
+        updated["payload"]["account"]["did"],
+        alice.did_hash(),
+        "{updated:#}"
+    );
+    assert_eq!(
+        updated["payload"]["account"]["requirePq"], true,
+        "{updated:#}"
+    );
+    let refused = task(&env, &alice, ACCOUNT_GET_V0_3, json!({ "did": alice.did })).await;
+    refused_as_malformed(&refused);
+
     // Nothing holds a DID.
     let records = env
         .mediator
@@ -200,6 +227,47 @@ async fn a_permissive_mediator_carries_dids_and_says_so() {
     assert_eq!(got["payload"]["account"]["did"], alice.did, "{got:#}");
     let got = task(&env, &alice, ACCOUNT_GET_V0_2, json!({ "did": alice.did })).await;
     assert_eq!(got["payload"]["account"]["did"], alice.did, "{got:#}");
+
+    // messaging/account 0.3: the DID in and out, and each account's stored
+    // requirePq still reported (it is looked up by hash before the DIDs go
+    // back in).
+    assert_eq!(vid_form(&found, ACCOUNT_GET_V0_3), Some("vid"));
+    assert_eq!(vid_form(&found, ACCOUNT_LIST_V0_3), Some("vid"));
+    assert_eq!(vid_form(&found, MONITOR_SUBSCRIBE_V0_3), Some("sha256"));
+    let updated = task(
+        &env,
+        &alice,
+        ACCOUNT_UPDATE_V0_3,
+        json!({ "did": alice.did, "requirePq": true }),
+    )
+    .await;
+    assert_eq!(
+        updated["payload"]["account"]["did"], alice.did,
+        "{updated:#}"
+    );
+    assert_eq!(
+        updated["payload"]["account"]["requirePq"], true,
+        "{updated:#}"
+    );
+    let got = task(&env, &alice, ACCOUNT_GET_V0_3, json!({ "did": alice.did })).await;
+    assert_eq!(got["payload"]["account"]["did"], alice.did, "{got:#}");
+    assert_eq!(got["payload"]["account"]["requirePq"], true, "{got:#}");
+    let refused = task(
+        &env,
+        &alice,
+        ACCOUNT_UPDATE_V0_3,
+        json!({ "did": alice.did_hash(), "requirePq": false }),
+    )
+    .await;
+    refused_as_malformed(&refused);
+    let accounts = task(&env, &admin, ACCOUNT_LIST_V0_3, json!({})).await;
+    let alice_row = accounts["payload"]["accounts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no accounts: {accounts:#}"))
+        .iter()
+        .find(|a| a["did"] == alice.did)
+        .unwrap_or_else(|| panic!("alice not listed by her DID: {accounts:#}"));
+    assert_eq!(alice_row["requirePq"], true, "{accounts:#}");
 
     // A hash is refused.
     let refused = task(

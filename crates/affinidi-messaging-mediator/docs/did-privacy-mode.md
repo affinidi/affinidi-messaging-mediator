@@ -26,7 +26,8 @@ with a did:scid `?src=` locator removed. Only what the Trust Tasks carry
 changes. In permissive mode the mediator hashes each DID it receives, runs the
 task on the hash, and puts the DID back in the response.
 
-These tasks follow the mode, in every version served:
+These tasks follow the mode, in every version served (`messaging/account`
+0.1 to 0.3; 0.3's `requirePq` is reported the same in both modes):
 
 | Task | VID members |
 |---|---|
@@ -40,7 +41,7 @@ These tasks follow the mode, in every version served:
 
 These carry hashes in **both** modes, and discovery says `sha256` for them:
 `messaging/message/list`, `message/get`, `message/delete`, `queue/list`,
-`queue/status`, `queue/purge`, `monitor/subscribe`. They also name peers that
+`queue/status`, `queue/purge`, `monitor/subscribe` (0.1 to 0.3). They also name peers that
 have no account here (a message's sender, a queue's peer), whose DIDs the
 mediator never holds.
 
