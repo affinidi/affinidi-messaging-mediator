@@ -855,7 +855,7 @@ impl ValidatedConfig {
                 vta_url = %service_config.auth.url_override.as_deref().unwrap_or("(from DID doc)"),
                 "Starting VTA integration — attempting live fetch with cache fallback"
             );
-            let result = vta_bootstrap::bootstrap_vta(&service_config, &cache, &mediator_secrets)
+            let result = vta_bootstrap::bootstrap_vta(&service_config, &cache)
                 .await
                 .map_err(|e| vta_startup_error(&service_config.context.id, e))?;
             match result.source {

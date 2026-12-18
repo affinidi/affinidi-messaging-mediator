@@ -6,7 +6,7 @@
 //! lives in `mediator-common`; this file just bridges the vta-sdk
 //! [`SecretCache`] trait to `MediatorSecrets::{load,store}_vta_cached_bundle`.
 
-use affinidi_messaging_mediator_common::MediatorSecrets;
+use affinidi_messaging_mediator_common::{MediatorSecrets, VtaCacheRead};
 use tracing::{debug, warn};
 use vta_sdk::did_secrets::DidSecretsBundle;
 use vta_sdk::integration::SecretCache;
@@ -27,33 +27,58 @@ impl MediatorSecretCache {
     pub fn new(secrets: MediatorSecrets, ttl_secs: u64) -> Self {
         Self { secrets, ttl_secs }
     }
+
+    /// The cache entry, fresh or expired, judged against the configured
+    /// `cache_ttl` (#438). Errors read as absent, as in [`SecretCache::load`].
+    pub(crate) async fn read(&self) -> VtaCacheRead {
+        match self
+            .secrets
+            .read_vta_cached_bundle(Some(self.ttl_secs))
+            .await
+        {
+            Ok(read) => read,
+            Err(e) => {
+                warn!("Could not read VTA cache: {e}");
+                VtaCacheRead::Absent
+            }
+        }
+    }
 }
 
 impl SecretCache for MediatorSecretCache {
     async fn load(
         &self,
     ) -> Result<Option<DidSecretsBundle>, Box<dyn std::error::Error + Send + Sync>> {
-        match self.secrets.load_vta_cached_bundle().await {
-            Ok(Some(cached)) => match serde_json::from_value::<DidSecretsBundle>(cached.bundle) {
-                Ok(bundle) => {
-                    debug!(
-                        fetched_at = cached.fetched_at,
-                        ttl_secs = cached.ttl_secs,
-                        "Loaded VTA bundle from cache"
-                    );
-                    Ok(Some(bundle))
+        // Expiry is judged against the configured `cache_ttl`, so
+        // `cache_ttl = "0"` lifts an expiry already written into the entry.
+        match self.read().await {
+            VtaCacheRead::Fresh(cached) => {
+                match serde_json::from_value::<DidSecretsBundle>(cached.bundle) {
+                    Ok(bundle) => {
+                        debug!(
+                            fetched_at = cached.fetched_at,
+                            ttl_secs = cached.ttl_secs,
+                            "Loaded VTA bundle from cache"
+                        );
+                        Ok(Some(bundle))
+                    }
+                    Err(e) => {
+                        warn!("Could not deserialise cached VTA bundle: {e}");
+                        Ok(None)
+                    }
                 }
-                Err(e) => {
-                    warn!("Could not deserialise cached VTA bundle: {e}");
-                    Ok(None)
-                }
-            },
-            Ok(None) => {
-                debug!("No cached VTA bundle present");
+            }
+            VtaCacheRead::Expired(cached) => {
+                warn!(
+                    fetched_at = cached.fetched_at,
+                    ttl_secs = cached.ttl_secs,
+                    configured_ttl_secs = self.ttl_secs,
+                    "VTA cache has exceeded its TTL; treating as absent",
+                );
                 Ok(None)
             }
-            Err(e) => {
-                warn!("Could not read VTA cache: {e}");
+            VtaCacheRead::Absent => {
+                debug!("No cached VTA bundle present");
                 Ok(None)
             }
         }
@@ -70,5 +95,55 @@ impl SecretCache for MediatorSecretCache {
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
         debug!("Cached fresh VTA bundle");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use affinidi_messaging_mediator_common::AdminCredential;
+    use affinidi_messaging_mediator_common::secrets::backends::MemoryStore;
+    use std::sync::Arc;
+
+    async fn secrets_with_entry(ttl_secs: u64) -> MediatorSecrets {
+        let secrets = MediatorSecrets::new(Arc::new(MemoryStore::new("memory")));
+        secrets
+            .store_admin_credential(&AdminCredential {
+                did: "did:key:z6MkSAMPLE".into(),
+                private_key_multibase: "z3u2SAMPLE".into(),
+                vta_did: Some("did:webvh:vta.example.com".into()),
+                vta_url: Some("https://vta.example.com".into()),
+                context: "mediator".into(),
+            })
+            .await
+            .unwrap();
+        let bundle = serde_json::json!({ "did": "did:example:mediator", "secrets": [] });
+        secrets
+            .store_vta_cached_bundle(bundle, ttl_secs)
+            .await
+            .unwrap();
+        secrets
+    }
+
+    /// #438: `cache_ttl = "0"` (or a longer TTL) loads an entry whose written
+    /// TTL has passed; the TTL it was written with alone does not.
+    #[tokio::test]
+    async fn the_configured_cache_ttl_applies_to_an_entry_already_written() {
+        let secrets = secrets_with_entry(1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+
+        let written_ttl = MediatorSecretCache::new(secrets.clone(), 1);
+        assert!(written_ttl.load().await.unwrap().is_none());
+        assert!(matches!(written_ttl.read().await, VtaCacheRead::Expired(_)));
+
+        let no_expiry = MediatorSecretCache::new(secrets.clone(), 0);
+        let loaded = no_expiry
+            .load()
+            .await
+            .unwrap()
+            .expect("cache_ttl 0 loads it");
+        assert_eq!(loaded.did, "did:example:mediator");
+        let longer = MediatorSecretCache::new(secrets, 3_600);
+        assert!(longer.load().await.unwrap().is_some());
     }
 }
