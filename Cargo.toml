@@ -15,7 +15,7 @@ resolver = "3"
 # Lockstep: every crate in this workspace carries this version, and every
 # internal dependency requires it exactly. `scripts/release_lib.py` moves both
 # together; never bump one crate on its own.
-version = "0.68.0"
+version = "0.69.0"
 edition = "2024"
 authors = ["Glenn Gore <glenn@affinidi.com>"]
 homepage = "https://affinidi.com/"
@@ -75,7 +75,7 @@ trust-tasks-rs = { version = "0.48.0", default-features = false }
 # trust-tasks-rs copy in. Keep vta-sdk on a release that matches the SDK and
 # trust-tasks-rs lines above. scripts/check-workspace-duplicates.sh fails if it
 # drifts.
-vta-sdk = "0.115"
+vta-sdk = "0.116"
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────
 aws-config = "1.13"

@@ -35,7 +35,9 @@
 mod access_lists;
 mod accounts;
 mod admin;
+mod discovery;
 mod mux;
+mod vid_form;
 mod wire;
 
 use access_lists::*;
@@ -353,10 +355,20 @@ async fn consume_task(
         })?,
         None => None,
     };
-    let doc = match newer {
+    let mut doc = match newer {
         Some(newer) => newer.to_v0_1_request(doc),
         None => doc,
     };
+    // The VID members in the form `security.did_privacy_mode` says: a DID in
+    // a strict mediator, or a hash in a permissive one, is refused. In
+    // permissive mode the DIDs become hashes here, so the handlers work on
+    // hashes in both modes. After the proof was checked, on the original.
+    let named_dids = vid_form::inbound(
+        state.config.security.did_privacy_mode,
+        task,
+        &mut doc.payload,
+    )
+    .map_err(|msg| tt_problem(session, "malformedRequest", msg, StatusCode::BAD_REQUEST))?;
 
     let response_value: Value = match task {
         ServedTask::Ping => {
@@ -629,6 +641,20 @@ async fn consume_task(
         ServedTask::MuxAdminList | ServedTask::MuxAdminRevoke | ServedTask::MuxAdminRevokeAll => {
             consume_mux_admin(task, &doc, state, session, &mediator_did, now).await?
         }
+        ServedTask::DiscoveryV0_5 => discovery::consume_discovery_v0_5(
+            downcast(&doc, session)?,
+            state,
+            session,
+            &mediator_did,
+            now,
+        )?,
+        ServedTask::DiscoveryV0_4 => discovery::consume_discovery_v0_4(
+            downcast(&doc, session)?,
+            state,
+            session,
+            &mediator_did,
+            now,
+        )?,
         ServedTask::WakeSet => {
             crate::wake::set::consume_wake_set(
                 downcast(&doc, session)?,
@@ -662,6 +688,12 @@ async fn consume_task(
         }
         None => response_value,
     };
+
+    // Permissive mode: the DIDs back in the VID members, and the DIDs of
+    // what the task created recorded. After the version rewrite, which looks
+    // each returned account's `requirePq` up by its hash; the VID members
+    // keep their names in every version.
+    let response_value = vid_form::outbound(state, task, named_dids, response_value).await?;
 
     // Every success response is signed as the mediator (see `trust_task_sign`).
     let response_value = trust_task_sign::sign_response(response_value, state).await?;
@@ -757,6 +789,10 @@ served_tasks! {
     // any authenticated sender (`wake::didcomm`); this arm serves an
     // account's request over TSP.
     WakeRequest => crate::task_specs::messaging::wake::request::v0_1::Payload,
+    // What this mediator serves, and in 0.5 each task's `vidForm`
+    // (`security.did_privacy_mode`). 0.4 for clients that predate 0.5.
+    DiscoveryV0_5 => trust_tasks_rs::specs::trust_task_discovery::v0_5::Payload,
+    DiscoveryV0_4 => trust_tasks_rs::specs::trust_task_discovery::v0_4::Payload,
 }
 
 impl ServedTask {

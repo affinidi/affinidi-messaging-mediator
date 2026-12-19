@@ -145,6 +145,9 @@ async fn client_account(
             .account_add(&did_hash, &state.config.security.global_acl_default, None)
             .await?;
     }
+    // In permissive DID privacy mode, the account holds its DID. On every
+    // request, as login does, so one failed write is repaired by the next.
+    crate::did_privacy::remember(state, &did).await?;
 
     Ok(ClientAccount {
         did,

@@ -3,6 +3,7 @@
 use crate::errors::MediatorError;
 use crate::store::{TrustTaskClaim, TspRelationshipRecord};
 use async_trait::async_trait;
+use std::collections::HashMap;
 
 /// Small keyed records outside the message and account model: OOB invitations, Trust Task duplicate-execution claims, did:scid source records and the stored configuration overrides.
 #[async_trait]
@@ -142,4 +143,33 @@ pub trait AuxiliaryStore: Send + Sync + std::fmt::Debug {
     /// A store that cannot keep them must return an error: a patch must not
     /// report a value as stored when the store kept nothing.
     async fn config_overrides_set(&self, overrides: &str) -> Result<(), MediatorError>;
+
+    /// Record `did` as the DID behind `did_hash`, replacing any earlier
+    /// record. Written only by a mediator in `security.did_privacy_mode =
+    /// "permissive"`, for an account or access-list entry it holds; a strict
+    /// mediator never calls it. One record per hash, shared by the account
+    /// and every access-list entry naming it, so removing the account keeps
+    /// it: other lists may still hold the hash. A mode change removes all of
+    /// them ([`Self::did_records_clear`]).
+    async fn did_record_set(&self, did_hash: &str, did: &str) -> Result<(), MediatorError>;
+
+    /// The DIDs [`Self::did_record_set`] recorded for `did_hashes`, as
+    /// `hash → DID`. A hash with no record is left out.
+    async fn did_records_get(
+        &self,
+        did_hashes: &[String],
+    ) -> Result<HashMap<String, String>, MediatorError>;
+
+    /// Remove every DID record, returning how many were removed. Run when a
+    /// mediator changes its `did_privacy_mode`.
+    async fn did_records_clear(&self) -> Result<usize, MediatorError>;
+
+    /// The `did_privacy_mode` (`strict` or `permissive`) this store was last
+    /// started in, or `None` for a store from before the setting existed.
+    async fn did_privacy_mode_get(&self) -> Result<Option<String>, MediatorError>;
+
+    /// Record the `did_privacy_mode` this store is now in. Written last when a
+    /// mode change completes, so a change that stops part-way is resumed by
+    /// the next start.
+    async fn did_privacy_mode_set(&self, mode: &str) -> Result<(), MediatorError>;
 }

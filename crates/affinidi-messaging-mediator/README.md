@@ -397,6 +397,7 @@ from the balancer's (usually private) address, so add the balancer's ranges to
 | [setup-guide.md](docs/setup-guide.md) | VTA setup modes (Online, sealed-mint, sealed-export) and recipes. |
 | [secrets-backend.md](docs/secrets-backend.md) | Secret backends, entry schemas, migration, HA. |
 | [acls.md](docs/acls.md) | Access control. |
+| [did-privacy-mode.md](docs/did-privacy-mode.md) | `strict` (DID hashes) or `permissive` (DIDs) in the account and access-list Trust Tasks, what each keeps, and changing between them. |
 | [cors-and-origin.md](docs/cors-and-origin.md) | CORS and WebSocket origin checks. |
 | [didcomm-protocols.md](docs/didcomm-protocols.md) | Supported DIDComm protocols. |
 | [mediation-and-routing.md](docs/mediation-and-routing.md) | Addressing: v2 is DID-addressed, v1 is keylist-addressed, and what gates reachability. |

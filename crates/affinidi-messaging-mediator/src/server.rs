@@ -332,7 +332,14 @@ pub async fn serve_internal(
     // application passes in, never was. So the configured `admin_did`
     // authenticated as a standard account, and had none of its rights.
     // Idempotent: an existing account keeps its ACLs and only has its role set.
+    //
+    // First, the DID privacy mode: a change of `security.did_privacy_mode`
+    // removes every account but these two, so it runs before they are seeded
+    // and before anything is served. An unconfirmed change stops the start.
+    crate::did_privacy::apply_at_start(store.as_ref(), &config).await?;
     seed_privileged_accounts(store.as_ref(), &config).await?;
+    // In permissive mode, their DIDs, which the configuration holds in full.
+    crate::did_privacy::record_privileged(store.as_ref(), &config).await?;
 
     let live_limits = apply_stored_overrides(store.as_ref(), &mut config).await;
 

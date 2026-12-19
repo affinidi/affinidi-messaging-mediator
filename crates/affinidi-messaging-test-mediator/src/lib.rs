@@ -161,7 +161,9 @@ pub use affinidi_did_resolver_cache_sdk::{
 };
 pub use affinidi_messaging_mediator::builder::DidResolverHook;
 // Re-exported so tests can pick the Trust Task acceptance mode.
-pub use affinidi_messaging_mediator::common::config::{CorsOriginPolicy, TrustTaskVerification};
+pub use affinidi_messaging_mediator::common::config::{
+    CorsOriginPolicy, DidPrivacyMode, DidPrivacyModeChange, TrustTaskVerification,
+};
 // Re-exported so tests can build/inject a clock from one import.
 pub use affinidi_messaging_mediator_common::types::clock::{Clock, SystemClock, TestClock};
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver, secrets::Secret};
@@ -404,6 +406,10 @@ pub struct TestMediatorBuilder {
     trust_task_verification: Option<TrustTaskVerification>,
     /// Override for `SecurityConfig.tsp_auth_accept_unbound_until`.
     tsp_auth_accept_unbound_until: Option<Option<u64>>,
+    /// Override for `SecurityConfig.did_privacy_mode`.
+    did_privacy_mode: Option<DidPrivacyMode>,
+    /// Override for `SecurityConfig.did_privacy_mode_change`.
+    did_privacy_mode_change: Option<DidPrivacyModeChange>,
     /// Override for the CORS origin policy (`security.cors_allow_origin`).
     cors_origins: Option<CorsOriginPolicy>,
     /// Override for `SecurityConfig.jwt_access_expiry` (seconds).
@@ -502,6 +508,8 @@ impl Default for TestMediatorBuilder {
             enable_inter_mediator_relay: None,
             trust_task_verification: None,
             tsp_auth_accept_unbound_until: None,
+            did_privacy_mode: None,
+            did_privacy_mode_change: None,
             cors_origins: None,
             jwt_access_expiry_secs: None,
             jwt_refresh_expiry_secs: None,
@@ -993,6 +1001,22 @@ impl TestMediatorBuilder {
         self
     }
 
+    /// Override `did_privacy_mode`: whether the account and access-list Trust
+    /// Tasks carry DID hashes or DIDs. Defaults to the production value,
+    /// `Strict`. On a store that already has accounts, a change of mode also
+    /// needs [`Self::did_privacy_mode_change`], or the spawn fails.
+    pub fn did_privacy_mode(mut self, mode: DidPrivacyMode) -> Self {
+        self.did_privacy_mode = Some(mode);
+        self
+    }
+
+    /// Override `did_privacy_mode_change`: the mode change this start is
+    /// confirmed to make. Defaults to `None` (no change confirmed).
+    pub fn did_privacy_mode_change(mut self, change: DidPrivacyModeChange) -> Self {
+        self.did_privacy_mode_change = Some(change);
+        self
+    }
+
     /// Override JWT expiries. Defaults: 900 s access, 86 400 s refresh.
     /// Useful for testing token-refresh flows by shrinking access
     /// expiry to a few seconds.
@@ -1300,6 +1324,12 @@ impl TestMediatorBuilder {
         }
         if let Some(until) = self.tsp_auth_accept_unbound_until {
             security.tsp_auth_accept_unbound_until = until;
+        }
+        if let Some(mode) = self.did_privacy_mode {
+            security.did_privacy_mode = mode;
+        }
+        if let Some(change) = self.did_privacy_mode_change {
+            security.did_privacy_mode_change = Some(change);
         }
         if let Some(mode) = self.trust_task_verification {
             security.trust_task_verification = mode;
