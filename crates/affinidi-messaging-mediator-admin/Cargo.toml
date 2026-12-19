@@ -44,8 +44,8 @@ zeroize.workspace = true
 [dev-dependencies]
 ## Multikey-encodes generated ML-KEM keys for the `pqc` module's test documents.
 affinidi-encoding = "0.2.4"
-affinidi-messaging-test-mediator = { version = "0.69.0", path = "../affinidi-messaging-test-mediator" }
-affinidi-messaging-mediator-common = { version = "0.69.0", path = "../affinidi-messaging-mediator/affinidi-messaging-mediator-common" }
+affinidi-messaging-test-mediator = { version = "0.70.0", path = "../affinidi-messaging-test-mediator" }
+affinidi-messaging-mediator-common = { version = "0.70.0", path = "../affinidi-messaging-mediator/affinidi-messaging-mediator-common" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uuid = { workspace = true, features = ["v4"] }
 
