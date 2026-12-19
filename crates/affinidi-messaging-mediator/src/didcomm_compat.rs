@@ -1028,6 +1028,66 @@ fn pq_opt_in<'a>(
     affinidi_did_common::key_negotiation::recipient_ml_kem_key(doc, ka_kids)
 }
 
+/// The recipient's ML-KEM key that authcrypt from the sender would add, or
+/// `None` for classical authcrypt: hybrid only when **both** documents opt in.
+/// [`pack_encrypted`] and [`authcrypt_hybrid_plan`] both decide by this.
+#[cfg(feature = "post-quantum")]
+fn authcrypt_pq_key<'a>(
+    recipient: &affinidi_did_common::Document,
+    recipient_ka_kids: &[&'a str],
+    sender: &affinidi_did_common::Document,
+    sender_ka_kids: &[&str],
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKemPublicKey)> {
+    pq_opt_in(recipient, recipient_ka_kids).filter(|_| pq_opt_in(sender, sender_ka_kids).is_some())
+}
+
+/// What [`pack_encrypted`] would do for authcrypt from `from_did` to `to_did`,
+/// as far as post-quantum protection goes, without packing anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthcryptHybridPlan {
+    /// The recipient opts in to hybrid post-quantum DIDComm (an ML-KEM key in
+    /// `keyAgreement` plus the `pq-hybrid` accept profile).
+    pub recipient_opts_in: bool,
+    /// The authcrypt would be hybrid: the recipient and the sender both opt in.
+    pub hybrid: bool,
+}
+
+/// Answer, by the rule [`pack_encrypted`] packs by, whether authcrypt from
+/// `from_did` to `to_did` would be hybrid post-quantum. Without the
+/// `post-quantum` feature nothing is.
+pub async fn authcrypt_hybrid_plan(
+    to_did: &str,
+    from_did: &str,
+    did_resolver: &DIDCacheClient,
+) -> Result<AuthcryptHybridPlan, String> {
+    #[cfg(feature = "post-quantum")]
+    {
+        let recipient = did_resolver
+            .resolve(to_did)
+            .await
+            .map_err(|e| format!("Failed to resolve recipient DID: {e}"))?;
+        let sender = did_resolver
+            .resolve(from_did)
+            .await
+            .map_err(|e| format!("Failed to resolve sender DID: {e}"))?;
+        let recipient_kids = recipient.doc.find_key_agreement(None);
+        let sender_kids = sender.doc.find_key_agreement(None);
+        Ok(AuthcryptHybridPlan {
+            recipient_opts_in: pq_opt_in(&recipient.doc, &recipient_kids).is_some(),
+            hybrid: authcrypt_pq_key(&recipient.doc, &recipient_kids, &sender.doc, &sender_kids)
+                .is_some(),
+        })
+    }
+    #[cfg(not(feature = "post-quantum"))]
+    {
+        let _ = (to_did, from_did, did_resolver);
+        Ok(AuthcryptHybridPlan {
+            recipient_opts_in: false,
+            hybrid: false,
+        })
+    }
+}
+
 /// Pack (encrypt) a message for a recipient.
 ///
 /// Key selection negotiates a **shared curve** between sender and recipient
@@ -1113,8 +1173,12 @@ pub async fn pack_encrypted<S: SecretsResolver>(
         // (an ML-KEM key plus the pq-hybrid accept profile); otherwise
         // standard DIDComm v2.1.
         #[cfg(feature = "post-quantum")]
-        let pq = pq_opt_in(&recipient_doc.doc, &recipient_ka_kids)
-            .filter(|_| pq_opt_in(&sender_doc.doc, &sender_ka_kids).is_some());
+        let pq = authcrypt_pq_key(
+            &recipient_doc.doc,
+            &recipient_ka_kids,
+            &sender_doc.doc,
+            &sender_ka_kids,
+        );
         #[cfg(not(feature = "post-quantum"))]
         let pq: Option<()> = None;
 
@@ -2268,6 +2332,45 @@ mod tests {
             // Without its ML-KEM-768 secret it cannot.
             let x_only = SimpleSecretsResolver::new(std::slice::from_ref(&client.x)).await;
             assert!(unpack(&packed, &resolver, &x_only).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn the_hybrid_plan_answers_as_pack_encrypted_packs() {
+            let both = pq_party("both", true);
+            let other = pq_party("other", true);
+            let listed_only = pq_party("listed-only", false);
+            let resolver =
+                example_resolver(&[both.doc.clone(), other.doc.clone(), listed_only.doc.clone()])
+                    .await;
+            assert_eq!(
+                authcrypt_hybrid_plan(&other.did, &both.did, &resolver)
+                    .await
+                    .unwrap(),
+                AuthcryptHybridPlan {
+                    recipient_opts_in: true,
+                    hybrid: true
+                }
+            );
+            // The recipient opts in, the sender does not: classical, which a
+            // caller that must not downgrade can see before packing.
+            assert_eq!(
+                authcrypt_hybrid_plan(&other.did, &listed_only.did, &resolver)
+                    .await
+                    .unwrap(),
+                AuthcryptHybridPlan {
+                    recipient_opts_in: true,
+                    hybrid: false
+                }
+            );
+            assert_eq!(
+                authcrypt_hybrid_plan(&listed_only.did, &both.did, &resolver)
+                    .await
+                    .unwrap(),
+                AuthcryptHybridPlan {
+                    recipient_opts_in: false,
+                    hybrid: false
+                }
+            );
         }
 
         #[tokio::test]

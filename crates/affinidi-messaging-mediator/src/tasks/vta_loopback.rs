@@ -35,7 +35,7 @@ use affinidi_messaging_mediator_common::store::types::{DeletionAuthority, Messag
 use affinidi_messaging_mediator_common::types::messages::Folder;
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
 use async_trait::async_trait;
-use tracing::debug;
+use tracing::{debug, warn};
 use vta_sdk::client::ClientIdentity;
 use vta_sdk::client::detached::{DetachedRequest, DetachedTrustTasks};
 use vta_sdk::credentials::CredentialBundle;
@@ -81,6 +81,11 @@ pub(crate) enum LoopbackError {
     Unavailable(String),
     /// Loopback applied and failed: the refresh counts it as a failure.
     Failed(String),
+    /// The DIDComm leg was not attempted: it would be classical where the VTA
+    /// publishes a post-quantum key. [`Loopback::fetch_over`] turns it into a
+    /// failure; it never reaches the refresh.
+    #[cfg(feature = "didcomm")]
+    WouldDowngrade(String),
 }
 
 impl std::fmt::Display for LoopbackError {
@@ -88,6 +93,8 @@ impl std::fmt::Display for LoopbackError {
         match self {
             Self::Unavailable(e) => write!(f, "VTA loopback unavailable: {e}"),
             Self::Failed(e) => write!(f, "VTA loopback failed: {e}"),
+            #[cfg(feature = "didcomm")]
+            Self::WouldDowngrade(e) => write!(f, "VTA loopback refused to downgrade: {e}"),
         }
     }
 }
@@ -354,6 +361,105 @@ impl<M: Mailbox> Loopback<'_, M> {
         Ok(bundle)
     }
 
+    /// Refuse the DIDComm leg when it would be classical and the VTA publishes
+    /// a post-quantum key — for DIDComm (an ML-KEM key with the `pq-hybrid`
+    /// profile) or for TSP (a hybrid encryption key). Authcrypt is hybrid only
+    /// when both documents opt in, and the credential is a `did:key`, which
+    /// never does; so against a post-quantum VTA this leg would be a downgrade
+    /// from what the TSP leg seals to. Nothing has been sent when this refuses.
+    #[cfg(feature = "didcomm")]
+    async fn refuse_classical_didcomm(
+        &self,
+        client_did: &str,
+        vta_did: &str,
+    ) -> Result<(), LoopbackError> {
+        let plan =
+            crate::didcomm_compat::authcrypt_hybrid_plan(vta_did, client_did, self.did_resolver)
+                .await
+                .map_err(|e| failed(format!("the DIDComm keys: {e}")))?;
+        if plan.hybrid {
+            return Ok(());
+        }
+        if plan.recipient_opts_in || self.vta_tsp_key_is_post_quantum(vta_did).await {
+            return Err(LoopbackError::WouldDowngrade(
+                "the VTA publishes a post-quantum key; the DIDComm loopback would be classical"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the key the VTA publishes for TSP is post-quantum (hybrid).
+    #[cfg(feature = "didcomm")]
+    async fn vta_tsp_key_is_post_quantum(
+        &self,
+        #[cfg_attr(not(feature = "tsp"), allow(unused_variables))] vta_did: &str,
+    ) -> bool {
+        #[cfg(feature = "tsp")]
+        {
+            affinidi_tsp::DidVidResolver::new(self.did_resolver.clone())
+                .vid_keys(vta_did)
+                .await
+                .ok()
+                .and_then(|k| k.encryption_key)
+                .is_some_and(|k| k.is_post_quantum())
+        }
+        #[cfg(not(feature = "tsp"))]
+        false
+    }
+
+    /// Fetch over `transports` in order: the first is the preferred one, the
+    /// next is tried when it fails. A DIDComm leg that would downgrade from the
+    /// VTA's post-quantum key is never tried: first in line (DIDComm named in
+    /// `[secrets] vta_loopback_transport`, or the only transport routed here)
+    /// that fails the refresh with the reason; as a fallback it ends the
+    /// attempt with the earlier failure.
+    pub(crate) async fn fetch_over(
+        &self,
+        credential: &CredentialBundle,
+        context_id: &str,
+        transports: &[LoopbackTransport],
+    ) -> Result<DidSecretsBundle, LoopbackError> {
+        let mut last: Option<LoopbackError> = None;
+        for (i, transport) in transports.iter().enumerate() {
+            match self
+                .fetch_context_secrets(credential, context_id, *transport)
+                .await
+            {
+                Ok(bundle) => return Ok(bundle),
+                Err(e @ LoopbackError::Unavailable(_)) => return Err(e),
+                #[cfg(feature = "didcomm")]
+                Err(LoopbackError::WouldDowngrade(why)) => {
+                    return Err(match last {
+                        None if routes_tsp(transports) => failed(format!(
+                            "{why}; use tsp ([secrets] vta_loopback_transport = \"tsp\")"
+                        )),
+                        None => failed(format!(
+                            "{why}, and the VTA routes no TSP through this mediator; \
+                             not refreshing over a downgraded channel"
+                        )),
+                        Some(LoopbackError::Failed(earlier)) => {
+                            failed(format!("{earlier}; not retried over DIDComm: {why}"))
+                        }
+                        Some(other) => other,
+                    });
+                }
+                Err(e @ LoopbackError::Failed(_)) => {
+                    if let Some(next) = transports.get(i + 1) {
+                        warn!(
+                            error = %e,
+                            "VTA loopback over {transport:?} got no usable answer; trying {next:?}"
+                        );
+                    }
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            LoopbackError::Unavailable("the VTA routes no transport through this mediator".into())
+        }))
+    }
+
     /// The reply is looked for among messages that arrive after the request
     /// goes out: what is already in the queue is noted now and never read, let
     /// alone taken. The window starts a little early because a store's message
@@ -383,6 +489,7 @@ impl<M: Mailbox> Loopback<'_, M> {
         secrets: &ThreadedSecretsResolver,
         request: &DetachedRequest,
     ) -> Result<serde_json::Value, LoopbackError> {
+        self.refuse_classical_didcomm(client_did, vta_did).await?;
         let window = self.window_from_now(client_did).await?;
         let now = now_ms() / 1000;
         let msg_id = uuid::Uuid::new_v4().to_string();
@@ -739,6 +846,16 @@ fn bare_did(kid: &str) -> &str {
     kid.split('#').next().unwrap_or(kid)
 }
 
+#[cfg(feature = "didcomm")]
+fn routes_tsp(
+    #[cfg_attr(not(feature = "tsp"), allow(unused_variables))] transports: &[LoopbackTransport],
+) -> bool {
+    #[cfg(feature = "tsp")]
+    return transports.contains(&LoopbackTransport::Tsp);
+    #[cfg(not(feature = "tsp"))]
+    false
+}
+
 /// Whether `doc` is a Trust Task error document.
 #[cfg(feature = "tsp")]
 fn is_trust_task_error(doc: &serde_json::Value) -> bool {
@@ -904,6 +1021,9 @@ mod tests {
         /// that is not a binding envelope.
         #[cfg(feature = "tsp")]
         RefuseUnreadable,
+        /// Answer DIDComm and never TSP.
+        #[cfg(feature = "tsp")]
+        DidCommOnly,
     }
 
     /// The VTA's signed response document to `request`.
@@ -914,7 +1034,8 @@ mod tests {
             "secrets": [{
                 "keyId": "did:example:operating#key-0",
                 "keyType": "ed25519",
-                "privateKeyMultibase": "z3u2en7t5LR2WtQH5PfsRMXbK4FiTKX1V4e6zqcFxqvNVoE7",
+                // A fresh key each time: no key-shaped literal in the source.
+                "privateKeyMultibase": vta_sdk::did_key::generate_did_key().unwrap().1,
             }],
         });
         let mut resp = req.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
@@ -1011,7 +1132,7 @@ mod tests {
                 }
                 // TSP.
                 #[cfg(feature = "tsp")]
-                {
+                if answer != Answer::DidCommOnly {
                     use affinidi_tsp::MessageType;
                     use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
                     let raw = BASE64_URL_SAFE_NO_PAD.decode(body.trim()).unwrap();
@@ -1116,13 +1237,13 @@ mod tests {
     }
 
     async fn run(transport: LoopbackTransport, answer: Answer, timeout: Duration) -> Run {
-        run_n(transport, answer, timeout, 1).await
+        run_n(&[transport], answer, timeout, 1).await
     }
 
     /// `fetches` refreshes in a row against one store and one VTA, as a
     /// mediator does across ticks (and, the store being durable, restarts).
     async fn run_n(
-        transport: LoopbackTransport,
+        transports: &[LoopbackTransport],
         answer: Answer,
         timeout: Duration,
         fetches: usize,
@@ -1158,7 +1279,7 @@ mod tests {
                 mediator_did: MEDIATOR_DID,
                 timeout,
             }
-            .fetch_context_secrets(&credential(&client, &vta), "mediator", transport)
+            .fetch_over(&credential(&client, &vta), "mediator", transports)
             .await;
         }
         mock.abort();
@@ -1256,7 +1377,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_tsp_relationship_is_not_invited_again() {
         let run = run_n(
-            LoopbackTransport::Tsp,
+            &[LoopbackTransport::Tsp],
             Answer::Faithfully,
             Duration::from_secs(10),
             2,
@@ -1344,6 +1465,118 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(LoopbackError::Unavailable(_))));
+    }
+
+    #[cfg(all(feature = "didcomm", feature = "tsp"))]
+    #[tokio::test]
+    async fn a_classical_vta_is_reached_over_didcomm_when_tsp_gets_no_answer() {
+        let run = run_n(
+            &[LoopbackTransport::Tsp, LoopbackTransport::DidComm],
+            Answer::DidCommOnly,
+            Duration::from_secs(1),
+            1,
+        )
+        .await;
+        assert_fetched(&run);
+    }
+
+    /// A VTA that opts in to hybrid post-quantum DIDComm: X25519 plus
+    /// ML-KEM-768 in `keyAgreement` and the `pq-hybrid` accept profile.
+    #[cfg(all(feature = "didcomm", feature = "post-quantum"))]
+    fn post_quantum_vta() -> (String, Value) {
+        use affinidi_secrets_resolver::secrets::Secret;
+        let did = "did:example:pq-vta".to_string();
+        let x = Secret::generate_x25519(Some(&format!("{did}#key-1")), None).unwrap();
+        let pq = Secret::generate_ml_kem_768(Some(&format!("{did}#key-2")), None);
+        let vm = |s: &Secret| {
+            json!({
+                "id": s.id, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": s.get_public_keymultibase().unwrap(),
+            })
+        };
+        let doc = json!({
+            "id": did,
+            "verificationMethod": [vm(&x), vm(&pq)],
+            "keyAgreement": [x.id, pq.id],
+            "service": [{
+                "id": format!("{did}#didcomm"),
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": {
+                    "uri": MEDIATOR_DID,
+                    "accept": ["didcomm/v2;env=pq-hybrid", "didcomm/v2"],
+                },
+            }],
+        });
+        (did, doc)
+    }
+
+    /// The loopback against [`post_quantum_vta`] over `transports`: its
+    /// outcome and what reached the VTA's queue.
+    #[cfg(all(feature = "didcomm", feature = "post-quantum"))]
+    async fn against_a_post_quantum_vta(
+        transports: &[LoopbackTransport],
+    ) -> (
+        Result<DidSecretsBundle, LoopbackError>,
+        Vec<(String, String)>,
+    ) {
+        let client = party();
+        let (vta_did, doc) = post_quantum_vta();
+        let mut resolver = resolver().await;
+        resolver.add_example_did(&doc.to_string()).unwrap();
+        let mailbox = MemMailbox {
+            store: Arc::new(crate::store::MemoryStore::new()),
+            accounts: [client.did.clone(), vta_did.clone()].into(),
+        };
+        let credential = CredentialBundle {
+            did: client.did.clone(),
+            private_key_multibase: client.seed.clone(),
+            vta_did: vta_did.clone(),
+            vta_url: None,
+        };
+        let result = Loopback {
+            mailbox: &mailbox,
+            did_resolver: &resolver,
+            mediator_did: MEDIATOR_DID,
+            timeout: Duration::from_secs(1),
+        }
+        .fetch_over(&credential, "mediator", transports)
+        .await;
+        let queued = mailbox.arrivals(&vta_did, 0).await.unwrap();
+        (result, queued)
+    }
+
+    #[cfg(all(feature = "didcomm", feature = "post-quantum", feature = "tsp"))]
+    #[tokio::test]
+    async fn didcomm_named_for_a_post_quantum_vta_is_refused_not_downgraded() {
+        let (result, queued) =
+            against_a_post_quantum_vta(&[LoopbackTransport::DidComm, LoopbackTransport::Tsp]).await;
+        match result {
+            Err(LoopbackError::Failed(reason)) => {
+                assert!(reason.contains("post-quantum key"), "{reason}");
+                assert!(reason.contains("vta_loopback_transport"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {:?}", other.err()),
+        }
+        assert!(queued.is_empty(), "nothing was sent to the VTA");
+    }
+
+    #[cfg(all(feature = "didcomm", feature = "post-quantum", feature = "tsp"))]
+    #[tokio::test]
+    async fn a_failed_tsp_leg_to_a_post_quantum_vta_does_not_fall_back_to_didcomm() {
+        let (result, queued) =
+            against_a_post_quantum_vta(&[LoopbackTransport::Tsp, LoopbackTransport::DidComm]).await;
+        match result {
+            Err(LoopbackError::Failed(reason)) => {
+                assert!(reason.contains("not retried over DIDComm"), "{reason}")
+            }
+            other => panic!("expected the TSP failure, got {:?}", other.err()),
+        }
+        assert!(
+            queued
+                .iter()
+                .all(|(_, body)| !body.trim_start().starts_with('{')),
+            "no DIDComm message reached the VTA"
+        );
     }
 
     #[cfg(feature = "didcomm")]

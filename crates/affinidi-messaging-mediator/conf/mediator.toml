@@ -91,7 +91,10 @@ mediator_did = ""
 ### request in the VTA's queue directly instead of dialling this mediator. If
 ### the VTA advertises both DIDComm and TSP through this mediator, this picks
 ### one: "tsp" (default; sealed to the VTA's published key, hybrid ML-KEM when
-### it has one) or "didcomm".
+### it has one) or "didcomm". The other is tried when the first gets no answer.
+### The refresh never downgrades: when the VTA publishes a post-quantum key the
+### DIDComm leg (classical from the did:key credential) is not used, as a
+### fallback or when named here; naming "didcomm" then fails the refresh.
 # vta_loopback_transport = "tsp"
 ### ****************************************************************************************************************************
 ### Server configuration

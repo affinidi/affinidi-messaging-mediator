@@ -32,6 +32,13 @@
   seals to the VTA's published key, the hybrid ML-KEM one when it has one;
   DIDComm from a `did:key` credential is classical. Env:
   `MEDIATOR_SECRETS_VTA_LOOPBACK_TRANSPORT`.
+- The loopback never downgrades. When the VTA publishes a post-quantum key
+  (an ML-KEM key with the DIDComm `pq-hybrid` profile, or a hybrid TSP key)
+  and the DIDComm leg would be classical, that leg is not used: not as the
+  fallback after a failed TSP exchange, and not when `didcomm` is named here,
+  which then fails the refresh with "the VTA publishes a post-quantum key; the
+  DIDComm loopback would be classical; use tsp". A classical VTA is reached
+  over either transport as before.
 
 ### Added — `AuxiliaryStore::tsp_relationship_{get,put,remove}`
 
