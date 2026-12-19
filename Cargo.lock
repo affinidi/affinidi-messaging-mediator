@@ -926,6 +926,7 @@ dependencies = [
  "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
  "affinidi-tdk-common",
+ "affinidi-tsp",
  "clap",
  "rustls",
  "serde",
@@ -8395,6 +8396,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "trust-tasks-tsp"
+version = "0.50.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "048e3d54221603bdc2c774b6d59ba4cb59dcd9f038d7fcf394fde18434adaab8"
+dependencies = [
+ "affinidi-tsp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "trust-tasks-rs",
+]
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8759,9 +8773,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vta-sdk"
-version = "0.115.0"
+version = "0.116.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "696fcff99b39022a4dd9b292dc4167917824e90f7586086e25418cc72e7a9a01"
+checksum = "7904c44d517c2f6ab297f0805131f0fb20d2002ab2f20e741ae09da3ab3acd49"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -8771,6 +8785,7 @@ dependencies = [
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",
+ "affinidi-messaging-sdk",
  "affinidi-openid4vci",
  "affinidi-openid4vp",
  "affinidi-secrets-resolver",
@@ -8796,10 +8811,12 @@ dependencies = [
  "tokio",
  "tracing",
  "trust-tasks-rs",
+ "trust-tasks-tsp",
  "url",
  "uuid",
  "vta-signing",
  "vti-specs",
+ "vti-specs-rooms",
  "zeroize",
 ]
 
@@ -8822,9 +8839,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.34.0"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a563fd8703e364da8d2d044b6cd6b94b425679159d8186cfc9ed82fae450e91d"
+checksum = "c20d7bb6ad2b88e2d0b85a9f7f8d82a5470d0c449aa8487964ee943f92df6a00"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -8857,9 +8874,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-rooms"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20053f2e733bbe4286f18892d27e23bf9aa84dc9b194d8653d6cd0003fcda746"
+checksum = "98d44cfd962d9261f8bbf92124b106bdadce2aad92e2011d44aa405b997e4328"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -8877,9 +8894,9 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b756aa3e977cdab23baaf37ff36e3cba0efaba7f0f1049a3f5043528d578d321"
+checksum = "e9651cb8a4a675a7da2aaa0f3ad24ff35ac4b26fcebb4a4cdbf889dab0744e4c"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",

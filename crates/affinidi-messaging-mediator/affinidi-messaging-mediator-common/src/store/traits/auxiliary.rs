@@ -1,7 +1,7 @@
 //! The [`AuxiliaryStore`] capability of a storage backend.
 
 use crate::errors::MediatorError;
-use crate::store::TrustTaskClaim;
+use crate::store::{TrustTaskClaim, TspRelationshipRecord};
 use async_trait::async_trait;
 use std::collections::HashMap;
 
@@ -100,6 +100,32 @@ pub trait AuxiliaryStore: Send + Sync + std::fmt::Debug {
     /// The wake record [`Self::wake_handle_set`] stored for `did_hash`, if
     /// any.
     async fn wake_handle_get(&self, did_hash: &str) -> Result<Option<String>, MediatorError>;
+
+    /// The TSP relationship from `our_vid` (one of this mediator's own local
+    /// identities) to `their_vid`, as [`Self::tsp_relationship_put`] stored it.
+    async fn tsp_relationship_get(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<Option<TspRelationshipRecord>, MediatorError>;
+
+    /// Record the TSP relationship from `our_vid` to `their_vid`, replacing any
+    /// earlier record of it. A store that cannot keep it must return an error:
+    /// the caller would otherwise invite again after every restart.
+    async fn tsp_relationship_put(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+        record: &TspRelationshipRecord,
+    ) -> Result<(), MediatorError>;
+
+    /// Forget the TSP relationship from `our_vid` to `their_vid`, so the next
+    /// exchange forms it again. Removing an absent record is not an error.
+    async fn tsp_relationship_remove(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<(), MediatorError>;
 
     /// The mediator's stored configuration overrides, as a JSON object of
     /// `key → value` (keys like `limits.queued_send_messages_hard`), or `None`

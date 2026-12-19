@@ -78,6 +78,11 @@ pub struct VtaRefresher {
     /// mediator each tick to detect the self-mediated topology — see
     /// `Self::tick_config`.
     pub mediator_did: String,
+    /// With a VTA that advertises both DIDComm and TSP through this mediator,
+    /// whether the loopback refresh uses TSP (`[secrets]
+    /// vta_loopback_transport`). TSP by default: it seals to the VTA's
+    /// published key, the hybrid ML-KEM one when there is one.
+    pub loopback_prefers_tsp: bool,
 }
 
 impl VtaRefresher {
@@ -99,7 +104,15 @@ impl VtaRefresher {
             // [`Self::with_mediator_did`]; `new` keeps its original signature so
             // this stays a non-breaking addition.
             mediator_did: String::new(),
+            loopback_prefers_tsp: true,
         }
+    }
+
+    /// Whether the loopback refresh prefers TSP (the default) when the VTA
+    /// offers both DIDComm and TSP through this mediator.
+    pub fn with_loopback_prefers_tsp(mut self, prefers_tsp: bool) -> Self {
+        self.loopback_prefers_tsp = prefers_tsp;
+        self
     }
 
     /// Tell the refresher this mediator's own DID, enabling the self-mediation
@@ -152,8 +165,69 @@ impl VtaRefresher {
         }
     }
 
-    /// Run the refresh loop until `shutdown_token` is cancelled.
+    /// Run the refresh loop until `shutdown_token` is cancelled, without the
+    /// loopback refresh: a self-mediated VTA is refreshed over REST.
     pub async fn run(self, shutdown_token: CancellationToken) {
+        self.run_inner(shutdown_token, None).await
+    }
+
+    /// [`Self::run`] with the running mediator's state, which enables the
+    /// loopback refresh (`tasks::vta_loopback`): when the VTA is a local account
+    /// routed through this mediator, the request is placed in its queue and the
+    /// reply read from the credential's queue, with no socket and no REST.
+    pub(crate) async fn run_with_state(
+        self,
+        shutdown_token: CancellationToken,
+        state: crate::SharedData,
+    ) {
+        self.run_inner(shutdown_token, Some(state)).await
+    }
+
+    /// The loopback refresh for this tick: `None` when it does not apply, and
+    /// the tick takes the ordinary path.
+    async fn loopback_tick(
+        &self,
+        state: &crate::SharedData,
+    ) -> Option<Result<vta_sdk::did_secrets::DidSecretsBundle, String>> {
+        use crate::tasks::vta_loopback::{
+            Loopback, LoopbackError, REPLY_TIMEOUT, StoreMailbox, choose_transports,
+        };
+        if self.mediator_did.is_empty() {
+            return None;
+        }
+        let credential = &self.service_config.auth.credential;
+        let document = match state.did_resolver.resolve(&credential.vta_did).await {
+            Ok(r) => serde_json::to_value(&r.doc).ok()?,
+            Err(e) => {
+                debug!("VTA loopback: the VTA DID did not resolve ({e}); ordinary refresh");
+                return None;
+            }
+        };
+        let transports =
+            choose_transports(&document, &self.mediator_did, self.loopback_prefers_tsp);
+        if transports.is_empty() {
+            return None;
+        }
+        let loopback = Loopback {
+            mailbox: &StoreMailbox { state },
+            did_resolver: &state.did_resolver,
+            mediator_did: &self.mediator_did,
+            timeout: REPLY_TIMEOUT,
+        };
+        match loopback
+            .fetch_over(credential, &self.service_config.context.id, &transports)
+            .await
+        {
+            Ok(bundle) => Some(Ok(bundle)),
+            Err(LoopbackError::Unavailable(why)) => {
+                debug!("VTA loopback does not apply ({why}); ordinary refresh");
+                None
+            }
+            Err(e) => Some(Err(e.to_string())),
+        }
+    }
+
+    async fn run_inner(self, shutdown_token: CancellationToken, state: Option<crate::SharedData>) {
         info!(
             interval_secs = self.interval.as_secs(),
             cache_ttl_secs = self.cache_ttl_secs,
@@ -173,6 +247,14 @@ impl VtaRefresher {
             }
 
             let started = Instant::now();
+            if let Some(state) = &state
+                && let Some(outcome) = self.loopback_tick(state).await
+            {
+                metrics::histogram!(names::VTA_REFRESH_DURATION_SECONDS)
+                    .record(started.elapsed().as_secs_f64());
+                self.finish_loopback(&cache, outcome).await;
+                continue;
+            }
             let tick_config = self.tick_config().await;
             let outcome = integration::startup_with_reason(&tick_config, &cache).await;
             metrics::histogram!(names::VTA_REFRESH_DURATION_SECONDS)
@@ -240,6 +322,46 @@ impl VtaRefresher {
                         "VTA refresh failed; will retry on next interval"
                     );
                 }
+            }
+        }
+    }
+}
+
+impl VtaRefresher {
+    /// Record a loopback refresh's outcome as the ordinary path records its
+    /// own: cache and install a fresh bundle, or count a failure and keep
+    /// running on the secrets already installed.
+    async fn finish_loopback(
+        &self,
+        cache: &MediatorSecretCache,
+        outcome: Result<vta_sdk::did_secrets::DidSecretsBundle, String>,
+    ) {
+        use vta_sdk::integration::SecretCache;
+        match outcome {
+            Ok(bundle) => {
+                metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "vta").increment(1);
+                if let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                    metrics::gauge!(names::VTA_LAST_SUCCESS_TIMESTAMP_SECONDS)
+                        .set(since_epoch.as_secs_f64());
+                }
+                if let Err(err) = cache.store(&bundle).await {
+                    warn!("VTA refresh (loopback): could not write the cache: {err}");
+                }
+                debug!(
+                    secrets = bundle.secrets.len(),
+                    "VTA refresh OK over the loopback — refreshed cache and runtime secrets"
+                );
+                if let Err(err) = install_secrets(&bundle.secrets, &self.secrets_resolver).await {
+                    warn!("VTA refresh: failed to install secrets: {err}");
+                }
+            }
+            Err(err) => {
+                metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
+                warn!(
+                    context = %self.service_config.context.id,
+                    error = %err,
+                    "VTA refresh failed; will retry on next interval"
+                );
             }
         }
     }

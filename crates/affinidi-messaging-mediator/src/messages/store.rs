@@ -101,6 +101,31 @@ pub(crate) async fn store_system_message(
     .await
 }
 
+/// Store a message the mediator carries for one of its own local identities
+/// (the VTA loopback refresh, `tasks::vta_loopback`): attributed to
+/// `from_did_hash`, the identity that packed it, rather than to the mediator,
+/// and through the same path as every other store, so a live connection of the
+/// recipient is notified. Returns the stored message's id.
+#[cfg(feature = "vta")]
+pub(crate) async fn store_loopback_message(
+    state: &SharedData,
+    data: &str,
+    to_did_hash: &str,
+    from_did_hash: &str,
+    expiry: u64,
+) -> Result<String, MediatorError> {
+    _store_message(
+        state,
+        "vta-loopback",
+        false,
+        data,
+        to_did_hash,
+        Some(from_did_hash),
+        expiry,
+    )
+    .await
+}
+
 /// Act on what a DIDComm handler produced (see [`ProcessMessageResponse`]):
 /// store a reply in its recipients' inboxes, pack an ephemeral reply for the
 /// caller, or report a forward. `metadata` is the request's unpack metadata,

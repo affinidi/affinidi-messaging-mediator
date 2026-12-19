@@ -44,8 +44,8 @@ use affinidi_messaging_mediator_common::{
         ForwardQueueClaimPage, ForwardQueueEntry, InboxStatusReply, MessageMetaData, MessageScope,
         MetadataStats, OUTBOX_RECEIPT_TTL, OnExpired, OutboxReceipt, PubSubRecord, RefreshRotation,
         RemovedCopy, SentMessageState, Session, SessionState, SessionSweepReport, StatCounter,
-        StoreHealth, StoredMessageRef, StreamingClientState, TrustTaskClaim, acknowledged_until,
-        ops, prelude::*,
+        StoreHealth, StoredMessageRef, StreamingClientState, TrustTaskClaim, TspRelationshipRecord,
+        acknowledged_until, ops, prelude::*, tsp_relationship_key,
     },
     types::audit::{AUDIT_LOG_MAX_ENTRIES, AuditLogEntry, MediatorAuditLogList},
 };
@@ -307,6 +307,8 @@ struct MemoryState {
     scid_sources: HashMap<String, String>,
     /// account hash → serialised wake record (`messaging/wake/set`).
     wake_handles: HashMap<String, String>,
+    /// `tsp_relationship_key` → the record.
+    tsp_relationships: HashMap<String, TspRelationshipRecord>,
 
     // ─── Forward queue ──────────────────────────────────────────────
     forward_queue: BTreeMap<StreamId, ForwardQueueEntry>,
@@ -2666,6 +2668,47 @@ impl AuxiliaryStore for MemoryStore {
 
     async fn wake_handle_get(&self, did_hash: &str) -> Result<Option<String>, MediatorError> {
         Ok(self.state.lock().await.wake_handles.get(did_hash).cloned())
+    }
+
+    async fn tsp_relationship_get(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<Option<TspRelationshipRecord>, MediatorError> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .tsp_relationships
+            .get(&tsp_relationship_key(our_vid, their_vid))
+            .cloned())
+    }
+
+    async fn tsp_relationship_put(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+        record: &TspRelationshipRecord,
+    ) -> Result<(), MediatorError> {
+        self.state
+            .lock()
+            .await
+            .tsp_relationships
+            .insert(tsp_relationship_key(our_vid, their_vid), record.clone());
+        Ok(())
+    }
+
+    async fn tsp_relationship_remove(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<(), MediatorError> {
+        self.state
+            .lock()
+            .await
+            .tsp_relationships
+            .remove(&tsp_relationship_key(our_vid, their_vid));
+        Ok(())
     }
 
     async fn oob_discovery_store(

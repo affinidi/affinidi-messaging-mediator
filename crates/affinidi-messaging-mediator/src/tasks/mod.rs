@@ -14,6 +14,9 @@ pub mod supervisor;
 /// report) for the backend-agnostic `ForwardingProcessor`. Requires `didcomm`.
 #[cfg(feature = "didcomm")]
 pub mod system_packer;
+/// The VTA refresh for a VTA that is a local account of this mediator. Requires `vta`.
+#[cfg(feature = "vta")]
+pub(crate) mod vta_loopback;
 /// Periodic refresh of VTA-supplied operating secrets. Requires `vta`.
 #[cfg(feature = "vta")]
 pub mod vta_refresh;

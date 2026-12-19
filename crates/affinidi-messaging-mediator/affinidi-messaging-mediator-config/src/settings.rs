@@ -113,6 +113,17 @@ pub fn secrets_cache_ttl_or_default(raw: Option<&str>) -> Result<u64, ConfigErro
     Ok(secrets_cache_ttl(raw)?.unwrap_or(defaults::secrets::CACHE_TTL_SECS))
 }
 
+/// `[secrets] vta_loopback_transport`: `"tsp"` (the default when unset) or
+/// `"didcomm"`. Returns whether TSP is preferred.
+pub fn vta_loopback_prefers_tsp(raw: Option<&str>) -> Result<bool, ConfigError> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(true),
+        Some(v) => {
+            Ok(values::one_of("secrets.vta_loopback_transport", v, &["didcomm", "tsp"])? == "tsp")
+        }
+    }
+}
+
 /// `[storage]`: a backend this mediator knows, a data directory for Fjall, and
 /// readable Fjall tuning.
 pub fn storage(storage: &StorageConfig) -> Result<(), ConfigError> {
@@ -149,6 +160,15 @@ pub fn storage(storage: &StorageConfig) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vta_loopback_transport_is_tsp_unless_didcomm_is_named() {
+        assert!(vta_loopback_prefers_tsp(None).unwrap());
+        assert!(vta_loopback_prefers_tsp(Some("  ")).unwrap());
+        assert!(!vta_loopback_prefers_tsp(Some("didcomm")).unwrap());
+        assert!(vta_loopback_prefers_tsp(Some("TSP")).unwrap());
+        assert!(vta_loopback_prefers_tsp(Some("rest")).is_err());
+    }
 
     #[test]
     fn the_default_resolver_timeout_is_in_milliseconds() {

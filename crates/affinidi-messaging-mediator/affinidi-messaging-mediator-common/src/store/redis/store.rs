@@ -51,7 +51,7 @@ use crate::{
         AccessListUpdate, AccessListUpdateOutcome, AccountUpdate, DeletionAuthority, ExpiryReport,
         ForwardQueueClaimPage, ForwardQueueEntry, InboxStatusReply, MessageMetaData, MetadataStats,
         PubSubRecord, RefreshRotation, Session, SessionSweepReport, StatCounter, StoreHealth,
-        StreamingClientState, TrustTaskClaim,
+        StreamingClientState, TrustTaskClaim, TspRelationshipRecord, tsp_relationship_key,
     },
 };
 use async_trait::async_trait;
@@ -71,6 +71,8 @@ const CONFIG_OVERRIDES_KEY: &str = "MEDIATOR_CONFIG_OVERRIDES";
 /// The hash holding each account's wake record (`messaging/wake/set`), keyed
 /// by DID hash. One key, so it is slot-safe in cluster mode.
 const WAKE_HANDLES_KEY: &str = "WAKE_HANDLES";
+/// Hash of `tsp_relationship_key` → [`TspRelationshipRecord`] (JSON).
+const TSP_RELATIONSHIPS_KEY: &str = "TSP_RELATIONSHIPS";
 /// The hash of account hash → DID kept in `security.did_privacy_mode =
 /// "permissive"`. One key, so it is slot-safe in cluster mode.
 const DID_RECORDS_KEY: &str = "DID_RECORDS";
@@ -2777,6 +2779,88 @@ impl AuxiliaryStore for RedisStore {
                     "NA".into(),
                     &e,
                     format!("wake_handle_get: {e}"),
+                )
+            })
+    }
+
+    async fn tsp_relationship_get(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<Option<TspRelationshipRecord>, MediatorError> {
+        let mut conn = self.get_connection().await?;
+        let value: Option<String> = redis::cmd("HGET")
+            .arg(TSP_RELATIONSHIPS_KEY)
+            .arg(tsp_relationship_key(our_vid, their_vid))
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("tsp_relationship_get: {e}"),
+                )
+            })?;
+        value
+            .map(|v| serde_json::from_str(&v))
+            .transpose()
+            .map_err(|e| {
+                MediatorError::DatabaseError(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    format!("tsp_relationship_get: undecodable record: {e}"),
+                )
+            })
+    }
+
+    async fn tsp_relationship_put(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+        record: &TspRelationshipRecord,
+    ) -> Result<(), MediatorError> {
+        let value = serde_json::to_string(record).map_err(|e| {
+            MediatorError::DatabaseError(
+                error_codes::DB_OPERATION_ERROR,
+                "NA".into(),
+                format!("tsp_relationship_put: {e}"),
+            )
+        })?;
+        let mut conn = self.get_connection().await?;
+        redis::cmd("HSET")
+            .arg(TSP_RELATIONSHIPS_KEY)
+            .arg(tsp_relationship_key(our_vid, their_vid))
+            .arg(value)
+            .exec_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("tsp_relationship_put: {e}"),
+                )
+            })
+    }
+
+    async fn tsp_relationship_remove(
+        &self,
+        our_vid: &str,
+        their_vid: &str,
+    ) -> Result<(), MediatorError> {
+        let mut conn = self.get_connection().await?;
+        redis::cmd("HDEL")
+            .arg(TSP_RELATIONSHIPS_KEY)
+            .arg(tsp_relationship_key(our_vid, their_vid))
+            .exec_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("tsp_relationship_remove: {e}"),
                 )
             })
     }

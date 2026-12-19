@@ -75,7 +75,7 @@ trust-tasks-rs = { version = "0.48.0", default-features = false }
 # trust-tasks-rs copy in. Keep vta-sdk on a release that matches the SDK and
 # trust-tasks-rs lines above. scripts/check-workspace-duplicates.sh fails if it
 # drifts.
-vta-sdk = "0.115"
+vta-sdk = "0.116"
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────
 aws-config = "1.13"
