@@ -28,7 +28,7 @@
 //!
 //! An operator who needs the pseudonym of a known DID computes the same HMAC
 //! with the stored key (see `docs/logging.md` in the mediator crate), or calls
-//! [`LogKey::pseudonym_of_did`].
+//! [`LogKey::pseudonym_of_did`](crate::log_pseudonym::LogKey::pseudonym_of_did).
 //!
 //! [`did_identity::did_hash`]: crate::did_identity::did_hash
 

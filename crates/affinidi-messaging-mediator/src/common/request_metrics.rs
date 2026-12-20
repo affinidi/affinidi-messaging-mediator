@@ -11,9 +11,9 @@
 //!   repeated in the event. This is the mediator's only access log.
 //!
 //! **Level:** a routine success on a high-volume message route
-//! ([`QUIET_ROUTES`]) is DEBUG; so is a 503 carrying `Retry-After`, a pacing
+//! (`QUIET_ROUTES`) is DEBUG; so is a 503 carrying `Retry-After`, a pacing
 //! refusal its gate already logs (rate-limited) itself. Everything else, and
-//! any request slower than [`SLOW_REQUEST`], is INFO.
+//! any request slower than `SLOW_REQUEST`, is INFO.
 //!
 //! **Cancellation:** a request whose client goes away before the response is
 //! ready has its future dropped mid-flight. The accounting lives in a drop
