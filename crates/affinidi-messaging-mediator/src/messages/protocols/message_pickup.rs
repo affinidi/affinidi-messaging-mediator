@@ -135,7 +135,9 @@ pub(crate) async fn status_request(
         } else {
             (session.did.clone(), session.did_hash.clone())
         };
-        info!(
+        // DEBUG: clients poll their status every ~30 s, and a line per poll
+        // was the largest share of an idle mediator's log.
+        debug!(
             event = "pickup.status_request",
             from = %super::sender_for_log(msg),
             recipient = %crate::log_events::hash_log(&recipient_did_hash),

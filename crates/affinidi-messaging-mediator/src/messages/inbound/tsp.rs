@@ -751,7 +751,11 @@ pub(super) async fn deliver_opaque(
         false,
     )
     .await?;
-    tracing::debug!(%to_vid, ?sender, "TSP/bridged message stored for local recipient");
+    tracing::debug!(
+        to = %crate::log_events::did_log(to_vid),
+        sender = %sender.for_log(),
+        "TSP/bridged message stored for local recipient"
+    );
     let mut stored = affinidi_messaging_sdk::messages::sending::InboundMessageList::default();
     stored.messages.push((to_vid.to_string(), msg_id));
     Ok(InboundMessageResponse::Stored(stored))

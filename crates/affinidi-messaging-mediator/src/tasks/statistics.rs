@@ -240,13 +240,23 @@ fn oldest_age_gauge(stats: &FolderStats) -> f64 {
     }
 }
 
+/// The log pseudonym of the account holding `stats`' oldest message, never
+/// its DID hash (which anyone holding the DID can compute).
+fn oldest_did(stats: &FolderStats) -> Option<String> {
+    stats
+        .oldest
+        .as_ref()
+        .map(|o| affinidi_messaging_mediator_common::log_pseudonym::hash_pseudonym(&o.did_hash))
+}
+
 /// Log the survey alongside the `UpdateStats` events, so a deployment without
 /// a Prometheus scrape still gets the numbers.
 ///
-/// The oldest queue's DID hash is logged but never used as a metric label:
-/// there is one label value per DID, which is exactly the unbounded
-/// cardinality that makes a Prometheus server fall over. The log line is where
-/// an operator learns *which* queue is stuck; the gauge only says that one is.
+/// The oldest queue's DID is logged (as its pseudonym, [`oldest_did`]) but
+/// never used as a metric label: there is one label value per DID, which is
+/// exactly the unbounded cardinality that makes a Prometheus server fall
+/// over. The log line is where an operator learns *which* queue is stuck; the
+/// gauge only says that one is.
 fn log_survey(survey: &QueueSurvey, tags: &HashMap<String, String>) {
     if survey.truncated {
         warn!(
@@ -266,14 +276,14 @@ fn log_survey(survey: &QueueSurvey, tags: &HashMap<String, String>) {
         inbox_bytes = survey.inbox.bytes,
         inbox_max_saturation = survey.inbox.max_saturation,
         inbox_oldest_age_secs = survey.inbox.oldest.as_ref().map(|o| o.age_secs),
-        inbox_oldest_did_hash = survey.inbox.oldest.as_ref().map(|o| o.did_hash.as_str()),
+        inbox_oldest_did = oldest_did(&survey.inbox),
         inbox_delivered_unacked = survey.inbox.delivered_unacked,
         inbox_sampled = survey.inbox.sampled,
         outbox_messages = survey.outbox.messages,
         outbox_bytes = survey.outbox.bytes,
         outbox_max_saturation = survey.outbox.max_saturation,
         outbox_oldest_age_secs = survey.outbox.oldest.as_ref().map(|o| o.age_secs),
-        outbox_oldest_did_hash = survey.outbox.oldest.as_ref().map(|o| o.did_hash.as_str()),
+        outbox_oldest_did = oldest_did(&survey.outbox),
         outbox_delivered_unacked = survey.outbox.delivered_unacked,
         outbox_sampled = survey.outbox.sampled,
     );
@@ -283,6 +293,31 @@ fn log_survey(survey: &QueueSurvey, tags: &HashMap<String, String>) {
 mod tests {
     use super::*;
     use crate::tasks::queue_survey::QueueAge;
+
+    /// The survey line names the oldest queue by pseudonym, not DID hash.
+    #[test]
+    fn the_oldest_queue_is_logged_as_a_pseudonym() {
+        assert_eq!(oldest_did(&FolderStats::default()), None);
+        let hash = affinidi_messaging_mediator_common::did_identity::did_hash("did:example:old");
+        let stats = FolderStats {
+            messages: 1,
+            oldest: Some(QueueAge {
+                did_hash: hash.clone(),
+                age_secs: 7,
+            }),
+            ..Default::default()
+        };
+        let shown = oldest_did(&stats).expect("an oldest queue");
+        assert_eq!(
+            shown,
+            affinidi_messaging_mediator_common::log_pseudonym::hash_pseudonym(&hash)
+        );
+        assert_eq!(
+            shown.len(),
+            affinidi_messaging_mediator_common::log_pseudonym::PSEUDONYM_LEN
+        );
+        assert!(!hash.contains(&shown), "a pseudonym, not a hash prefix");
+    }
 
     /// An unknown age must not read as an empty, healthy fleet (#144).
     #[test]

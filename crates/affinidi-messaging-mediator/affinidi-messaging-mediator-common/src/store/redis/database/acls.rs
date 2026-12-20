@@ -84,8 +84,11 @@ impl Database {
                     |e| {
                         MediatorError::InternalError(
                             error_codes::ACL_PARSE_ERROR,
-                            did_hash.into(),
-                            e.to_string(),
+                            "NA".into(),
+                            format!(
+                                "ACL of DID {} is unreadable: {e}",
+                                crate::log_pseudonym::hash_pseudonym(did_hash)
+                            ),
                         )
                     },
                 )?))
@@ -283,7 +286,7 @@ impl Database {
         let _span = span!(
             Level::DEBUG,
             "access_list_list",
-            did_hash = did_hash,
+            did = %crate::log_pseudonym::of_hash(did_hash),
             cursor = cursor
         );
 
@@ -333,7 +336,7 @@ impl Database {
         let _span = span!(
             Level::DEBUG,
             "access_list_add",
-            did_hash = did_hash,
+            did = %crate::log_pseudonym::of_hash(did_hash),
             add_count = hashes.len()
         );
 
@@ -394,7 +397,7 @@ impl Database {
         let _span = span!(
             Level::DEBUG,
             "access_list_remove",
-            did_hash = did_hash,
+            did = %crate::log_pseudonym::of_hash(did_hash),
             remove_count = hashes.len()
         );
 
@@ -427,7 +430,7 @@ impl Database {
     ///
     /// - Returns success (nothing) or Error
     pub(crate) async fn access_list_clear(&self, did_hash: &str) -> Result<(), MediatorError> {
-        let _span = span!(Level::DEBUG, "access_list_clear", did_hash = did_hash,);
+        let _span = span!(Level::DEBUG, "access_list_clear", did = %crate::log_pseudonym::of_hash(did_hash),);
 
         async move {
             debug!("Clearing Access List");
@@ -463,7 +466,7 @@ impl Database {
         let _span = span!(
             Level::DEBUG,
             "access_list_get",
-            did_hash = did_hash,
+            did = %crate::log_pseudonym::of_hash(did_hash),
             get_count = hashes.len()
         );
 

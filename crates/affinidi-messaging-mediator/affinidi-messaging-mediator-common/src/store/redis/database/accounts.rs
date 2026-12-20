@@ -126,7 +126,8 @@ impl Database {
         queue_limit: Option<u32>,
         require_pq: bool,
     ) -> Result<Option<Account>, MediatorError> {
-        let _span = span!(Level::DEBUG, "add_account", "did_hash" = did_hash,);
+        let _span =
+            span!(Level::DEBUG, "add_account", did = %crate::log_pseudonym::of_hash(did_hash),);
 
         async move {
             debug!("Adding account to the mediator");
@@ -224,7 +225,8 @@ return 1
         session: &Session,
         did_hash: &str,
     ) -> Result<bool, MediatorError> {
-        let _span = span!(Level::DEBUG, "account_remove", "did_hash" = did_hash,);
+        let _span =
+            span!(Level::DEBUG, "account_remove", did = %crate::log_pseudonym::of_hash(did_hash),);
 
         async move {
             debug!("Removing account from the mediator");
@@ -308,7 +310,10 @@ return 1
                         error_codes::DB_OPERATION_ERROR,
                         "NA".to_string(),
                         &err,
-                        format!("Failed to remove DID ({did_hash}) records. Reason: {err}"),
+                        format!(
+                            "Failed to remove DID ({}) records. Reason: {err}",
+                            crate::log_pseudonym::hash_pseudonym(did_hash)
+                        ),
                     )
                 })?;
 
@@ -419,7 +424,7 @@ return 1
         let _span = span!(
             Level::DEBUG,
             "account_change_queue_limit",
-            "did_hash" = did_hash,
+            did = %crate::log_pseudonym::of_hash(did_hash),
             "send_queue_limit" = send_queue_limit,
             "receive_queue_limit" = receive_queue_limit
         );

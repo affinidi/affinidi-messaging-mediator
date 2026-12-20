@@ -39,7 +39,12 @@ impl RedisStore {
         did: &str,
     ) -> Result<(), MediatorError> {
         let did_hash = crate::did_identity::did_hash(did);
-        let _span = span!(Level::DEBUG, "v1_routing_key_bind", verkey, did_hash);
+        let _span = span!(
+            Level::DEBUG,
+            "v1_routing_key_bind",
+            verkey = %crate::log_pseudonym::of_did(verkey),
+            did = %crate::log_pseudonym::of_hash(&did_hash)
+        );
         async move {
             let mut con = self.get_connection().await?;
 
@@ -284,7 +289,10 @@ impl RedisStore {
                     error_codes::DB_OPERATION_ERROR,
                     "NA".to_string(),
                     &err,
-                    format!("Failed to purge v1 routing keys for ({did_hash}). Reason: {err}"),
+                    format!(
+                        "Failed to purge v1 routing keys for ({}). Reason: {err}",
+                        crate::log_pseudonym::hash_pseudonym(did_hash)
+                    ),
                 )
             })?;
 

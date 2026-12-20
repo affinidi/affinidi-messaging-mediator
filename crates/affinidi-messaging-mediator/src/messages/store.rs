@@ -241,11 +241,7 @@ async fn store_reply(
             StatusCode::INTERNAL_SERVER_ERROR,
         ));
     };
-    debug!(
-        "response to_dids: count({}) vec({:?})",
-        to_dids.len(),
-        to_dids
-    );
+    debug!(recipients = to_dids.len(), "response recipients");
 
     if to_dids.len() > state.limits().to_recipients {
         return Err(MediatorError::problem_with_log(
@@ -315,8 +311,9 @@ async fn store_reply(
         {
             Ok(msg_id) => {
                 debug!(
-                    "message id({}) stored successfully recipient({})",
-                    msg_id, recipient
+                    recipient = %crate::log_events::did_log(recipient),
+                    "message id({}) stored successfully",
+                    msg_id
                 );
                 stored_messages
                     .messages
@@ -506,8 +503,9 @@ pub(crate) async fn store_forwarded_message(
         {
             Ok(msg_id) => {
                 debug!(
-                    "message id({}) stored successfully recipient({})",
-                    msg_id, recipient
+                    recipient = %crate::log_events::did_log(recipient),
+                    "message id({}) stored successfully",
+                    msg_id
                 );
                 crate::monitor::accepted_for_delivery();
             }

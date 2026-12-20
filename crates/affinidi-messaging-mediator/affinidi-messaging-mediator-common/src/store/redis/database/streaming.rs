@@ -288,8 +288,8 @@ impl Database {
             Err(err) => {
                 event!(
                     Level::ERROR,
-                    "check if live_streaming for did_hash({}) failed. Reason: {}",
-                    did_hash,
+                    did = %crate::log_pseudonym::of_hash(did_hash),
+                    "check if live_streaming failed. Reason: {}",
                     err
                 );
                 None
@@ -373,15 +373,16 @@ impl Database {
             Err(err) => {
                 event!(
                     Level::ERROR,
-                    "publish_live_message() for did_hash({}) failed to serialize message. Reason: {}",
-                    did_hash,
+                    did = %crate::log_pseudonym::of_hash(did_hash),
+                    "publish_live_message() failed to serialize message. Reason: {}",
                     err
                 );
                 return Err(MediatorError::DatabaseError(
                     error_codes::DB_PUBSUB_PUBLISH,
                     "NA".into(),
                     format!(
-                        "publish_live_message() for did_hash({did_hash}) failed to serialize message. Reason: {err}"
+                        "publish_live_message() for DID ({}) failed to serialize message. Reason: {err}",
+                        crate::log_pseudonym::hash_pseudonym(did_hash)
                     ),
                 ));
             }
@@ -406,8 +407,8 @@ impl Database {
             Err(err) => {
                 event!(
                     Level::ERROR,
-                    "publish_live_message() for did_hash({}) channel(CHANNEL:{}) failed. Reason: {}",
-                    did_hash,
+                    did = %crate::log_pseudonym::of_hash(did_hash),
+                    "publish_live_message() channel(CHANNEL:{}) failed. Reason: {}",
                     stream_uuid,
                     err
                 );
@@ -416,7 +417,8 @@ impl Database {
                     "NA".into(),
                     &err,
                     format!(
-                        "publish_live_message() for did_hash({did_hash}) channel(CHANNEL:{stream_uuid}) failed. Reason: {err}"
+                        "publish_live_message() for DID ({}) channel(CHANNEL:{stream_uuid}) failed. Reason: {err}",
+                        crate::log_pseudonym::hash_pseudonym(did_hash)
                     ),
                 ))
             }
@@ -446,7 +448,7 @@ impl Database {
                     error_codes::DB_OPERATION_ERROR,
                     "NA".into(),
                     &err,
-                    format!("streaming_release() for did_hash({did_hash}) failed. Reason: {err}"),
+                    format!("streaming_release() for DID ({}) failed. Reason: {err}", crate::log_pseudonym::hash_pseudonym(did_hash)),
                 )
             })?;
         match outcome {
@@ -498,7 +500,10 @@ impl Database {
                     error_codes::DB_OPERATION_ERROR,
                     "NA".into(),
                     &err,
-                    format!("streaming_claim() for did_hash({did_hash}) failed. Reason: {err}"),
+                    format!(
+                        "streaming_claim() for DID ({}) failed. Reason: {err}",
+                        crate::log_pseudonym::hash_pseudonym(did_hash)
+                    ),
                 )
             })?;
         if held == 0 {
@@ -601,7 +606,10 @@ impl Database {
                     error_codes::DB_OPERATION_ERROR,
                     "NA".into(),
                     &err,
-                    format!("streaming_evict() for did_hash({did_hash}) failed. Reason: {err}"),
+                    format!(
+                        "streaming_evict() for DID ({}) failed. Reason: {err}",
+                        crate::log_pseudonym::hash_pseudonym(did_hash)
+                    ),
                 )
             })?;
         Ok(removed == 1)

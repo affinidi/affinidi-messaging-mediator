@@ -523,7 +523,7 @@ async fn mark_noticed(state: &SharedData, grants: &[MuxGrant], told: &HashSet<St
         .await
         {
             // The notice is stored; at worst `recover` sends it again.
-            warn!(member, "mux notice stored but not marked: {e}");
+            warn!(member = %crate::log_events::hash_log(member), "mux notice stored but not marked: {e}");
         }
     }
 }
@@ -772,7 +772,7 @@ pub async fn expiring(state: &SharedData, principal_hash: &str) {
         .await
         {
             // Stored but not marked: the next check may send it again.
-            warn!(member, "grantsExpiring stored but not marked: {e}");
+            warn!(member = %crate::log_events::hash_log(member), "grantsExpiring stored but not marked: {e}");
         }
     }
 }

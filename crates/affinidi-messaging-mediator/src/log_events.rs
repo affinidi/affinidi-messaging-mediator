@@ -89,11 +89,64 @@ pub(crate) fn note_ws_closed() {
 }
 
 /// A session's live delivery changed (`"on"` or `"off"`).
+///
+/// The summary's `live_on` / `live_off` count live delivery entering and
+/// leaving a DID's live slot on this instance, so `live_on - live_off` over a
+/// period is the change in how many slots are live. An explicit turn-on or
+/// turn-off comes here; a live slot that goes away without one (its socket
+/// closed, or another socket or instance took the DID) is
+/// [`note_live_slot_left`].
 pub(crate) fn note_live_transition(state: &str) {
     if state == "on" {
         LIVE_ON.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        test_counts::bump(|c| c.0 += 1);
     } else {
-        LIVE_OFF.fetch_add(1, Ordering::Relaxed);
+        note_live_off();
+    }
+}
+
+/// A DID's live slot was installed already live (a standby entry that
+/// had asked for live delivery took the slot): counted in `live_on`.
+pub(crate) fn note_live_slot_entered() {
+    note_live_transition("on");
+}
+
+/// A live slot went away with live delivery still on: its socket closed, or
+/// another socket or instance took the DID. Counted in `live_off`, so that a
+/// socket closing while live is not left counted as live.
+pub(crate) fn note_live_slot_left() {
+    note_live_off();
+}
+
+fn note_live_off() {
+    LIVE_OFF.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    test_counts::bump(|c| c.1 += 1);
+}
+
+/// Per-thread copies of `live_on` / `live_off` for unit tests: the globals
+/// are shared by every test running in parallel. A `#[tokio::test]` runs on
+/// its own thread, so these see only that test's changes.
+#[cfg(test)]
+pub(crate) mod test_counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn bump(f: impl FnOnce(&mut (u64, u64))) {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            f(&mut v);
+            c.set(v);
+        });
+    }
+
+    /// `(live_on, live_off)` counted on this thread so far.
+    pub(crate) fn live() -> (u64, u64) {
+        COUNTS.with(|c| c.get())
     }
 }
 

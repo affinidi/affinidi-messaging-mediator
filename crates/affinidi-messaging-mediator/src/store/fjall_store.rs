@@ -3071,8 +3071,13 @@ impl AccountStore for FjallStore {
                 serde_json::to_vec(&stats).map_err(|e| {
                     MediatorError::InternalError(
                         error_codes::DB_OPERATION_ERROR,
-                        did_hash.into(),
-                        e.to_string(),
+                        "NA".into(),
+                        format!(
+                            "account stats of DID {} unwritable: {e}",
+                            affinidi_messaging_mediator_common::log_pseudonym::hash_pseudonym(
+                                did_hash
+                            )
+                        ),
                     )
                 })?,
             )

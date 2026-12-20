@@ -335,7 +335,7 @@ impl Database {
         let _span = span!(
             Level::DEBUG,
             "get_message_metadata",
-            recipient = recipient,
+            recipient = %crate::log_pseudonym::of_hash(recipient),
             message_hash = message_hash
         );
         async move {

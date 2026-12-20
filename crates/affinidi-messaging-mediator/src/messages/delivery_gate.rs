@@ -81,6 +81,16 @@ impl<'a> Sender<'a> {
             Sender::Anonymous => None,
         }
     }
+
+    /// The sender as a log line shows it: its DID's pseudonym, never the DID
+    /// (`Debug` shows the DID).
+    pub(crate) fn for_log(self) -> String {
+        match self {
+            Sender::Verified(did) => format!("verified:{}", crate::log_events::did_log(did)),
+            Sender::Claimed(did) => format!("claimed:{}", crate::log_events::did_log(did)),
+            Sender::Anonymous => "anonymous".into(),
+        }
+    }
 }
 
 /// An admitted local delivery.
@@ -294,9 +304,9 @@ pub(crate) fn check_claimed_sender(
             "Sender DID ({}) doesn't match session DID",
             // Nothing claimed: `shown` is "anonymous" or a kid that isn't a DID URL.
             match claimed {
-                Some(did) => did_hash(did),
+                Some(did) => crate::log_events::did_log(did).to_string(),
                 None if shown == "anonymous" => shown.to_string(),
-                None => format!("non-DID kid {}", did_hash(shown)),
+                None => format!("non-DID kid {}", crate::log_events::did_log(shown)),
             }
         ),
     ))
