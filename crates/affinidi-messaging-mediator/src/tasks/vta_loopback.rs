@@ -217,11 +217,8 @@ impl Mailbox for StoreMailbox<'_> {
                 "VTA loopback: created an account for the mediator's VTA credential to receive \
                  the VTA's replies; only the VTA may deliver to it"
             ),
-            ReplyAccount::VtaAdmitted => info!(
-                credential = %client_did,
-                vta_did_hash = %did_hash(vta_did),
-                "VTA loopback: the VTA credential's reply account now admits the VTA"
-            ),
+            // Reported by the loopback as unavailable, with the fix.
+            ReplyAccount::ExistingWithoutVta => {}
             ReplyAccount::Existing => {}
         }
         Ok(outcome)
@@ -373,10 +370,21 @@ impl<M: Mailbox> Loopback<'_, M> {
         // The credential is the mediator's own, so its reply account is made
         // here when missing: a credential that never connected (a new one,
         // after a re-provision) has none.
-        self.mailbox
+        let reply_account = self
+            .mailbox
             .ensure_reply_account(client_did, vta_did)
             .await
             .map_err(|e| failed(format!("the VTA credential's reply account: {e}")))?;
+        if reply_account == ReplyAccount::ExistingWithoutVta {
+            // Never adopted: nothing records that the mediator made it.
+            return Err(LoopbackError::Unavailable(format!(
+                "the mediator's VTA credential ({client_did}) already has an account here whose \
+                 access list does not admit the VTA (DID hash {}), so the VTA's reply could not \
+                 reach it; the mediator does not change an account it did not just create: an \
+                 admin must add the VTA's DID to that account's access list",
+                did_hash(vta_did)
+            )));
+        }
 
         let secrets = credential_secrets(credential).await?;
         let tasks = DetachedTrustTasks::new(ClientIdentity::did_key(

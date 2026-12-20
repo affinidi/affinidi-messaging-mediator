@@ -21,10 +21,12 @@
 //!   queue from the store);
 //! - only an admin may change any of that.
 //!
-//! An account the credential already holds is left exactly as it is, unless it
-//! is one this module created (its ACLs are [`reply_account_acls`]): that one
-//! gets the VTA added to its allowlist when it is missing (a VTA DID that
-//! changed, or a creation cut short before the allowlist was written).
+//! An account the credential already holds is never changed, whoever made it:
+//! the store keeps no record of who created an account, and ACLs that look like
+//! this module's are not proof of it. When such an account does not admit the
+//! VTA (an operator's own account, a VTA whose DID changed, or a creation cut
+//! short before the allowlist was written) the outcome says so, and the caller
+//! warns with the fix: an admin adds the VTA to that account's access list.
 
 use affinidi_messaging_mediator_common::{
     did_identity::did_hash,
@@ -38,11 +40,12 @@ use affinidi_messaging_mediator_common::{
 pub enum ReplyAccount {
     /// The account was created, admitting only the VTA.
     Created,
-    /// An account this module created earlier did not admit the VTA; the VTA
-    /// was added to its allowlist.
-    VtaAdmitted,
-    /// The account exists and was left unchanged.
+    /// The account exists, admits the VTA, and was left unchanged.
     Existing,
+    /// The account exists but does not admit the VTA, so the VTA's replies
+    /// cannot reach it. It was left unchanged: an admin must add the VTA to its
+    /// access list.
+    ExistingWithoutVta,
 }
 
 /// The ACLs of a reply account: receive (direct and forwarded) from the
@@ -103,23 +106,17 @@ pub async fn ensure_vta_reply_account(
         return Ok(ReplyAccount::Created);
     }
 
-    // An account the operator (or an earlier authentication) set up is theirs.
-    let ours = store
-        .get_did_acl(&credential_hash)
-        .await?
-        .is_some_and(|existing| existing.to_u64() == acls.to_u64());
-    if !ours {
-        return Ok(ReplyAccount::Existing);
-    }
+    // The account already existed. Nothing records who created it, so it is
+    // never adopted or changed here: only report whether the VTA can reach it.
     let admits_vta = store
         .delivery_decision(&credential_hash, Some(&vta_hash))
         .await?
         .is_some_and(|d| d.access_list_allows);
-    if admits_vta {
-        return Ok(ReplyAccount::Existing);
-    }
-    admit(store, access_list_limit, &credential_hash, &vta_hash).await?;
-    Ok(ReplyAccount::VtaAdmitted)
+    Ok(if admits_vta {
+        ReplyAccount::Existing
+    } else {
+        ReplyAccount::ExistingWithoutVta
+    })
 }
 
 async fn admit(
@@ -227,7 +224,7 @@ mod tests {
             ensure_vta_reply_account(&store, CREDENTIAL, VTA, 100)
                 .await
                 .unwrap(),
-            ReplyAccount::Existing
+            ReplyAccount::ExistingWithoutVta
         );
         assert_eq!(
             store.get_did_acl(&hash).await.unwrap().unwrap().to_u64(),
@@ -245,11 +242,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reply_account_that_does_not_admit_the_vta_is_repaired() {
+    async fn an_account_with_matching_acls_is_not_adopted() {
         let store = MemoryStore::new();
         let hash = did_hash(CREDENTIAL);
-        // As a creation cut short before the allowlist was written, or a VTA
-        // whose DID changed.
+        // An operator's account whose ACLs happen to equal the reply account's
+        // (or a creation cut short before the allowlist was written, or a VTA
+        // whose DID changed): matching ACLs are no proof the mediator made it.
         store
             .account_create(&hash, &reply_account_acls(), None, false)
             .await
@@ -258,15 +256,16 @@ mod tests {
             ensure_vta_reply_account(&store, CREDENTIAL, VTA, 100)
                 .await
                 .unwrap(),
-            ReplyAccount::VtaAdmitted
+            ReplyAccount::ExistingWithoutVta
         );
         assert!(
-            store
+            !store
                 .delivery_decision(&hash, Some(&did_hash(VTA)))
                 .await
                 .unwrap()
                 .unwrap()
-                .access_list_allows
+                .access_list_allows,
+            "the allowlist is not widened"
         );
     }
 }

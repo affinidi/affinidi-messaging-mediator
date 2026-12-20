@@ -15,8 +15,9 @@
   sending, relaying, invites or anonymous messages, and no self-management. It
   does not take `global_acl_default` and works under either
   `mediator_acl_mode`. It is logged once at INFO when created. An account the
-  credential already holds is not changed, unless it is one the mediator
-  created this way and does not yet admit the VTA.
+  credential already holds is never changed, even one whose ACLs match: when
+  it does not admit the VTA, the loopback reports itself unavailable and the
+  warning names the fix (an admin adds the VTA's DID to its access list).
 - The check runs on every refresh against the credential in use, so a
   rotated credential gets its account on the next tick.
 - When the VTA routes through this mediator and the loopback still does not
