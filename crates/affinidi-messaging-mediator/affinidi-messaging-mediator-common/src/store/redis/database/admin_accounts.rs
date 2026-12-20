@@ -119,7 +119,10 @@ impl Database {
                     error_codes::DB_OPERATION_ERROR,
                     "NA".to_string(),
                     &err,
-                    format!("Failed to check admin account for ({did_hash}). Reason: {err}"),
+                    format!(
+                        "Failed to check admin account for ({}). Reason: {err}",
+                        crate::log_pseudonym::hash_pseudonym(did_hash)
+                    ),
                 )
             })?;
 
@@ -169,7 +172,7 @@ impl Database {
             }
 
             for account in &accounts {
-                debug!("Adding Admin account: {}", account);
+                debug!(did = %crate::log_pseudonym::of_hash(account), "Adding Admin account");
                 self.setup_admin_account(account, AccountType::Admin, acls)
                     .await?;
             }
@@ -217,7 +220,7 @@ impl Database {
             let mut unlisted = redis::pipe();
             unlisted.cmd("SREM").arg("ADMINS");
             for account in &accounts {
-                debug!("Removing Admin account: {}", account);
+                debug!(did = %crate::log_pseudonym::of_hash(account), "Removing Admin account");
                 unlisted.arg(account);
             }
 

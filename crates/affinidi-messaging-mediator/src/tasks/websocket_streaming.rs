@@ -1125,7 +1125,7 @@ impl StreamingTask {
                     // brief burst would evict a perfectly healthy client.
                     if entry.tx.is_closed() {
                         warn!(did = %crate::log_events::hash_log(&did_hash), "Dead WebSocket channel, cleaning up");
-                        clients.remove(&did_hash);
+                        take_slot(clients, &did_hash);
                         if self
                             .promote_standby(
                                 database,
@@ -1341,7 +1341,7 @@ impl StreamingTask {
             // entry (the newest connection elsewhere has the DID's traffic).
             Ok(claim) if !claim.held_here => {
                 if kind == EntryKind::Mux
-                    && let Some(entry) = clients.remove(did_hash)
+                    && let Some(entry) = take_slot(clients, did_hash)
                 {
                     tell_member(
                         &entry.tx,
@@ -1501,7 +1501,9 @@ impl StreamingTask {
                 );
             }
             Some(_) => {
-                let kind = clients.remove(did_hash).map(|e| e.kind).unwrap_or_default();
+                let kind = take_slot(clients, did_hash)
+                    .map(|e| e.kind)
+                    .unwrap_or_default();
                 // A direct socket's own `ws.closed` line already says this at
                 // INFO, with the DID; a mux member has no line of its own.
                 if kind == EntryKind::Mux {
@@ -1686,7 +1688,7 @@ impl StreamingTask {
                 (EntryKind::Mux, _) => {
                     // The live mux entry yields: to a direct socket always, and
                     // to a newer mux connection by newest-wins.
-                    let old = clients.remove(&value.did_hash).expect("present above");
+                    let old = take_slot(clients, &value.did_hash).expect("present above");
                     tell_member(
                         &old.tx,
                         old.slots.as_ref(),
@@ -1916,7 +1918,13 @@ impl StreamingTask {
             );
         }
         let target = entry.drain_target();
-        clients.insert(did_hash.to_string(), entry);
+        let entered_live = entry.active;
+        if let Some(old) = clients.insert(did_hash.to_string(), entry) {
+            note_slot_left(&old);
+        }
+        if entered_live {
+            crate::log_events::note_live_slot_entered();
+        }
 
         // One drain per DID at a time, so a flip-flop duel can't amplify
         // into concurrent whole-inbox dumps: a drain already running for the
@@ -1973,7 +1981,13 @@ impl StreamingTask {
         standby: &mut HashMap<String, Vec<ClientEntry>>,
         replays: &Arc<Redeliveries>,
     ) {
-        clients.retain(|_, e| !e.tx.is_closed());
+        clients.retain(|_, e| {
+            let open = !e.tx.is_closed();
+            if !open {
+                note_slot_left(e);
+            }
+            open
+        });
         standby.retain(|_, waiting| {
             waiting.retain(|e| !e.tx.is_closed());
             !waiting.is_empty()
@@ -2221,7 +2235,7 @@ impl StreamingTask {
         if clients.get(did_hash).is_none_or(|e| e.tx.is_closed()) {
             return;
         }
-        let Some(entry) = clients.remove(did_hash) else {
+        let Some(entry) = take_slot(clients, did_hash) else {
             return;
         };
         let kind = entry.kind;
@@ -2350,6 +2364,23 @@ impl StreamingTask {
     }
 }
 
+/// Remove `did_hash`'s live-slot entry. An entry leaving with live delivery
+/// still on counts as live delivery turning off in the summary
+/// ([`note_slot_left`]); every removal from `clients` goes through here.
+fn take_slot(clients: &mut HashMap<String, ClientEntry>, did_hash: &str) -> Option<ClientEntry> {
+    let entry = clients.remove(did_hash)?;
+    note_slot_left(&entry);
+    Some(entry)
+}
+
+/// `entry` left its DID's live slot: when its live delivery was on, the
+/// summary's `live_off` counts it, as an explicit turn-off would have been.
+fn note_slot_left(entry: &ClientEntry) {
+    if entry.active {
+        crate::log_events::note_live_slot_left();
+    }
+}
+
 /// Another instance took `did_hash` from this instance's live mux entry: the
 /// entry stands by, and its connection is told the member is inactive. Only
 /// a mux entry yields to another instance; the store never displaces a
@@ -2365,7 +2396,7 @@ fn stand_by_taken(
     {
         return false;
     }
-    let entry = clients.remove(did_hash).expect("present above");
+    let entry = take_slot(clients, did_hash).expect("present above");
     tell_member(
         &entry.tx,
         entry.slots.as_ref(),
@@ -4122,6 +4153,162 @@ mod tests {
             .await
             .expect("a command arrives")
             .expect("channel open")
+    }
+
+    /// The summary's `live_on - live_off` is the change in live slots: a
+    /// socket that closes while live counts in `live_off` as an explicit
+    /// turn-off does, and one that closes after turning off counts once.
+    #[tokio::test]
+    async fn a_live_socket_closing_counts_as_live_delivery_off() {
+        use crate::log_events::test_counts;
+        let database: Arc<dyn MediatorStore> = Arc::new(MemoryStore::new());
+        let task = streaming_task();
+        let replay = Arc::new(Redeliveries::default());
+        let mut clients = HashMap::new();
+        let mut standby = HashMap::new();
+        let start = test_counts::live();
+        let delta = || {
+            let now = test_counts::live();
+            (now.0 - start.0, now.1 - start.1)
+        };
+
+        // Live, then the socket closes without turning it off.
+        let did = "did:example:closes-live";
+        let (tx, _rx) = mpsc::channel(16);
+        let channel = tx.downgrade();
+        task._handle_registration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &reg(did, "A", tx, EntryKind::Direct),
+        )
+        .await;
+        task._handle_activation(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &digest(did),
+            "A",
+            true,
+        )
+        .await;
+        assert_eq!(delta(), (1, 0));
+        task._handle_deregistration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &digest(did),
+            "A",
+            &channel,
+        )
+        .await;
+        assert_eq!(delta(), (1, 1), "the close is counted as live delivery off");
+
+        // Live, turned off, then closed: one off, not two.
+        let did = "did:example:turns-off";
+        let (tx, _rx) = mpsc::channel(16);
+        let channel = tx.downgrade();
+        task._handle_registration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &reg(did, "B", tx, EntryKind::Direct),
+        )
+        .await;
+        task._handle_activation(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &digest(did),
+            "B",
+            true,
+        )
+        .await;
+        task._handle_activation(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &digest(did),
+            "B",
+            false,
+        )
+        .await;
+        task._handle_deregistration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &digest(did),
+            "B",
+            &channel,
+        )
+        .await;
+        assert_eq!(delta(), (2, 2));
+
+        // Never live: a close counts nothing.
+        let did = "did:example:never-live";
+        let (tx, _rx) = mpsc::channel(16);
+        let channel = tx.downgrade();
+        task._handle_registration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &reg(did, "C", tx, EntryKind::Direct),
+        )
+        .await;
+        task._handle_deregistration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &digest(did),
+            "C",
+            &channel,
+        )
+        .await;
+        assert_eq!(delta(), (2, 2));
+
+        // A live socket replaced by a new connection for the same DID leaves
+        // the slot: counted off, and the newcomer counts on when it goes live.
+        let did = "did:example:replaced";
+        let (a_tx, _a_rx) = mpsc::channel(16);
+        task._handle_registration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &reg(did, "D1", a_tx, EntryKind::Direct),
+        )
+        .await;
+        task._handle_activation(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &digest(did),
+            "D1",
+            true,
+        )
+        .await;
+        clients.get_mut(&digest(did)).expect("D1").registered_at = Instant::now() - CHURN_WINDOW;
+        let (b_tx, _b_rx) = mpsc::channel(16);
+        task._handle_registration(
+            &database,
+            &mut clients,
+            &mut standby,
+            &replay,
+            &reg(did, "D2", b_tx, EntryKind::Direct),
+        )
+        .await;
+        assert_eq!(delta(), (3, 3));
+        assert!(clients.values().all(|e| !e.active), "nothing is live now");
     }
 
     #[tokio::test]

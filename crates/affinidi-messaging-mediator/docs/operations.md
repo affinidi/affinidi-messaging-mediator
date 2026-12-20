@@ -253,9 +253,11 @@ Fields worth indexing:
 - One access-log line per request, target `http_access`, with `route` (the
   matched route, not the raw path), `status` (or `outcome = cancelled`) and
   `latency_ms`; `request_id`, `method` and `path` come from the enclosing
-  `request` span, not repeated in the line. A 2xx on `/inbound` or `/delete`
-  is DEBUG, as is a 503 with `Retry-After` (a pacing refusal its gate logs);
-  everything else, and any request taking 1 s or longer, is INFO.
+  `request` span, not repeated in the line. A 2xx on `/inbound`, `/delete`
+  or `/authenticate/refresh`, and a successful WebSocket upgrade on `/ws`
+  (`101`, or `200` over HTTP/2; `ws.connected` records it), are DEBUG, as is
+  a 503 with `Retry-After` (a pacing refusal its gate logs); everything else,
+  and any request taking 1 s or longer, is INFO.
 - Lines that name a DID carry its **pseudonym** (`did=`, `sender=`,
   `recipient=`, `principal=`, ...), never the DID or its SHA-256: see
   [DID pseudonyms in logs](#did-pseudonyms-in-logs).
@@ -268,11 +270,25 @@ Fields worth indexing:
   `ws.stream.deregistered` (mux members; a direct socket's are DEBUG, its
   `ws.connected` / `ws.closed` say the same), and once a minute `summary`
   (`ws_opened`, `ws_closed`, `live_on`, `live_off`, `queue_refused`,
-  `top_refused` as `gate:sender>recipient=count`). At WARN: `queue.refused`,
+  `top_refused` as `gate:sender>recipient=count`). `live_on` / `live_off`
+  count a DID's live slot on this instance turning live and leaving live:
+  `live_off` includes a live socket that closed (or was replaced, or lost
+  the DID to another instance) without turning live delivery off first, so
+  `live_on - live_off` over a period is the change in live slots. At WARN:
+  `queue.refused`,
   at most one line per gate, sender and recipient a minute, with `refused`
   (how many that line stands for) and `window_secs`.
 - The instance id (`streaming_uuid`, by default the host name) is logged
   once at start (`event = "instance"`), not on every streaming line.
+- At start, one `event = "config"` INFO line summarises the operational
+  settings: listen address, API prefix, log level, store kind and location
+  (credentials replaced by `***`), secret backend kind (its scheme only),
+  streaming, TLS, ACL, CORS and DID privacy modes, and the main limits. It
+  names the mediator DID and the root admin only by its pseudonym. The whole
+  configuration, redacted the same way, is DEBUG.
+- The statistics `QueueSurvey` line names the account holding the oldest
+  inbox / outbox message as `inbox_oldest_did` / `outbox_oldest_did`, its
+  pseudonym.
 - `request_id` is the caller's `x-request-id` when it is a plausible id (up
   to 128 characters of letters, digits, `-`, `_`, `.`, `:`), otherwise a new
   UUID. It is echoed back in the `x-request-id` response header.

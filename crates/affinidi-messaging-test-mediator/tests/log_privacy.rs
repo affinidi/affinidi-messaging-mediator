@@ -142,7 +142,6 @@ async fn ping_and_pickup_log_the_sender_pseudonym_not_the_did() {
     for line in [
         "ping received",
         "Discover Features query received from",
-        "pickup.status_request",
         "pickup.delivery_request",
     ] {
         assert!(
@@ -151,11 +150,14 @@ async fn ping_and_pickup_log_the_sender_pseudonym_not_the_did() {
             "expected a `{line}` line naming the sender's pseudonym:\n{text}"
         );
     }
-    // A client re-asserting live delivery is DEBUG: not in an INFO log.
-    assert!(
-        !text.contains("pickup.live_delivery"),
-        "the live-delivery request is logged at INFO:\n{text}"
-    );
+    // A client re-asserting live delivery is DEBUG: not in an INFO log. So
+    // is the status request, which clients poll every ~30 s.
+    for quiet in ["pickup.live_delivery", "pickup.status_request"] {
+        assert!(
+            !text.contains(quiet),
+            "`{quiet}` is logged at INFO:\n{text}"
+        );
+    }
     assert!(
         !text.contains(&alice.did),
         "a mediator log line carries the sender's raw DID:\n{text}"

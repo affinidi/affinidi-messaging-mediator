@@ -41,8 +41,8 @@ pub async fn message_list_handler(
         Level::DEBUG,
         "message_list_handler",
         session = session.session_id,
-        session_did_hash = session.did_hash,
-        did_hash = did_hash,
+        session_did = %affinidi_messaging_mediator_common::log_pseudonym::of_hash(&session.did_hash),
+        did = %affinidi_messaging_mediator_common::log_pseudonym::of_hash(&did_hash),
         folder = folder.to_string()
     );
     async move {

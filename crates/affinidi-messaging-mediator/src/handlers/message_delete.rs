@@ -35,7 +35,7 @@ pub async fn message_delete_handler(
         Level::DEBUG,
         "message_delete_handler",
         session = session.session_id,
-        did_hash = session.did_hash,
+        did = %affinidi_messaging_mediator_common::log_pseudonym::of_hash(&session.did_hash),
     );
     async move {
         // ACL Check

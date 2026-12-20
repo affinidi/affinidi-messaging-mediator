@@ -437,6 +437,11 @@ pub fn default_metrics_allow_cidrs() -> Vec<affinidi_rate_limit::IpNet> {
     .collect()
 }
 
+/// Redacted: the root admin's DID shows as its log pseudonym, the database
+/// URL without its credentials, and the secret material (JWT keys, metrics
+/// token, operating secrets, secret-backend URL), the mediator DID's hash and
+/// the instance id not at all. The start-up log prints this at DEBUG; at INFO
+/// it prints the `StartupSummary`.
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
@@ -444,12 +449,13 @@ impl fmt::Debug for Config {
             .field("log_json", &self.log_json)
             .field("listen_address", &self.listen_address)
             .field("mediator_did", &self.mediator_did)
-            .field("mediator_did_hash", &self.mediator_did_hash)
-            .field("admin_did", &self.admin_did)
+            .field(
+                "admin_did",
+                &affinidi_messaging_mediator_common::log_pseudonym::of_did(&self.admin_did),
+            )
             .field("mediator_did_doc", &"Hidden")
             .field("database", &self.database)
             .field("streaming_enabled?", &self.streaming_enabled)
-            .field("streaming_uuid", &self.streaming_uuid)
             .field("streaming_liveness", &self.streaming_liveness)
             .field("DID Resolver config", &self.did_resolver_config)
             .field("api_prefix", &self.api_prefix)
@@ -458,6 +464,147 @@ impl fmt::Debug for Config {
             .field("Limits", &self.limits)
             .field("tags", &self.tags)
             .finish()
+    }
+}
+
+/// The configuration as the start-up log shows it at INFO: one line of the
+/// operational settings an operator checks after a deploy.
+///
+/// Built to print nothing sensitive: the mediator DID is shown (it is
+/// published), the root admin's DID only as its log pseudonym, the database
+/// as its backend kind and location with any credentials replaced
+/// ([`redact_url`](affinidi_messaging_mediator_common::redact::redact_url)),
+/// the secret backend as its kind (scheme) only, and the metrics token as
+/// whether one is set. No hash, no instance id (logged once as
+/// `event="instance"`), no key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartupSummary {
+    pub listen_address: String,
+    pub api_prefix: String,
+    pub log_level: String,
+    pub log_json: bool,
+    pub mediator_did: String,
+    pub admin_did: String,
+    pub store: String,
+    pub store_location: String,
+    pub secrets_backend: String,
+    pub streaming: bool,
+    pub tls: bool,
+    pub acl_mode: String,
+    pub cors: String,
+    pub did_privacy_mode: String,
+    pub trust_task_verification: String,
+    pub didcomm_v1: bool,
+    pub mux: bool,
+    pub metrics_token: bool,
+    pub jwt_access_expiry_secs: u64,
+    pub jwt_refresh_expiry_secs: u64,
+    pub limits: String,
+}
+
+impl StartupSummary {
+    pub(crate) fn of(config: &Config) -> Self {
+        use affinidi_messaging_mediator_common::{log_pseudonym, redact::redact_url};
+
+        let (store, store_location) = match &config.storage {
+            Some(storage) if storage.backend.eq_ignore_ascii_case("fjall") => (
+                "fjall".to_string(),
+                storage.data_dir.clone().unwrap_or_default(),
+            ),
+            Some(storage) => (
+                storage.backend.to_ascii_lowercase(),
+                redact_url(&config.database.database_url),
+            ),
+            None => ("redis".into(), redact_url(&config.database.database_url)),
+        };
+        let store = if store == "redis" && config.database.cluster_mode {
+            "redis-cluster".to_string()
+        } else {
+            store
+        };
+        // The scheme names the kind; the rest (paths, names, query) is not
+        // the start-up line's business.
+        let secrets_backend = config.secrets_backend_url.split_once("://").map_or_else(
+            || config.secrets_backend_url.clone(),
+            |(scheme, _)| scheme.to_string(),
+        );
+        let security = &config.security;
+        let cors = match &security.cors_origins {
+            CorsOriginPolicy::None => "none".to_string(),
+            CorsOriginPolicy::Any => "any".to_string(),
+            CorsOriginPolicy::List(origins) => format!("list({})", origins.len()),
+        };
+        let l = &config.limits;
+        let limits = format!(
+            "message_size={} http_size={} ws_size={} max_ws={} max_ws_per_did={} \
+             rate_per_ip={}/s did_rate={}/s queued_send={}/{} queued_receive={}/{} \
+             message_expiry_secs={}",
+            l.message_size,
+            l.http_size,
+            l.ws_size,
+            l.max_websocket_connections,
+            l.max_websocket_connections_per_did,
+            l.rate_limit_per_ip,
+            l.did_rate_limit_per_second,
+            l.queued_send_messages_soft,
+            l.queued_send_messages_hard,
+            l.queued_receive_messages_soft,
+            l.queued_receive_messages_hard,
+            l.message_expiry_seconds,
+        );
+        Self {
+            listen_address: config.listen_address.clone(),
+            api_prefix: config.api_prefix.clone(),
+            log_level: config.log_level.to_string().to_ascii_lowercase(),
+            log_json: config.log_json,
+            mediator_did: config.mediator_did.clone(),
+            admin_did: log_pseudonym::of_did(&config.admin_did).to_string(),
+            store,
+            store_location,
+            secrets_backend,
+            streaming: config.streaming_enabled,
+            tls: security.use_ssl,
+            acl_mode: format!("{:?}", security.mediator_acl_mode),
+            cors,
+            did_privacy_mode: format!("{:?}", security.did_privacy_mode).to_ascii_lowercase(),
+            trust_task_verification: format!("{:?}", security.trust_task_verification)
+                .to_ascii_lowercase(),
+            didcomm_v1: config.didcomm_v1.enabled,
+            mux: config.limits.mux.enabled,
+            metrics_token: config.metrics_bearer_token.is_some(),
+            jwt_access_expiry_secs: security.jwt_access_expiry,
+            jwt_refresh_expiry_secs: security.jwt_refresh_expiry,
+            limits,
+        }
+    }
+
+    /// Write the summary as one `event="config"` INFO line.
+    pub(crate) fn log(&self) {
+        info!(
+            event = "config",
+            listen_address = %self.listen_address,
+            api_prefix = %self.api_prefix,
+            log_level = %self.log_level,
+            log_json = self.log_json,
+            mediator_did = %self.mediator_did,
+            admin_did = %self.admin_did,
+            store = %self.store,
+            store_location = %self.store_location,
+            secrets_backend = %self.secrets_backend,
+            streaming = self.streaming,
+            tls = self.tls,
+            acl_mode = %self.acl_mode,
+            cors = %self.cors,
+            did_privacy_mode = %self.did_privacy_mode,
+            trust_task_verification = %self.trust_task_verification,
+            didcomm_v1 = self.didcomm_v1,
+            mux = self.mux,
+            metrics_token = self.metrics_token,
+            jwt_access_expiry_secs = self.jwt_access_expiry_secs,
+            jwt_refresh_expiry_secs = self.jwt_refresh_expiry_secs,
+            limits = %self.limits,
+            "configuration loaded"
+        );
     }
 }
 
@@ -1652,7 +1799,9 @@ pub async fn init(config_file: &str, with_ansi: bool) -> Result<Config, Mediator
 
     match <Config as async_convert::TryFrom<ConfigRaw>>::try_from(config).await {
         Ok(config) => {
-            info!("Configuration settings parsed successfully.\n{:#?}", config);
+            StartupSummary::of(&config).log();
+            // The whole configuration, redacted (see `Debug for Config`).
+            tracing::debug!("Configuration settings parsed successfully.\n{:#?}", config);
             Ok(config)
         }
         Err(err) => Err(err),
@@ -2368,6 +2517,71 @@ mod database_config_tests {
             let err = database_config_from_raw(&raw).unwrap_err().to_string();
             assert!(err.contains("database.database_timeout"), "{bad:?}: {err}");
         }
+    }
+
+    /// What the start-up INFO line and the DEBUG dump show of a config
+    /// holding every kind of value that must not be logged.
+    async fn sensitive_config() -> Config {
+        let (secrets, _h) = ThreadedSecretsResolver::new(None).await;
+        let mut config = Config::headless(Arc::new(secrets));
+        config.listen_address = "0.0.0.0:7037".into();
+        config.mediator_did = "did:web:mediator.example.com".into();
+        config.mediator_did_hash =
+            affinidi_messaging_mediator_common::did_identity::did_hash(&config.mediator_did);
+        config.admin_did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into();
+        config.streaming_uuid = "host-1234-instance".into();
+        config.database.database_url = "redis://admin:password123@db.internal:6379/0".into();
+        config.secrets_backend_url =
+            "vault://vault.internal/secret/mediator?auth=approle&token=password123".into();
+        config.metrics_bearer_token = Some(affinidi_messaging_mediator_config::RedactedString(
+            "password123-metrics".to_string(),
+        ));
+        config
+    }
+
+    fn has_64_hex(text: &str) -> bool {
+        text.as_bytes()
+            .split(|b| !b.is_ascii_hexdigit())
+            .any(|run| run.len() >= 64)
+    }
+
+    #[tokio::test]
+    async fn the_startup_summary_names_nothing_sensitive() {
+        let config = sensitive_config().await;
+        let summary = StartupSummary::of(&config);
+        let text = format!("{summary:?}");
+        assert!(!text.contains("password"), "{text}");
+        assert!(!has_64_hex(&text), "{text}");
+        assert!(!text.contains("did:key:"), "{text}");
+        assert!(!text.contains(&config.admin_did), "{text}");
+        assert!(!text.contains(&config.streaming_uuid), "{text}");
+        assert!(!text.contains("vault.internal"), "{text}");
+        // What it is for: the operational settings, and the published DID.
+        assert_eq!(summary.listen_address, "0.0.0.0:7037");
+        assert_eq!(summary.mediator_did, "did:web:mediator.example.com");
+        assert_eq!(
+            summary.admin_did,
+            affinidi_messaging_mediator_common::log_pseudonym::of_did(&config.admin_did)
+                .to_string()
+        );
+        assert_eq!(summary.store, "redis");
+        assert_eq!(summary.store_location, "redis://***@db.internal:6379/0");
+        assert_eq!(summary.secrets_backend, "vault");
+        assert!(summary.metrics_token);
+        assert_eq!(summary.cors, "none");
+    }
+
+    /// The DEBUG dump is redacted the same way.
+    #[tokio::test]
+    async fn the_config_debug_dump_names_nothing_sensitive() {
+        let config = sensitive_config().await;
+        let text = format!("{config:#?}");
+        assert!(!text.contains("password"), "{text}");
+        assert!(!has_64_hex(&text), "{text}");
+        assert!(!text.contains(&config.admin_did), "{text}");
+        assert!(!text.contains(&config.streaming_uuid), "{text}");
+        assert!(!text.contains("vault.internal"), "{text}");
+        assert!(text.contains("did:web:mediator.example.com"), "{text}");
     }
 
     /// The startup log prints the whole `Config` with `{:#?}`.

@@ -10,10 +10,11 @@
 //!   (which logs no request or response events of its own), so they are not
 //!   repeated in the event. This is the mediator's only access log.
 //!
-//! **Level:** a routine success on a high-volume message route
-//! (`QUIET_ROUTES`) is DEBUG; so is a 503 carrying `Retry-After`, a pacing
-//! refusal its gate already logs (rate-limited) itself. Everything else, and
-//! any request slower than `SLOW_REQUEST`, is INFO.
+//! **Level:** a routine success on a high-volume route (`QUIET_ROUTES`:
+//! sending and deleting messages, the WebSocket upgrade, the token refresh)
+//! is DEBUG; so is a 503 carrying `Retry-After`, a pacing refusal its gate
+//! already logs (rate-limited) itself. Everything else, and any request
+//! slower than `SLOW_REQUEST`, is INFO.
 //!
 //! **Cancellation:** a request whose client goes away before the response is
 //! ready has its future dropped mid-flight. The accounting lives in a drop
@@ -37,11 +38,17 @@ use tracing::{debug, info};
 
 use super::metrics::names;
 
-/// Routes whose successful requests are logged at DEBUG: clients send and
-/// delete messages on them continuously, and a line per request was a fifth
-/// of the log. Matched on the end of the route template, so the API prefix
-/// does not matter.
-pub(crate) const QUIET_ROUTES: &[&str] = &["/inbound", "/delete"];
+/// Routes whose successful requests are logged at DEBUG. Matched on the end
+/// of the route template, so the API prefix does not matter.
+///
+/// - `/inbound`, `/delete`: clients send and delete messages on them
+///   continuously, and a line per request was a fifth of the log.
+/// - `/ws`: the upgrade (`101`, or `200` over HTTP/2) is recorded at INFO by
+///   the socket's own `ws.connected` line, which names the DID; the access
+///   line repeated it.
+/// - `/authenticate/refresh`: every session refreshes its token on a timer
+///   (about every 12 minutes with the default lifetimes).
+pub(crate) const QUIET_ROUTES: &[&str] = &["/inbound", "/delete", "/ws", "/authenticate/refresh"];
 
 /// A request at least this slow is logged at INFO whatever its route.
 pub(crate) const SLOW_REQUEST: Duration = Duration::from_millis(1000);
@@ -54,7 +61,8 @@ pub(crate) fn access_at_info(route: &str, outcome: &str, paced: bool, latency: D
     if paced {
         return false;
     }
-    let success = outcome.len() == 3 && outcome.starts_with('2');
+    // `101 Switching Protocols` is how a WebSocket upgrade succeeds.
+    let success = outcome.len() == 3 && (outcome.starts_with('2') || outcome == "101");
     !(success && QUIET_ROUTES.iter().any(|r| route.ends_with(r)))
 }
 
@@ -205,6 +213,46 @@ mod tests {
         // A pacing refusal is logged by its gate.
         assert!(!access_at_info("/mediator/v1/inbound", "503", true, fast));
         assert!(access_at_info("/mediator/v1/inbound", "503", false, fast));
+    }
+
+    /// The WebSocket upgrade (`ws.connected` records it) and the routine
+    /// token refresh are DEBUG when they succeed; a refusal or a slow one
+    /// stays INFO.
+    #[test]
+    fn websocket_upgrades_and_token_refreshes_are_quiet() {
+        let fast = Duration::from_millis(3);
+        for ok in ["101", "200"] {
+            assert!(!access_at_info("/mediator/v1/ws", ok, false, fast), "{ok}");
+            assert!(!access_at_info("/ws", ok, false, fast), "{ok}");
+        }
+        assert!(!access_at_info(
+            "/mediator/v1/authenticate/refresh",
+            "200",
+            false,
+            fast
+        ));
+        for refused in ["400", "401", "403", "429", "500"] {
+            assert!(access_at_info("/mediator/v1/ws", refused, false, fast));
+            assert!(access_at_info(
+                "/mediator/v1/authenticate/refresh",
+                refused,
+                false,
+                fast
+            ));
+        }
+        assert!(access_at_info(
+            "/mediator/v1/authenticate/refresh",
+            "200",
+            false,
+            SLOW_REQUEST
+        ));
+        // The login itself and the challenge stay at INFO.
+        assert!(access_at_info(
+            "/mediator/v1/authenticate/challenge",
+            "200",
+            false,
+            fast
+        ));
     }
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 

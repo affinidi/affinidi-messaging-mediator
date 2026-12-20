@@ -274,7 +274,8 @@ pub fn purge_left_messages(did_hash: &str, report: &PurgeReport) -> Result<(), M
         error_codes::DB_OPERATION_ERROR,
         "NA".into(),
         format!(
-            "Account ({did_hash}) is blocked but not removed: {} of its queued messages could not be deleted; retry the removal",
+            "Account ({}) is blocked but not removed: {} of its queued messages could not be deleted; retry the removal",
+            crate::log_pseudonym::hash_pseudonym(did_hash),
             report.failed
         ),
     ))
