@@ -64,7 +64,7 @@ pub(crate) async fn handle_inbound_tsp(
         )
     })?;
 
-    use affinidi_tsp::message::routed::{next_hop, pack_routed};
+    use affinidi_tsp::message::routed::next_hop;
 
     // Bind the cleartext envelope sender to the identity that authenticated,
     // exactly as the DIDComm paths do. A TSP envelope names its sender in the
@@ -351,39 +351,29 @@ pub(crate) async fn handle_inbound_tsp(
                     remaining,
                     inner,
                 } => {
-                    // A routed layer is packed with Ed25519 and X25519 only
-                    // (`pack_routed` takes no other keys), so a `pq` mediator
-                    // cannot relay one without a classical hop.
-                    if identity.require_pq() {
-                        return Err(tsp_problem(
-                            session,
-                            error_codes::MESSAGE_PACK_ERROR,
-                            "message.tsp.reseal",
-                            "this mediator's posture is pq, and a routed TSP hop can only be \
-                             re-sealed classically"
-                                .to_string(),
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                        ));
-                    }
-                    let next_vid = resolve_tsp_vid(state, &next, &session.session_id).await?;
-                    let resealed = pack_routed(
-                        &inner,
-                        &remaining,
-                        &identity.vid,
-                        &next,
-                        &identity.signing_key,
-                        &next_vid.encryption_key,
-                    )
-                    .map_err(|e| {
-                        tsp_problem(
-                            session,
-                            error_codes::MESSAGE_PACK_ERROR,
-                            "message.tsp.reseal",
-                            format!("couldn't re-seal routed TSP message: {e}"),
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                        )
-                    })?
-                    .bytes;
+                    // Sealed to the key the hop publishes for TSP, signed for
+                    // its posture; a `pq` mediator relays only through a hop
+                    // that publishes an `MLKEM768-X25519` key.
+                    let resealed = identity
+                        .seal_routed(&state.did_resolver, &inner, &remaining, &next)
+                        .await
+                        .map_err(|e| match e {
+                            crate::tsp_identity::TspPathError::Resolve(e) => {
+                                tsp_resolve_problem(&next, &session.session_id, &e)
+                            }
+                            crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(
+                                session,
+                                error_codes::MESSAGE_PACK_ERROR,
+                                "message.tsp.reseal",
+                                format!("couldn't re-seal routed TSP message: {e}"),
+                                if matches!(e, affinidi_tsp::TspError::PqRequired(_)) {
+                                    StatusCode::UNPROCESSABLE_ENTITY
+                                } else {
+                                    StatusCode::INTERNAL_SERVER_ERROR
+                                },
+                            ),
+                        })?
+                        .bytes;
                     forward_to_next(
                         state,
                         session,
