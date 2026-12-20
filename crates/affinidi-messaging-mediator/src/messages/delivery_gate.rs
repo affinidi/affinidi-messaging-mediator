@@ -84,6 +84,7 @@ impl<'a> Sender<'a> {
 
     /// The sender as a log line shows it: its DID's pseudonym, never the DID
     /// (`Debug` shows the DID).
+    #[cfg(feature = "tsp")]
     pub(crate) fn for_log(self) -> String {
         match self {
             Sender::Verified(did) => format!("verified:{}", crate::log_events::did_log(did)),

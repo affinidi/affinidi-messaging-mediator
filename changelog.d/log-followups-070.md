@@ -31,3 +31,15 @@
   the session-mismatch refusal, the multiplexing audit and notice warnings,
   `message/delete` failures and the TSP local-store line printed raw DID
   hashes or DIDs. They print the DID's log pseudonym now.
+
+### Security — DIDComm v1 routing-key index on Redis
+
+- Binding a v1 routing verkey now writes the account's reverse index before
+  it claims the verkey, and withdraws the entry if the claim loses to another
+  account. A failure between the two writes used to leave a live binding the
+  index did not list, so keylist-query did not show it and removing the
+  account left the verkey resolving to a mailbox that no longer exists.
+- Removing an account deletes each of its v1 routing-key bindings only while
+  the binding still names that account (compare-and-delete on the single key,
+  so it works in cluster mode); an index entry alone no longer removes another
+  account's binding.

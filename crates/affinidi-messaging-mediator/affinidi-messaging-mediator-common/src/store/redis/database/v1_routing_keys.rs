@@ -33,6 +33,13 @@ impl RedisStore {
     /// owner is already this same account. A read-then-write would let two
     /// simultaneous binds both observe "unbound" and the second silently take
     /// over the first account's inbound v1 traffic.
+    ///
+    /// The reverse index is written **before** the claim, so it always lists
+    /// every binding the account holds: a failure between the two leaves at
+    /// most an index entry with no binding (harmless, and finished by a retry),
+    /// never a live binding that keylist-query and account removal cannot see.
+    /// The two keys hash to different cluster slots, so one script cannot
+    /// cover both. A claim that loses to another account withdraws the entry.
     pub(crate) async fn v1_routing_key_bind(
         &self,
         verkey: &str,
@@ -47,6 +54,21 @@ impl RedisStore {
         );
         async move {
             let mut con = self.get_connection().await?;
+
+            // Index first (idempotent: the reverse index is a set).
+            redis::cmd("SADD")
+                .arg(self.keys().v1_keys(&did_hash))
+                .arg(verkey)
+                .exec_async(&mut con)
+                .await
+                .map_err(|err| {
+                    MediatorError::database_from_redis(
+                        error_codes::DB_OPERATION_ERROR,
+                        "NA".to_string(),
+                        &err,
+                        format!("Failed to index v1 routing key. Reason: {err}"),
+                    )
+                })?;
 
             let claimed: bool = redis::cmd("SETNX")
                 .arg(key_owner(verkey))
@@ -80,6 +102,13 @@ impl RedisStore {
                 // concurrently unbound) is not ours to assume; report it as a
                 // conflict rather than silently taking it.
                 if owner.as_deref() != Some(did) {
+                    // Not ours: withdraw the entry indexed above. Best effort;
+                    // a purge leaves another account's binding alone anyway.
+                    let _: Result<(), _> = redis::cmd("SREM")
+                        .arg(self.keys().v1_keys(&did_hash))
+                        .arg(verkey)
+                        .exec_async(&mut con)
+                        .await;
                     return Err(MediatorError::ConfigError(
                         error_codes::CONFIG_ERROR,
                         "NA".to_string(),
@@ -87,21 +116,6 @@ impl RedisStore {
                     ));
                 }
             }
-
-            // Idempotent either way: the reverse index is a set.
-            redis::cmd("SADD")
-                .arg(self.keys().v1_keys(&did_hash))
-                .arg(verkey)
-                .exec_async(&mut con)
-                .await
-                .map_err(|err| {
-                    MediatorError::database_from_redis(
-                        error_codes::DB_OPERATION_ERROR,
-                        "NA".to_string(),
-                        &err,
-                        format!("Failed to index v1 routing key. Reason: {err}"),
-                    )
-                })?;
 
             Ok(())
         }
@@ -275,26 +289,57 @@ impl RedisStore {
 
         // Bindings before the index: a failure part-way leaves the index
         // listing what is left, so a retried purge finishes.
+        //
+        // Each binding is deleted only while it still names an account whose
+        // hash is `did_hash`: an index entry is not proof of ownership (bind
+        // indexes before it claims), so another account's binding is never
+        // removed. The owner is read, then compared and deleted in one script
+        // on the single `V1_KEY:` key, which works unchanged in cluster mode.
         let mut con = self.get_connection().await?;
-        let mut unbound = Pipeline::new();
+        let purge_err = |err: redis::RedisError| {
+            MediatorError::database_from_redis(
+                error_codes::DB_OPERATION_ERROR,
+                "NA".to_string(),
+                &err,
+                format!(
+                    "Failed to purge v1 routing keys for ({}). Reason: {err}",
+                    crate::log_pseudonym::hash_pseudonym(did_hash)
+                ),
+            )
+        };
+        let mut owners: Vec<Option<String>> = Vec::with_capacity(verkeys.len());
         for verkey in &verkeys {
-            unbound.cmd("DEL").arg(key_owner(verkey));
+            owners.push(
+                redis::cmd("GET")
+                    .arg(key_owner(verkey))
+                    .query_async(&mut con)
+                    .await
+                    .map_err(purge_err)?,
+            );
         }
-        let mut unindexed = Pipeline::new();
-        unindexed.cmd("DEL").arg(self.keys().v1_keys(did_hash));
-        self.query_fanout_then(&mut con, unbound, unindexed)
+        let delete_if_owner = redis::Script::new(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then \
+               return redis.call('DEL', KEYS[1]) \
+             end \
+             return 0",
+        );
+        for (verkey, owner) in verkeys.iter().zip(owners) {
+            let Some(owner) = owner else { continue };
+            if crate::did_identity::did_hash(&owner) != did_hash {
+                continue;
+            }
+            delete_if_owner
+                .key(key_owner(verkey))
+                .arg(&owner)
+                .invoke_async::<i64>(&mut con)
+                .await
+                .map_err(purge_err)?;
+        }
+        redis::cmd("DEL")
+            .arg(self.keys().v1_keys(did_hash))
+            .exec_async(&mut con)
             .await
-            .map_err(|err| {
-                MediatorError::database_from_redis(
-                    error_codes::DB_OPERATION_ERROR,
-                    "NA".to_string(),
-                    &err,
-                    format!(
-                        "Failed to purge v1 routing keys for ({}). Reason: {err}",
-                        crate::log_pseudonym::hash_pseudonym(did_hash)
-                    ),
-                )
-            })?;
+            .map_err(purge_err)?;
 
         Ok(())
     }
