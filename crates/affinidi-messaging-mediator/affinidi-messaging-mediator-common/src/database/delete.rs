@@ -69,7 +69,7 @@ impl DatabaseHandler {
             Level::INFO,
             "database_delete",
             session = session_id,
-            did_hash = did_hash,
+            did = %crate::log_pseudonym::of_hash(did_hash),
             message_hash = message_hash,
         );
         async move {

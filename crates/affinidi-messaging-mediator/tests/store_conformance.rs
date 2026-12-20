@@ -1764,6 +1764,36 @@ async fn check_v1_routing_keys(store: Arc<dyn MediatorStore>) {
         Some(bob.to_string()),
         "removing one account must not disturb another's bindings"
     );
+
+    // A failed claim leaves nothing behind in the claimant's index, and
+    // removing the claimant never deletes the owner's binding.
+    let carol = "did:example:v1_carol";
+    let carol_hash = sha256::digest(carol.as_bytes());
+    store
+        .account_add(&carol_hash, &allow_all(), None)
+        .await
+        .expect("add carol");
+    assert!(
+        store.v1_routing_key_bind(other, carol).await.is_err(),
+        "bob's verkey must not be claimable by carol"
+    );
+    assert!(
+        store
+            .v1_routing_keys_for(&carol_hash)
+            .await
+            .expect("keys_for")
+            .is_empty(),
+        "a failed claim must not leave the verkey in the claimant's index"
+    );
+    store
+        .account_remove(&admin_session("admin_hash"), &carol_hash)
+        .await
+        .expect("account_remove carol");
+    assert_eq!(
+        store.v1_routing_key_lookup(other).await.expect("lookup"),
+        Some(bob.to_string()),
+        "removing a failed claimant must leave the owner's binding"
+    );
 }
 
 /// The Trust Task duplicate-execution record: first claim wins, the same

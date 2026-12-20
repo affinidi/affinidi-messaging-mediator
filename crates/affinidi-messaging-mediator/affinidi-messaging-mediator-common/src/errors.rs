@@ -431,6 +431,16 @@ impl MediatorError {
     }
 }
 
+/// A `DIDError`'s DID as a log line shows it: the pseudonym of a DID; any
+/// other value (not a DID) as it is.
+fn did_for_log(did: &str) -> String {
+    if did.starts_with("did:") {
+        crate::log_pseudonym::of_did(did).to_string()
+    } else {
+        did.to_string()
+    }
+}
+
 impl MediatorError {
     /// The error as a log line shows it. A problem report shows its log
     /// message, not `Display`: the report's args go to the client and can
@@ -442,18 +452,11 @@ impl MediatorError {
     pub fn log_text(&self) -> String {
         match self {
             Self::MediatorError(.., log) => log.clone(),
-            Self::DIDError(_, _, did, reason) => {
-                use crate::log_pseudonym::{of_did, redact_did_in};
-                let shown = if did.starts_with("did:") {
-                    of_did(did).to_string()
-                } else {
-                    did.clone()
-                };
-                format!(
-                    "DID error: did({shown}) Reason: {}",
-                    redact_did_in(reason, did)
-                )
-            }
+            Self::DIDError(_, _, did, reason) => format!(
+                "DID error: did({}) Reason: {}",
+                did_for_log(did),
+                crate::log_pseudonym::redact_did_in(reason, did)
+            ),
             other => other.to_string(),
         }
     }
@@ -622,13 +625,15 @@ impl IntoResponse for AppError {
                 response
             }
             MediatorError::DIDError(error_code, session_id, did, msg) => {
+                // The DID's pseudonym, as in `log_text`: the log never
+                // names it. The client's response below still does.
                 event!(
                     Level::WARN,
                     "{}: DIDError({}): did({}) Error: {}{}",
                     session_id,
                     error_code,
-                    did,
-                    msg,
+                    did_for_log(&did),
+                    crate::log_pseudonym::redact_did_in(&msg, &did),
                     ctx_log
                 );
                 ErrorResponse {

@@ -111,14 +111,15 @@ impl Database {
                 v => from_redis_value(v).map_err(|e| {
                     MediatorError::InternalError(
                         error_codes::INTERNAL_ERROR,
-                        did_hash.into(),
+                        "NA".into(),
                         format!("Couldn't convert didcomm_message to string: {e}"),
                     )
                 })?,
             };
 
-            debug!("didcomm_message: {:?}", didcomm_message);
-            debug!("metadata: {:?}", meta_data);
+            // Not the message or its metadata: the metadata names both
+            // parties by DID hash.
+            debug!(bytes = didcomm_message.len(), "message read from the store");
 
             let mut message = MessageListElement {
                 msg_id: msg_id.to_string(),

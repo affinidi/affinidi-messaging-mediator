@@ -65,7 +65,7 @@ pub async fn authentication_challenge(
         Level::DEBUG,
         "authentication_challenge",
         session_id = session.session_id,
-        did_hash = session.did_hash.clone()
+        did = %affinidi_messaging_mediator_common::log_pseudonym::of_hash(&session.did_hash)
     );
     async move {
         // ACL checks at the door:

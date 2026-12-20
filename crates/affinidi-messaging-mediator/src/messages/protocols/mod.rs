@@ -78,7 +78,10 @@ pub(crate) fn addressed_to_mediator(
         ));
     };
     if !affinidi_messaging_mediator_common::did_identity::same_account(first, mediator_did) {
-        tracing::debug!("to: ({first}) doesn't match Mediator DID ({mediator_did})");
+        tracing::debug!(
+            to = %crate::log_events::did_log(first),
+            "to: header doesn't match the mediator DID ({mediator_did})"
+        );
         return Err(MediatorError::problem_with_log(
             crate::error_codes::INVALID_TO_HEADER,
             &session.session_id,

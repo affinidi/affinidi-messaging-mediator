@@ -1189,8 +1189,11 @@ impl MessageStore for RedisStore {
             from_redis_value(result).map_err(|err| {
                 MediatorError::DatabaseError(
                     error_codes::DB_PARSE_ERROR,
-                    did_hash.into(),
-                    format!("inbox_status response parse failed: {err}"),
+                    "NA".into(),
+                    format!(
+                        "inbox_status response parse failed for DID {}: {err}",
+                        crate::log_pseudonym::hash_pseudonym(did_hash)
+                    ),
                 )
             })?
         };

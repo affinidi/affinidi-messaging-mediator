@@ -45,7 +45,7 @@ pub async fn inbox_fetch_handler(
         Level::DEBUG,
         "inbox_fetch_handler",
         session = session.session_id,
-        did_hash = session.did_hash,
+        did = %affinidi_messaging_mediator_common::log_pseudonym::of_hash(&session.did_hash),
         fetch.limit = body.limit,
         fetch.start_id = body.start_id,
         fetch.delete_policy = body.delete_policy.to_string()

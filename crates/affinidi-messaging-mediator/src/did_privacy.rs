@@ -202,7 +202,12 @@ async fn reset_accounts(
                 MediatorError::InternalError(
                     crate::error_codes::INTERNAL_ERROR,
                     "NA".into(),
-                    format!("removing the DID multiplexing grants of {did_hash}: {e}"),
+                    format!(
+                        "removing the DID multiplexing grants of {}: {e}",
+                        affinidi_messaging_mediator_common::log_pseudonym::hash_pseudonym(
+                            &did_hash
+                        )
+                    ),
                 )
             })?;
         }
