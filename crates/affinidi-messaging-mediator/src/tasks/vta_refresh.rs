@@ -220,7 +220,7 @@ impl VtaRefresher {
         {
             Ok(bundle) => Some(Ok(bundle)),
             Err(LoopbackError::Unavailable(why)) => {
-                debug!("VTA loopback does not apply ({why}); ordinary refresh");
+                warn_loopback_unavailable(&self.service_config.context.id, &why);
                 None
             }
             Err(e) => Some(Err(e.to_string())),
@@ -367,6 +367,21 @@ impl VtaRefresher {
     }
 }
 
+/// Say why the loopback refresh did not apply to a VTA that routes through
+/// this mediator. The ordinary path that runs next has to reach the VTA some
+/// other way — REST, which a self-mediated VTA usually has no URL for and
+/// refuses for its secrets — so its own message ("VTA URL not found", a
+/// fallback to the cached bundle) names the symptom, not the cause. `why`
+/// carries the reason and its fix.
+fn warn_loopback_unavailable(context: &str, why: &str) {
+    warn!(
+        %context,
+        "The VTA is self-mediated through this mediator, but the loopback refresh does not \
+         apply: {why}. Falling back to the ordinary refresh, which cannot normally reach a \
+         self-mediated VTA; runtime secrets stay as they are until this is fixed."
+    );
+}
+
 /// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s
 /// and install them into the runtime resolver. Mirrors the boot path
 /// in `common::config::security::SecurityConfigRaw::convert`.
@@ -393,6 +408,46 @@ async fn install_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A self-mediated VTA the loopback cannot serve is reported at WARN with
+    /// the reason and its fix, not only at DEBUG.
+    #[test]
+    fn an_unavailable_loopback_is_warned_with_its_reason() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let why = "the VTA credential (did:web:example) is not a did:key; re-provision the \
+                   mediator with a did:key VTA credential";
+        tracing::subscriber::with_default(subscriber, || {
+            warn_loopback_unavailable("mediator", why);
+        });
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("self-mediated"), "{logs}");
+        assert!(
+            logs.contains(why),
+            "the reason and its fix are logged: {logs}"
+        );
+    }
 
     #[test]
     fn interval_clamping() {

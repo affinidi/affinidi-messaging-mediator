@@ -35,13 +35,14 @@ use affinidi_messaging_mediator_common::store::types::{DeletionAuthority, Messag
 use affinidi_messaging_mediator_common::types::messages::Folder;
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
 use async_trait::async_trait;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use vta_sdk::client::ClientIdentity;
 use vta_sdk::client::detached::{DetachedRequest, DetachedTrustTasks};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_secrets::DidSecretsBundle;
 
 use crate::SharedData;
+use crate::common::vta_reply_account::{ReplyAccount, ensure_vta_reply_account};
 
 /// The DIDComm binding's envelope type for a Trust Task
 /// (<https://trusttasks.org/binding/didcomm/0.1>): the body is the document.
@@ -76,8 +77,9 @@ pub(crate) enum LoopbackTransport {
 /// Why a loopback refresh did not produce a bundle.
 #[derive(Debug)]
 pub(crate) enum LoopbackError {
-    /// Loopback does not apply here (the credential is not a `did:key`, an
-    /// account is missing): the refresh takes its ordinary path.
+    /// Loopback does not apply here (the credential is not a `did:key`, the
+    /// VTA holds no account): the refresh takes its ordinary path. The text
+    /// names the reason and what fixes it.
     Unavailable(String),
     /// Loopback applied and failed: the refresh counts it as a failure.
     Failed(String),
@@ -144,6 +146,14 @@ pub(crate) fn choose_transports(
 pub(crate) trait Mailbox: Send + Sync {
     /// Whether `did` holds an account here.
     async fn has_account(&self, did: &str) -> Result<bool, String>;
+    /// Make sure the credential's DID, `client_did`, holds an account the VTA
+    /// (`vta_did`) can deliver its reply to
+    /// ([`ensure_vta_reply_account`](crate::common::vta_reply_account::ensure_vta_reply_account)).
+    async fn ensure_reply_account(
+        &self,
+        client_did: &str,
+        vta_did: &str,
+    ) -> Result<ReplyAccount, String>;
     /// Store `data` in `to_did`'s queue, sent by `from_did`, notifying a live
     /// connection of `to_did`.
     async fn deliver(&self, to_did: &str, from_did: &str, data: &str) -> Result<(), String>;
@@ -185,6 +195,36 @@ impl Mailbox for StoreMailbox<'_> {
             .account_exists(&did_hash(did))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn ensure_reply_account(
+        &self,
+        client_did: &str,
+        vta_did: &str,
+    ) -> Result<ReplyAccount, String> {
+        let outcome = ensure_vta_reply_account(
+            self.state.database.as_ref(),
+            client_did,
+            vta_did,
+            self.state.limits().access_list_limit,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        match outcome {
+            ReplyAccount::Created => info!(
+                credential = %client_did,
+                vta_did_hash = %did_hash(vta_did),
+                "VTA loopback: created an account for the mediator's VTA credential to receive \
+                 the VTA's replies; only the VTA may deliver to it"
+            ),
+            ReplyAccount::VtaAdmitted => info!(
+                credential = %client_did,
+                vta_did_hash = %did_hash(vta_did),
+                "VTA loopback: the VTA credential's reply account now admits the VTA"
+            ),
+            ReplyAccount::Existing => {}
+        }
+        Ok(outcome)
     }
 
     async fn deliver(&self, to_did: &str, from_did: &str, data: &str) -> Result<(), String> {
@@ -312,21 +352,31 @@ impl<M: Mailbox> Loopback<'_, M> {
         if !client_did.starts_with("did:key:") {
             // The credential's key-agreement key is derived from its signing
             // seed only for a did:key; any other DID's keys live elsewhere.
-            return Err(LoopbackError::Unavailable(
-                "the VTA credential is not a did:key".into(),
-            ));
+            return Err(LoopbackError::Unavailable(format!(
+                "the VTA credential ({client_did}) is not a did:key; re-provision the mediator \
+                 with a did:key VTA credential"
+            )));
         }
-        for (did, what) in [(client_did, "the VTA credential"), (vta_did, "the VTA")] {
-            match self.mailbox.has_account(did).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(LoopbackError::Unavailable(format!(
-                        "{what} ({did}) holds no account on this mediator"
-                    )));
-                }
-                Err(e) => return Err(failed(format!("account lookup: {e}"))),
+        // The VTA's own account is the VTA's business: without one it is not
+        // served here, and nothing is created for it.
+        match self.mailbox.has_account(vta_did).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(LoopbackError::Unavailable(format!(
+                    "the VTA (DID hash {}) holds no account on this mediator; the VTA must \
+                     connect to this mediator (its account is created when it authenticates)",
+                    did_hash(vta_did)
+                )));
             }
+            Err(e) => return Err(failed(format!("account lookup: {e}"))),
         }
+        // The credential is the mediator's own, so its reply account is made
+        // here when missing: a credential that never connected (a new one,
+        // after a re-provision) has none.
+        self.mailbox
+            .ensure_reply_account(client_did, vta_did)
+            .await
+            .map_err(|e| failed(format!("the VTA credential's reply account: {e}")))?;
 
         let secrets = credential_secrets(credential).await?;
         let tasks = DetachedTrustTasks::new(ClientIdentity::did_key(
@@ -936,6 +986,15 @@ mod tests {
         async fn has_account(&self, did: &str) -> Result<bool, String> {
             Ok(self.accounts.contains(did))
         }
+        async fn ensure_reply_account(
+            &self,
+            client_did: &str,
+            vta_did: &str,
+        ) -> Result<ReplyAccount, String> {
+            ensure_vta_reply_account(self.store.as_ref(), client_did, vta_did, 100)
+                .await
+                .map_err(|e| e.to_string())
+        }
         async fn deliver(&self, to_did: &str, from_did: &str, data: &str) -> Result<(), String> {
             self.store
                 .store_message(
@@ -1443,13 +1502,16 @@ mod tests {
         );
     }
 
+    /// A VTA with no account here is not served by this mediator: the
+    /// loopback does not apply, and no account is made for anyone.
     #[cfg(feature = "didcomm")]
     #[tokio::test]
-    async fn without_accounts_the_loopback_does_not_apply() {
+    async fn without_a_vta_account_the_loopback_does_not_apply() {
         let (client, vta) = (party(), party());
+        let store: Arc<dyn MediatorStore> = Arc::new(crate::store::MemoryStore::new());
         let mailbox = MemMailbox {
-            store: Arc::new(crate::store::MemoryStore::new()),
-            accounts: [vta.did.clone()].into(),
+            store: store.clone(),
+            accounts: HashSet::new(),
         };
         let resolver = resolver().await;
         let result = Loopback {
@@ -1464,7 +1526,136 @@ mod tests {
             LoopbackTransport::DidComm,
         )
         .await;
-        assert!(matches!(result, Err(LoopbackError::Unavailable(_))));
+        match result {
+            Err(LoopbackError::Unavailable(why)) => {
+                assert!(why.contains("the VTA must connect"), "names the fix: {why}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert!(
+            !store.account_exists(&did_hash(&client.did)).await.unwrap(),
+            "no reply account is made when the loopback does not apply"
+        );
+    }
+
+    /// The state after a re-provision: the VTA has its account, the new
+    /// credential has never connected and has none. The refresh makes the
+    /// credential's reply account — admitting only the VTA — and succeeds.
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_credential_without_an_account_gets_one_and_the_refresh_succeeds() {
+        let (client, vta, stranger) = (party(), party(), party());
+        let store: Arc<dyn MediatorStore> = Arc::new(crate::store::MemoryStore::new());
+        let mailbox = Arc::new(MemMailbox {
+            store: store.clone(),
+            accounts: [vta.did.clone()].into(),
+        });
+        let client_hash = did_hash(&client.did);
+        assert!(!store.account_exists(&client_hash).await.unwrap());
+
+        let mock = tokio::spawn(mock_vta(
+            mailbox.clone(),
+            Party {
+                did: vta.did.clone(),
+                seed: vta.seed.clone(),
+            },
+            stranger,
+            client.did.clone(),
+            Answer::Faithfully,
+        ));
+        let resolver = resolver().await;
+        let result = Loopback {
+            mailbox: mailbox.as_ref(),
+            did_resolver: &resolver,
+            mediator_did: MEDIATOR_DID,
+            timeout: Duration::from_secs(10),
+        }
+        .fetch_over(
+            &credential(&client, &vta),
+            "mediator",
+            &[LoopbackTransport::DidComm],
+        )
+        .await;
+        mock.abort();
+
+        let bundle = result.expect("the refresh succeeds once the account exists");
+        assert_eq!(bundle.did, "did:example:operating");
+        assert_eq!(
+            store
+                .get_did_acl(&client_hash)
+                .await
+                .unwrap()
+                .map(|a| a.to_u64()),
+            Some(crate::common::vta_reply_account::reply_account_acls().to_u64()),
+            "the credential's account has the reply-account ACLs"
+        );
+        let admits = |sender: String| {
+            let store = store.clone();
+            let client_hash = client_hash.clone();
+            async move {
+                store
+                    .delivery_decision(&client_hash, Some(&sender))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .access_list_allows
+            }
+        };
+        assert!(
+            admits(did_hash(&vta.did)).await,
+            "the VTA may deliver to it"
+        );
+        assert!(
+            !admits(did_hash(&party().did)).await,
+            "nobody else may deliver to it"
+        );
+    }
+
+    /// A refresh with a credential different from the last one (a rotation or
+    /// a re-provision) is not stranded: each credential gets its own reply
+    /// account, and the earlier one is left as it was.
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_rotated_credential_is_not_stranded() {
+        let vta = party();
+        let store: Arc<dyn MediatorStore> = Arc::new(crate::store::MemoryStore::new());
+        let mailbox = Arc::new(MemMailbox {
+            store: store.clone(),
+            accounts: [vta.did.clone()].into(),
+        });
+        let resolver = resolver().await;
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let client = party();
+            let mock = tokio::spawn(mock_vta(
+                mailbox.clone(),
+                Party {
+                    did: vta.did.clone(),
+                    seed: vta.seed.clone(),
+                },
+                party(),
+                client.did.clone(),
+                Answer::Faithfully,
+            ));
+            let result = Loopback {
+                mailbox: mailbox.as_ref(),
+                did_resolver: &resolver,
+                mediator_did: MEDIATOR_DID,
+                timeout: Duration::from_secs(10),
+            }
+            .fetch_over(
+                &credential(&client, &vta),
+                "mediator",
+                &[LoopbackTransport::DidComm],
+            )
+            .await;
+            mock.abort();
+            result.expect("each credential's refresh succeeds");
+            clients.push(client);
+        }
+        for client in &clients {
+            assert!(store.account_exists(&did_hash(&client.did)).await.unwrap());
+        }
     }
 
     #[cfg(all(feature = "didcomm", feature = "tsp"))]
