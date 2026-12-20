@@ -145,6 +145,7 @@ pub(crate) mod test_counts {
     }
 
     /// `(live_on, live_off)` counted on this thread so far.
+    #[cfg(feature = "memory-backend")]
     pub(crate) fn live() -> (u64, u64) {
         COUNTS.with(|c| c.get())
     }
