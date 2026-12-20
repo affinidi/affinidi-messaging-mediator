@@ -22,7 +22,7 @@ impl Database {
         let _span = span!(
             Level::DEBUG,
             "list_messages",
-            did_hash = did_hash,
+            did = %crate::log_pseudonym::of_hash(did_hash),
             folder = format!("{:?}", folder),
             range = format!("{:?}", range)
         );
@@ -55,17 +55,17 @@ impl Database {
                 .map_err(|err| {
                     event!(
                         Level::ERROR,
-                        "Couldn't get message_list({}) from database for DID_hash {}: {}",
-                        key,
-                        did_hash,
+                        did = %crate::log_pseudonym::of_hash(did_hash),
+                        "Couldn't get a message list from the database: {}",
                         err
                     );
                     MediatorError::database_from_redis(
                         error_codes::DB_OPERATION_ERROR,
-                        did_hash.into(),
+                        "NA".into(),
                         &err,
                         format!(
-                            "Couldn't get message_list({key}) from database for DID_hash {did_hash}: {err}"
+                            "Couldn't get the {folder:?} message list from the database for DID {}: {err}",
+                            crate::log_pseudonym::hash_pseudonym(did_hash)
                         ),
                     )
                 })?;
@@ -79,36 +79,36 @@ impl Database {
             // Redis response is
             // Bulk([bulk(string(id), bulk(string(field), string(field))])
 
-            fn _error<T>(e: T, did: &str, key: &str) -> MediatorError
+            fn _error<T>(e: T, did: &str) -> MediatorError
             where
                 T: std::fmt::Display,
             {
                 event!(
                     Level::ERROR,
-                    "Couldn't parse message_list did({}) folder({}): {}",
-                    did,
-                    key,
+                    did = %crate::log_pseudonym::of_hash(did),
+                    "Couldn't parse a message list: {}",
                     e
                 );
                 MediatorError::DatabaseError(
                     error_codes::DB_PARSE_ERROR,
                     "NA".into(),
                     format!(
-                        "Couldn't parse message_list did({did}) folder({key}): {e}"
+                        "Couldn't parse a message list for DID {}: {e}",
+                        crate::log_pseudonym::hash_pseudonym(did)
                     ),
                 )
             }
 
             let items: Vec<Value> =
-                from_redis_value(db_response).map_err(|e| _error(e, did_hash, &key))?;
+                from_redis_value(db_response).map_err(|e| _error(e, did_hash))?;
 
             for item in items {
                 // item = Bulk(string(id), Bulk(fields...))
-                let item: Vec<Value> = from_redis_value(item).map_err(|e| _error(e, did_hash, &key))?;
+                let item: Vec<Value> = from_redis_value(item).map_err(|e| _error(e, did_hash))?;
                 let mut msg_element = MessageListElement::default();
 
                 let stream_id: String =
-                    from_redis_value(item[0].clone()).map_err(|e| _error(e, did_hash, &key))?;
+                    from_redis_value(item[0].clone()).map_err(|e| _error(e, did_hash))?;
                 match folder {
                     Folder::Inbox => {
                         msg_element.receive_id = Some(stream_id.clone());
@@ -126,7 +126,7 @@ impl Database {
                     .unwrap_or(0);
 
                 let fields: Vec<String> =
-                    from_redis_value(item[1].clone()).map_err(|e| _error(e, did_hash, &key))?;
+                    from_redis_value(item[1].clone()).map_err(|e| _error(e, did_hash))?;
 
                 for (k, v) in fields.iter().tuples() {
                     match k.as_str() {

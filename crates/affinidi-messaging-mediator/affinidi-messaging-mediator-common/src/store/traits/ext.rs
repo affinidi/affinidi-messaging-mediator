@@ -468,7 +468,10 @@ pub trait MediatorStoreExt: MediatorStore {
             MediatorError::InternalError(
                 error_codes::DB_OPERATION_ERROR,
                 "NA".to_string(),
-                format!("account {did_hash} was removed while it was being added"),
+                format!(
+                    "account {} was removed while it was being added",
+                    crate::log_pseudonym::hash_pseudonym(did_hash)
+                ),
             )
         })
     }
