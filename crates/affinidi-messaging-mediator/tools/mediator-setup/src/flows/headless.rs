@@ -195,6 +195,10 @@ pub(crate) async fn run_headless(args: &Args) -> anyhow::Result<()> {
         force_reprovision,
         show_admin_key: args.show_admin_key,
         file_passphrase: None,
+        // Only a sealed handoff's phase 2 re-provisions; a plain recipe
+        // run declares the whole setup.
+        preserve_existing_config: sealed,
+        allow_identity_change: args.allow_identity_change,
     };
 
     #[cfg(not(feature = "vta"))]
@@ -327,6 +331,8 @@ pub(crate) async fn run_setup_key_phase2(args: &Args, key_path: &Path) -> anyhow
         force_reprovision: args.force_reprovision,
         show_admin_key: args.show_admin_key,
         file_passphrase: None,
+        preserve_existing_config: true,
+        allow_identity_change: args.allow_identity_change,
     };
     let completed = generate_and_write_with(&config, Some(&session), &options).await?;
 

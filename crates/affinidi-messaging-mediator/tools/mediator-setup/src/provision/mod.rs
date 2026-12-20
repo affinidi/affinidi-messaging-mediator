@@ -8,6 +8,7 @@
 
 pub(crate) mod artefacts;
 pub(crate) mod backend;
+pub(crate) mod existing;
 pub(crate) mod mint;
 pub(crate) mod summary;
 
@@ -73,6 +74,17 @@ pub(crate) struct GenerateOptions {
     /// The `file://?encrypt=1` passphrase the TUI collected. `None` reads
     /// it from the environment, as the headless flows and the mediator do.
     pub file_passphrase: Option<zeroize::Zeroizing<String>>,
+    /// Re-provision mode: when a `mediator.toml` already exists at the
+    /// config path, install the secrets and update only the identity fields
+    /// of that file (see [`existing`]) instead of regenerating it. On for
+    /// the VTA handoff flows, which are also how a running mediator is
+    /// recovered after a VTA key rotation.
+    pub preserve_existing_config: bool,
+    /// Re-provision mode only: let the run replace a `mediator_did` or
+    /// `server.admin_did` the existing config already sets with a different
+    /// DID (`--allow-identity-change`). Without it such a run is refused
+    /// before anything is stored.
+    pub allow_identity_change: bool,
 }
 
 impl GenerateOptions {
@@ -84,6 +96,8 @@ impl GenerateOptions {
             force_reprovision: false,
             show_admin_key: false,
             file_passphrase: None,
+            preserve_existing_config: false,
+            allow_identity_change: false,
         }
     }
 }
@@ -152,10 +166,50 @@ pub(crate) async fn generate_and_write_with(
     options: &GenerateOptions,
 ) -> anyhow::Result<Completed> {
     config.check_key_suites()?;
+    // Read an existing config first: an unparseable one stops the run
+    // before anything is minted or stored.
+    let existing = if options.preserve_existing_config {
+        existing::ExistingConfig::load(std::path::Path::new(&config.config_path))?
+    } else {
+        None
+    };
+    let resolved;
+    let config = match &existing {
+        Some(existing) => {
+            out!(
+                "  Re-provisioning the existing {}: only the secrets and the identity \
+                 fields change; every other setting is kept.",
+                existing.path.display()
+            );
+            let (adjusted, notes) = existing.resolve_admin(config)?;
+            for note in notes {
+                out!("  \x1b[2m{note}\x1b[0m");
+                tracing::info!("{note}");
+            }
+            resolved = adjusted;
+            &resolved
+        }
+        None => config,
+    };
     let store = open_guarded_backend(config, vta_session, options).await?;
     let artefacts = mint_artefacts(config, vta_session).await?;
+    // Before anything is stored: a re-provision that would answer as a
+    // different mediator, or hand it a different admin, stops here.
+    if let Some(existing) = &existing {
+        existing.check_identity(
+            &artefacts.mediator_did,
+            artefacts.admin_did.as_deref(),
+            options.allow_identity_change,
+        )?;
+    }
     provision_secret_backend(&store, config, &artefacts, vta_session).await?;
-    write_config_artefacts(config, &artefacts, options.save_recipe)?;
+    write_config_artefacts(
+        config,
+        &artefacts,
+        options.save_recipe,
+        existing.is_some(),
+        options.allow_identity_change,
+    )?;
     print_completion_summary(config, &artefacts, vta_session, options.show_admin_key);
     Ok(Completed {
         publish_failure: publish_minted(config, &artefacts).await,
@@ -907,6 +961,182 @@ mod generate_and_write_tests {
         let toml = std::fs::read_to_string(dir.join("conf").join("mediator.toml")).unwrap();
         assert!(!toml.contains(session.admin_did()), "{toml}");
         assert!(dir.join("conf").join("admin-monitor.json").exists());
+    }
+
+    // ── Re-provisioning keeps the operator's mediator.toml ────────────
+
+    /// The 2026-12-20 staging incident: phase 2 of a sealed-export recovery
+    /// (new VTA credential after a key rotation) regenerated the live
+    /// mediator.toml from the template, resetting ACLs, CORS, the admin DID,
+    /// `functions_file` and the privacy mode. Phase 2 now updates only what
+    /// follows the new identity, at the `--config` path.
+    #[cfg(feature = "vta")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn reprovision_keeps_operator_settings_and_writes_the_config_path() {
+        let cwd = CwdGuard::new();
+        let dir = cwd.dir().to_path_buf();
+        let mut config = did_peer_config(&dir);
+        config.use_vta = true;
+        config.vta_mode = Some(VtaMode::SealedExport);
+        // The live config, away from the recipe's default `conf/` path.
+        let live = dir.join("mediator").join("conf").join("mediator.toml");
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        config.config_path = live.to_string_lossy().into_owned();
+        // Recipe defaults that used to overwrite the operator's choices.
+        config.network_mode = NETWORK_MODE_CLOSED.into();
+        config.cors_mode = CORS_MODE_NONE.into();
+        config.admin_did_mode = Some(AdminMode::Generate);
+
+        let backend = config_writer::build_backend_url(&config);
+        let original = format!(
+            r#"mediator_did = "did://did:peer:2.Vold"
+
+[secrets]
+backend = "{backend}"
+
+[server]
+listen_address = "0.0.0.0:7037"
+admin_did = "did://did:webvh:QmAdmin:admin.example.com"
+
+[database]
+database_url = "redis://127.0.0.1/"
+functions_file = "/opt/mediator/atm-functions.lua"
+
+[security]
+mediator_acl_mode = "explicit_deny"
+global_acl_default = "ALLOW_ALL"
+cors_allow_origin = "*"
+did_privacy_mode = "off"
+"#
+        );
+        std::fs::write(&live, &original).unwrap();
+
+        let session = admin_only_session();
+        // This run mints a new mediator DID, so without the flag it is
+        // refused before anything is stored, and the config is untouched.
+        let refused = GenerateOptions {
+            preserve_existing_config: true,
+            allow_identity_change: false,
+            ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+        };
+        let err = match generate_and_write_with(&config, Some(&session), &refused).await {
+            Err(e) => e,
+            Ok(_) => panic!("a different mediator DID must be refused without the flag"),
+        };
+        assert!(err.to_string().contains("--allow-identity-change"), "{err}");
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), original);
+
+        let options = GenerateOptions {
+            preserve_existing_config: true,
+            allow_identity_change: true,
+            ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+        };
+        generate_and_write_with(&config, Some(&session), &options)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+
+        let written = std::fs::read_to_string(&live).unwrap();
+        let doc: toml::Value = toml::from_str(&written).unwrap();
+        let sec = &doc["security"];
+        assert_eq!(sec["mediator_acl_mode"].as_str(), Some("explicit_deny"));
+        assert_eq!(sec["global_acl_default"].as_str(), Some("ALLOW_ALL"));
+        assert_eq!(sec["cors_allow_origin"].as_str(), Some("*"));
+        assert_eq!(sec["did_privacy_mode"].as_str(), Some("off"));
+        assert_eq!(
+            doc["database"]["functions_file"].as_str(),
+            Some("/opt/mediator/atm-functions.lua")
+        );
+        assert_eq!(
+            doc["server"]["admin_did"].as_str(),
+            Some("did://did:webvh:QmAdmin:admin.example.com")
+        );
+        // The new identity is installed: a fresh mediator DID, and the VTA
+        // credential in the backend.
+        let did = doc["mediator_did"].as_str().unwrap();
+        assert!(did.starts_with("did://did:peer:") && did != "did://did:peer:2.Vold");
+        assert_eq!(
+            written,
+            original.replace("did://did:peer:2.Vold", did),
+            "only mediator_did may change"
+        );
+        let store = secret_backend::open_secret_backend(&backend, None).unwrap();
+        let cred = store.load_admin_credential().await.unwrap().unwrap();
+        assert_eq!(cred.did, session.admin_did());
+
+        // A timestamped backup of the old file sits beside it.
+        let backups: Vec<_> = std::fs::read_dir(live.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("mediator.toml.bak."))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        let backup = live.parent().unwrap().join(&backups[0]);
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
+        // No new admin was minted, and the recipe's default path untouched.
+        assert!(!live.parent().unwrap().join("admin-monitor.json").exists());
+        assert!(!dir.join("conf").join("mediator.toml").exists());
+    }
+
+    /// Without an existing file, the same run writes a full config.
+    #[cfg(feature = "vta")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn reprovision_mode_writes_a_fresh_config_when_there_is_none() {
+        let cwd = CwdGuard::new();
+        let dir = cwd.dir().to_path_buf();
+        let mut config = did_peer_config(&dir);
+        config.use_vta = true;
+        config.vta_mode = Some(VtaMode::SealedExport);
+        let options = GenerateOptions {
+            preserve_existing_config: true,
+            allow_identity_change: false,
+            ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+        };
+        generate_and_write_with(&config, Some(&admin_only_session()), &options)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let toml = std::fs::read_to_string(&config.config_path).unwrap();
+        let doc: toml::Value = toml::from_str(&toml).unwrap();
+        assert!(
+            doc["server"]["admin_did"]
+                .as_str()
+                .unwrap()
+                .starts_with("did://did:key:")
+        );
+        assert!(dir.join("conf").join("admin-monitor.json").exists());
+    }
+
+    /// An existing config that cannot be parsed stops the run before any
+    /// secret is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn reprovision_refuses_an_unparseable_existing_config() {
+        let cwd = CwdGuard::new();
+        let dir = cwd.dir().to_path_buf();
+        let config = did_peer_config(&dir);
+        std::fs::create_dir_all(dir.join("conf")).unwrap();
+        std::fs::write(&config.config_path, "[server\n").unwrap();
+        let options = GenerateOptions {
+            preserve_existing_config: true,
+            allow_identity_change: false,
+            ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+        };
+        assert!(
+            generate_and_write_with(&config, None, &options)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config.config_path).unwrap(),
+            "[server\n"
+        );
+        assert!(!std::path::Path::new(&config.secret_file_path).exists());
     }
 
     // ── #166: no placeholder DIDs ─────────────────────────────────────

@@ -135,7 +135,12 @@ pub struct Args {
     /// Phase 2 of a sealed-handoff setup: path to the armored
     /// `bundle.armor` returned by the VTA operator. When present,
     /// `--from` switches from phase 1 (emit request) to phase 2
-    /// (open bundle, write mediator config). Requires `--from`.
+    /// (open bundle, write mediator config). Requires `--from`. When the
+    /// config (`--config` or `output.config_path`) already exists, only the
+    /// secrets are installed and only its identity fields (mediator DID,
+    /// secrets backend, self-hosted DID log) are updated; every other
+    /// setting, the admin DID included, is kept, and the old file is backed
+    /// up first.
     #[arg(long, value_name = "PATH", requires = "from")]
     pub bundle: Option<PathBuf>,
 
@@ -187,7 +192,8 @@ pub struct Args {
     /// the did:key from `--setup-key-out`, then provision the mediator —
     /// its own DID from `--did-method` (peer or webvh) plus the VTA admin
     /// credential, stored in the secret backend — and write the config.
-    /// The key file is deleted once everything is written. Requires
+    /// The key file is deleted once everything is written. An existing
+    /// config is updated in place as with `--bundle`. Requires
     /// `--vta-did`, `--mediator-url` and `--did-method`; takes the other
     /// flags and `--set`, or a recipe via `--from`.
     ///
@@ -212,6 +218,14 @@ pub struct Args {
     /// previously-issued JWTs would stop verifying.
     #[arg(long)]
     pub force_reprovision: bool,
+
+    /// Re-provision only (`--bundle`, `--setup-key-file`): let the run
+    /// replace the `mediator_did` or `[server].admin_did` an existing
+    /// `mediator.toml` already sets with a different DID. Without it such a
+    /// run is refused before anything is stored: a re-provision normally
+    /// re-keys the same mediator and keeps the operator's admin.
+    #[arg(long)]
+    pub allow_identity_change: bool,
 
     /// Print the generated admin private key at the end of the run. Only
     /// honoured when stdout is a terminal; the key is always stored in the
