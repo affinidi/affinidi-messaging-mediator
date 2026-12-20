@@ -452,6 +452,42 @@ mod tests {
     }
 
     #[test]
+    fn config_flag_overrides_the_recipe_config_path_in_sealed_phase_2() {
+        // A sealed-export recipe pointing at one path, phase 2 run with
+        // `--config` naming the live config: the run writes `--config`.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("r.toml");
+        std::fs::write(
+            &path,
+            "[deployment]\ntype = \"server\"\nuse_vta = true\nvta_mode = \"sealed-export\"\n\
+             [identity]\ndid_method = \"vta\"\n[output]\nconfig_path = \"conf/mediator.toml\"\n",
+        )
+        .unwrap();
+        let live = dir
+            .path()
+            .join("mediator")
+            .join("conf")
+            .join("mediator.toml");
+        let built = build(
+            &args(&[
+                "--from",
+                path.to_str().unwrap(),
+                "--bundle",
+                "bundle.armor",
+                "--digest",
+                "ab",
+                "--config",
+                live.to_str().unwrap(),
+            ]),
+            Mode::Recipe,
+        )
+        .unwrap();
+        assert_eq!(built.recipe.output.config_path, live.to_str().unwrap());
+        let config = crate::recipe::to_wizard_config(&built.recipe).unwrap();
+        assert_eq!(config.config_path, live.to_str().unwrap());
+    }
+
+    #[test]
     fn a_mistyped_set_key_is_an_error() {
         let err = build(
             &args(&[

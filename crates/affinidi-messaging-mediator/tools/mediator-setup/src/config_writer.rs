@@ -164,6 +164,184 @@ pub fn write_config(
     Ok(vec![path.to_path_buf(), lua_path])
 }
 
+/// One field a re-provision changed in an existing `mediator.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigChange {
+    /// The dotted key, e.g. `server.admin_did`.
+    pub key: &'static str,
+    /// The value before, `None` when the key was absent. Display-safe
+    /// (a backend URL is redacted).
+    pub old: Option<String>,
+    /// The value written. Display-safe.
+    pub new: String,
+}
+
+/// An existing `mediator.toml` with only the identity fields of a
+/// re-provision applied.
+pub struct ConfigUpdate {
+    /// The updated document, the operator's comments and layout kept.
+    pub content: String,
+    /// The fields that changed. Empty when the file needs no rewrite.
+    pub changes: Vec<ConfigChange>,
+    /// Fields left alone that the operator should look at.
+    pub notes: Vec<String>,
+}
+
+/// Apply a re-provision to an existing `mediator.toml` (`existing`) instead
+/// of regenerating it from the template.
+///
+/// Re-provisioning an existing mediator — phase 2 of a sealed handoff after
+/// the VTA rotated its keys, or a `--setup-key-file` run — installs new
+/// secrets. The operator's settings (ACL mode and defaults, CORS,
+/// `functions_file`, privacy mode, limits, listen address, …) are not the
+/// wizard's to reset, so only the fields that follow the new identity are
+/// touched, and only when their value actually differs:
+///
+/// - `mediator_did`, when it is empty or a `did://` value. A reference
+///   (`aws_parameter_store://…`) is left alone and reported in `notes`.
+/// - `[secrets].backend`: where this run stored the secrets.
+/// - `[server].admin_did`, only when the run resolved an admin DID
+///   ([`GeneratedValues::admin_did`] is `Some`). `None` never removes it.
+/// - `[server].did_web_self_hosted`, only when the new DID's log is served
+///   by this mediator. Otherwise left as it is.
+pub fn update_existing_toml(
+    existing: &str,
+    config: &WizardConfig,
+    generated: &GeneratedValues,
+) -> anyhow::Result<ConfigUpdate> {
+    use affinidi_messaging_mediator_common::redact::redact_url;
+
+    let mut doc: DocumentMut = existing
+        .parse()
+        .map_err(|e| anyhow::anyhow!("Failed to parse the existing {}: {e}", config.config_path))?;
+    let mut changes = Vec::new();
+    let mut notes = Vec::new();
+
+    // ── mediator_did ───────────────────────────────────────────────────
+    let new_did = format!("did://{}", generated.mediator_did);
+    let current = doc
+        .get("mediator_did")
+        .and_then(|i| i.as_str())
+        .map(str::to_string);
+    match current.as_deref() {
+        Some(cur) if cur == new_did => {}
+        Some(cur) if !cur.is_empty() && !cur.starts_with("did://") => notes.push(format!(
+            "mediator_did is a reference ({cur}); left as it is. It must resolve to {}.",
+            generated.mediator_did
+        )),
+        _ => {
+            set_string(doc.as_table_mut(), "mediator_did", &new_did)?;
+            changes.push(ConfigChange {
+                key: "mediator_did",
+                old: current.filter(|c| !c.is_empty()),
+                new: new_did,
+            });
+        }
+    }
+
+    // ── [secrets].backend ──────────────────────────────────────────────
+    let backend_url = runtime_backend_url(config);
+    let secrets = section_mut(&mut doc, "secrets")?;
+    let current = secrets
+        .get("backend")
+        .and_then(|i| i.as_str())
+        .map(str::to_string);
+    if current.as_deref() != Some(backend_url.as_str()) {
+        set_string(secrets, "backend", &backend_url)?;
+        changes.push(ConfigChange {
+            key: "secrets.backend",
+            old: current.as_deref().map(redact_url),
+            new: redact_url(&backend_url),
+        });
+    }
+
+    // ── [server] ───────────────────────────────────────────────────────
+    let server = section_mut(&mut doc, "server")?;
+    if let Some(admin) = generated.admin_did.as_deref() {
+        let current = server
+            .get("admin_did")
+            .and_then(|i| i.as_str())
+            .map(str::to_string);
+        let bare = current
+            .as_deref()
+            .map(|c| c.strip_prefix("did://").unwrap_or(c));
+        if bare != Some(admin) {
+            let new = format!("did://{admin}");
+            set_string(server, "admin_did", &new)?;
+            changes.push(ConfigChange {
+                key: "server.admin_did",
+                old: current.filter(|c| !c.is_empty()),
+                new,
+            });
+        }
+    }
+    if let Some(self_hosted) = self_hosted_log_value(config, generated) {
+        let current = server
+            .get("did_web_self_hosted")
+            .and_then(|i| i.as_str())
+            .map(str::to_string);
+        if current.as_deref() != Some(self_hosted.as_str()) {
+            set_string(server, "did_web_self_hosted", &self_hosted)?;
+            changes.push(ConfigChange {
+                key: "server.did_web_self_hosted",
+                old: current,
+                new: self_hosted,
+            });
+        }
+    }
+
+    Ok(ConfigUpdate {
+        content: doc.to_string(),
+        changes,
+        notes,
+    })
+}
+
+/// The `[name]` table of `doc`, created when absent. Refuses a key of that
+/// name that is not a table rather than replace it.
+fn section_mut<'a>(
+    doc: &'a mut DocumentMut,
+    name: &str,
+) -> anyhow::Result<&'a mut toml_edit::Table> {
+    let item = doc
+        .as_table_mut()
+        .entry(name)
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    item.as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("[{name}] in the existing config is not a table"))
+}
+
+/// Set `key` in `table` to the string `new`, keeping the comment after the
+/// old value. Refuses to replace a non-value (a sub-table) of that name.
+fn set_string(table: &mut toml_edit::Table, key: &str, new: &str) -> anyhow::Result<()> {
+    match table.get_mut(key) {
+        Some(item) if item.is_value() => {
+            let decor = item.as_value().map(|v| v.decor().clone());
+            *item = toml_edit::value(new);
+            if let (Some(decor), Some(value)) = (decor, item.as_value_mut()) {
+                *value.decor_mut() = decor;
+            }
+        }
+        Some(_) => anyhow::bail!("`{key}` in the existing config is not a value"),
+        None => {
+            table.insert(key, toml_edit::value(new));
+        }
+    }
+    Ok(())
+}
+
+/// Write the Redis Lua functions next to the config unless a copy is
+/// already there: an operator may have customised it, and a re-provision
+/// leaves the operator's files alone.
+pub fn write_lua_if_absent(config: &WizardConfig) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let lua_path = config_dir(config).join("atm-functions.lua");
+    if lua_path.exists() {
+        return Ok(None);
+    }
+    crate::secure_fs::write_public(&lua_path, ATM_FUNCTIONS_LUA)?;
+    Ok(Some(lua_path))
+}
+
 /// Get the config directory from the config path.
 pub(crate) fn config_dir(config: &WizardConfig) -> std::path::PathBuf {
     dir_of(Path::new(&config.config_path)).to_path_buf()
@@ -210,36 +388,7 @@ fn generate_toml(config: &WizardConfig, generated: &GeneratedValues) -> anyhow::
             server.as_table_like_mut().map(|t| t.remove("admin_did"));
         }
 
-        // Self-hosted DID log. Two conditions must both hold before the
-        // wizard activates the line:
-        //   1. A `did.jsonl` was written next to the config (either the
-        //      did:webvh self-host generator or the VTA-managed
-        //      serverless path).
-        //   2. The DID's host matches the public URL host — i.e. this
-        //      mediator can plausibly serve `/.well-known/did.json`
-        //      for that DID. When the VTA delegates webvh hosting to a
-        //      different domain, the mediator must not advertise itself
-        //      as the authority.
-        // Otherwise the line stays commented (template default), which
-        // is also the safe outcome when public_url isn't set or the DID
-        // shape doesn't expose a host.
-        let should_self_host = generated.did_log_path.is_some()
-            && self_host_domain_match(&generated.mediator_did, &config.public_url);
-        if should_self_host {
-            // Point the runtime at the published log target when the recipe
-            // set one: every supported `did_log_target` scheme (`s3://`,
-            // `aws_parameter_store://`, `file://`) is readable by the
-            // runtime's `read_document`, and on ephemeral compute the local
-            // `did.jsonl` dies with the one-shot setup task while the
-            // published object survives. Without a target, the local copy is
-            // the only source there is — named by the path it was written
-            // to (or its in-container path), so it does not depend on the
-            // directory the mediator is started from.
-            let self_hosted = config
-                .did_log_target
-                .as_deref()
-                .or(generated.did_log_path.as_deref())
-                .unwrap_or_default();
+        if let Some(self_hosted) = self_hosted_log_value(config, generated) {
             server["did_web_self_hosted"] = toml_edit::value(self_hosted);
         } else {
             server
@@ -378,6 +527,41 @@ fn generate_toml(config: &WizardConfig, generated: &GeneratedValues) -> anyhow::
     }
 
     Ok(doc.to_string())
+}
+
+/// The `[server].did_web_self_hosted` value for this setup, or `None` when
+/// the mediator must not serve its own DID log.
+///
+/// Two conditions must both hold:
+///   1. A `did.jsonl` was written next to the config (either the did:webvh
+///      self-host generator or the VTA-managed serverless path).
+///   2. The DID's host matches the public URL host — i.e. this mediator can
+///      plausibly serve `/.well-known/did.json` for that DID. When the VTA
+///      delegates webvh hosting to a different domain, the mediator must
+///      not advertise itself as the authority.
+///
+/// The value points the runtime at the published log target when the
+/// recipe set one: every supported `did_log_target` scheme (`s3://`,
+/// `aws_parameter_store://`, `file://`) is readable by the runtime's
+/// `read_document`, and on ephemeral compute the local `did.jsonl` dies with
+/// the one-shot setup task while the published object survives. Without a
+/// target, the local copy is the only source there is — named by the path it
+/// was written to (or its in-container path), so it does not depend on the
+/// directory the mediator is started from.
+fn self_hosted_log_value(config: &WizardConfig, generated: &GeneratedValues) -> Option<String> {
+    let should_self_host = generated.did_log_path.is_some()
+        && self_host_domain_match(&generated.mediator_did, &config.public_url);
+    if !should_self_host {
+        return None;
+    }
+    Some(
+        config
+            .did_log_target
+            .as_deref()
+            .or(generated.did_log_path.as_deref())
+            .unwrap_or_default()
+            .to_string(),
+    )
 }
 
 /// True when the mediator's DID and the public URL resolve to the same
@@ -892,6 +1076,131 @@ mod tests {
             ..WizardConfig::default()
         };
         assert_eq!(build_backend_url(&cfg), "keyring://affinidi-mediator");
+    }
+
+    /// An operator's live config: every non-default setting the sealed
+    /// phase-2 recovery used to reset (2026-12-20 staging incident).
+    const OPERATOR_CONFIG: &str = r#"# operator header comment
+mediator_did = "did://did:webvh:QmOld:mediator.example.com"
+
+[secrets]
+backend = "aws_secrets://us-east-1/prod/mediator/"
+
+[server]
+listen_address = "0.0.0.0:8080"
+api_prefix = "/"
+# the operator's own admin
+admin_did = "did://did:webvh:QmAdmin:admin.example.com"
+
+[database]
+database_url = "redis://redis.internal/"
+functions_file = "/opt/mediator/atm-functions.lua"
+
+[security]
+mediator_acl_mode = "explicit_deny"
+global_acl_default = "ALLOW_ALL"
+cors_allow_origin = "*" # wide open on purpose
+did_privacy_mode = "off"
+"#;
+
+    fn reprovision_config() -> WizardConfig {
+        WizardConfig {
+            config_path: "/srv/mediator/conf/mediator.toml".into(),
+            secret_storage: Some(SecretScheme::Aws),
+            secret_aws_region: "us-east-1".into(),
+            secret_aws_namespace: "prod/mediator/".into(),
+            // Setup defaults that must not reach the existing file.
+            network_mode: NETWORK_MODE_CLOSED.into(),
+            cors_mode: CORS_MODE_NONE.into(),
+            listen_address: "0.0.0.0:7037".into(),
+            admin_did_mode: Some(AdminMode::Generate),
+            ..WizardConfig::default()
+        }
+    }
+
+    #[test]
+    fn update_existing_toml_changes_only_the_identity() {
+        let config = reprovision_config();
+        let generated = GeneratedValues {
+            mediator_did: "did:webvh:QmNew:mediator.example.com".into(),
+            admin_did: None,
+            ..test_generated()
+        };
+        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated).unwrap();
+        assert_eq!(
+            update.changes,
+            vec![ConfigChange {
+                key: "mediator_did",
+                old: Some("did://did:webvh:QmOld:mediator.example.com".into()),
+                new: "did://did:webvh:QmNew:mediator.example.com".into(),
+            }]
+        );
+        let expected = OPERATOR_CONFIG.replace("QmOld", "QmNew");
+        assert_eq!(update.content, expected, "nothing else may change");
+    }
+
+    #[test]
+    fn update_existing_toml_with_the_same_identity_is_a_no_op() {
+        let config = reprovision_config();
+        let generated = GeneratedValues {
+            mediator_did: "did:webvh:QmOld:mediator.example.com".into(),
+            admin_did: Some("did:webvh:QmAdmin:admin.example.com".into()),
+            ..test_generated()
+        };
+        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated).unwrap();
+        assert!(update.changes.is_empty(), "{:?}", update.changes);
+        assert_eq!(update.content, OPERATOR_CONFIG);
+    }
+
+    #[test]
+    fn update_existing_toml_reports_an_explicit_admin_and_backend_change() {
+        let mut config = reprovision_config();
+        config.secret_aws_namespace = "prod/mediator-v2/".into();
+        let generated = GeneratedValues {
+            mediator_did: "did:webvh:QmOld:mediator.example.com".into(),
+            admin_did: Some("did:key:z6MkVtaCredential".into()),
+            ..test_generated()
+        };
+        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated).unwrap();
+        let keys: Vec<_> = update.changes.iter().map(|c| c.key).collect();
+        assert_eq!(keys, vec!["secrets.backend", "server.admin_did"]);
+        let doc: toml::Value = toml::from_str(&update.content).unwrap();
+        assert_eq!(
+            doc["server"]["admin_did"].as_str(),
+            Some("did://did:key:z6MkVtaCredential")
+        );
+        assert_eq!(
+            doc["secrets"]["backend"].as_str(),
+            Some("aws_secrets://us-east-1/prod/mediator-v2/")
+        );
+        assert_eq!(
+            doc["security"]["global_acl_default"].as_str(),
+            Some("ALLOW_ALL")
+        );
+        // The comment above the key survives the rewrite.
+        assert!(
+            update
+                .content
+                .contains("# the operator's own admin\nadmin_did")
+        );
+    }
+
+    #[test]
+    fn update_existing_toml_leaves_a_mediator_did_reference_alone() {
+        let existing = OPERATOR_CONFIG.replace(
+            "did://did:webvh:QmOld:mediator.example.com",
+            "aws_parameter_store:///mediator/did",
+        );
+        let generated = GeneratedValues {
+            mediator_did: "did:webvh:QmNew:mediator.example.com".into(),
+            admin_did: None,
+            ..test_generated()
+        };
+        let update = update_existing_toml(&existing, &reprovision_config(), &generated).unwrap();
+        assert!(update.changes.is_empty());
+        assert_eq!(update.content, existing);
+        assert_eq!(update.notes.len(), 1);
+        assert!(update.notes[0].contains("did:webvh:QmNew"));
     }
 
     fn test_generated() -> GeneratedValues {

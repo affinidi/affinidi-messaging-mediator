@@ -166,10 +166,17 @@ pub(crate) fn backup_existing(path: &Path) -> anyhow::Result<Option<PathBuf>> {
 /// `atm-functions.lua`, the authorization VC archive, the admin monitor
 /// profile, the build recipe (when requested), the Docker files (container
 /// deployments) and, last, the uninstall manifest listing all of them.
+///
+/// With `update_existing` (a re-provision over an existing `mediator.toml`,
+/// see [`crate::provision::existing`]) the config is updated in place —
+/// only its identity fields, each change reported — and the operator's
+/// other files (TLS certificates, `atm-functions.lua`, Docker files) are
+/// left as they are.
 pub(crate) fn write_config_artefacts(
     config: &app::WizardConfig,
     artefacts: &MintedArtefacts,
     save_recipe: bool,
+    update_existing: bool,
 ) -> anyhow::Result<()> {
     let conf_dir = config_writer::config_dir(config);
     secure_fs::create_private_dir_all(&conf_dir)
@@ -179,7 +186,11 @@ pub(crate) fn write_config_artefacts(
     // Self-signed SSL (when requested). The files go in `keys/` **beside
     // `mediator.toml`**, and the paths written into it are relative to that
     // file — the rule the mediator resolves every configured path by.
-    let (ssl_cert_path, ssl_key_path) = if config.ssl_mode == Some(SslMode::SelfSigned) {
+    // A re-provision keeps the existing config's TLS settings, so it has no
+    // use for (and must not overwrite) a new certificate.
+    let (ssl_cert_path, ssl_key_path) = if config.ssl_mode == Some(SslMode::SelfSigned)
+        && !update_existing
+    {
         let keys_dir = conf_dir.join("keys");
         let (cert, key) = generators::ssl::generate_self_signed_cert(&keys_dir.to_string_lossy())?;
         written.push(PathBuf::from(cert));
@@ -216,10 +227,14 @@ pub(crate) fn write_config_artefacts(
     };
 
     let config_path = Path::new(&config.config_path);
-    if let Some(backup) = backup_existing(config_path)? {
-        written.push(backup);
+    if update_existing && config_path.exists() {
+        written.extend(update_existing_config(config, config_path, &generated)?);
+    } else {
+        if let Some(backup) = backup_existing(config_path)? {
+            written.push(backup);
+        }
+        written.extend(config_writer::write_config(config, &generated)?);
     }
-    written.extend(config_writer::write_config(config, &generated)?);
 
     // Optional did:web export. When the operator asked for it and the
     // minted DID is a did:webvh (local generator or VTA-managed webvh
@@ -300,8 +315,9 @@ pub(crate) fn write_config_artefacts(
         written.push(recipe_path);
     }
 
-    // Docker files for container deployments, next to the config.
-    if config.deployment_type == Some(Deployment::Container) {
+    // Docker files for container deployments, next to the config. A
+    // re-provision leaves the operator's copies alone.
+    if config.deployment_type == Some(Deployment::Container) && !update_existing {
         written.extend(docker::generate_dockerfile(config, &conf_dir)?);
     }
 
@@ -317,6 +333,49 @@ pub(crate) fn write_config_artefacts(
 
     reprovision::write_manifest(config_path, &written)?;
     Ok(())
+}
+
+/// Apply a re-provision's identity fields to the existing config at
+/// `config_path`, keeping every other setting. Reports each change and
+/// backs the old file up first; writes nothing when nothing changed.
+/// Returns the paths written (backup, config, a missing Lua file).
+fn update_existing_config(
+    config: &app::WizardConfig,
+    config_path: &Path,
+    generated: &config_writer::GeneratedValues,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    let existing = std::fs::read_to_string(config_path)
+        .with_context(|| format!("could not read {}", config_path.display()))?;
+    let update = config_writer::update_existing_toml(&existing, config, generated)?;
+    for note in &update.notes {
+        err!("  \x1b[33mNote:\x1b[0m {note}");
+        tracing::warn!("{note}");
+    }
+    if update.changes.is_empty() {
+        out!(
+            "  \x1b[32m\u{2714}\x1b[0m {} already names the new identity; left unchanged",
+            config_path.display()
+        );
+    } else {
+        if let Some(backup) = backup_existing(config_path)? {
+            written.push(backup);
+        }
+        crate::secure_fs::write_sensitive(config_path, &update.content)
+            .with_context(|| format!("could not write {}", config_path.display()))?;
+        out!(
+            "  \x1b[32m\u{2714}\x1b[0m Updated {} (every other setting kept):",
+            config_path.display()
+        );
+        for change in &update.changes {
+            let old = change.old.as_deref().unwrap_or("(unset)");
+            out!("    {}: {old} -> {}", change.key, change.new);
+            tracing::info!(key = change.key, old, new = %change.new, "mediator.toml field changed");
+        }
+        written.push(config_path.to_path_buf());
+    }
+    written.extend(config_writer::write_lua_if_absent(config)?);
+    Ok(written)
 }
 
 #[cfg(test)]
