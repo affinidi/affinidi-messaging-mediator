@@ -435,22 +435,23 @@ impl MediatorError {
     /// The error as a log line shows it. A problem report shows its log
     /// message, not `Display`: the report's args go to the client and can
     /// carry raw DIDs. A `DIDError` names its DID, so the log shows the DID's
-    /// hash, in the field and wherever the reason echoes it. Every other
+    /// keyed pseudonym ([`crate::log_pseudonym`]), in the field and wherever
+    /// the reason echoes it. Every other
     /// variant carries free text that the mediator writes without a customer
     /// DID, and shows its `Display`.
     pub fn log_text(&self) -> String {
         match self {
             Self::MediatorError(.., log) => log.clone(),
             Self::DIDError(_, _, did, reason) => {
-                use crate::did_identity::{did_hash, hash_did_in};
+                use crate::log_pseudonym::{of_did, redact_did_in};
                 let shown = if did.starts_with("did:") {
-                    did_hash(did)
+                    of_did(did).to_string()
                 } else {
                     did.clone()
                 };
                 format!(
                     "DID error: did({shown}) Reason: {}",
-                    hash_did_in(reason, did)
+                    redact_did_in(reason, did)
                 )
             }
             other => other.to_string(),
@@ -493,7 +494,8 @@ impl IntoResponse for AppError {
                 parts.push(format!("session_id={sid}"));
             }
             if let Some(ref dh) = ctx.did_hash {
-                parts.push(format!("did_hash={dh}"));
+                // A keyed pseudonym, never the hash (`crate::log_pseudonym`).
+                parts.push(format!("did={}", crate::log_pseudonym::of_hash(dh)));
             }
             if parts.is_empty() {
                 String::new()
@@ -834,12 +836,21 @@ impl IntoResponse for AppError {
                 http_code,
                 log_text,
             ) => {
-                event!(Level::WARN, "{}{}", log_text, ctx_log);
                 // Read before the report is serialised away: a queue-full
                 // refusal carries a pacing hint, and the code is what
                 // identifies it.
-                retry_after_secs = queue_full_retry_after_secs(&problem_report.code)
-                    .or_else(|| storage_busy_retry_after_secs(&problem_report.code));
+                let queue_full = queue_full_retry_after_secs(&problem_report.code);
+                if queue_full.is_some() {
+                    // The gate that refused it already logged it, rate-limited
+                    // per sender and recipient (`event="queue.refused"`); a
+                    // second WARN per refusal is what made a full queue flood
+                    // the log.
+                    event!(Level::DEBUG, "{}{}", log_text, ctx_log);
+                } else {
+                    event!(Level::WARN, "{}{}", log_text, ctx_log);
+                }
+                retry_after_secs =
+                    queue_full.or_else(|| storage_busy_retry_after_secs(&problem_report.code));
                 ErrorResponse {
                     http_code,
                     session_id,
@@ -1432,7 +1443,8 @@ mod tests {
         assert!(log.contains("abc123"), "{log}");
     }
 
-    /// A `DIDError` logs the hash of the DID it names, never the DID.
+    /// A `DIDError` logs the pseudonym of the DID it names, never the DID or
+    /// its hash.
     #[test]
     fn test_log_text_hashes_the_did_of_a_did_error() {
         let did = "did:example:alice";
@@ -1440,11 +1452,14 @@ mod tests {
             MediatorError::DIDError(1, "s".into(), did.into(), format!("couldn't resolve {did}"));
         let log = err.log_text();
         assert!(!log.contains(did), "{log}");
-        assert_eq!(
-            log.matches(&crate::did_identity::did_hash(did)).count(),
-            2,
-            "{log}"
-        );
+        assert!(!log.contains(&crate::did_identity::did_hash(did)), "{log}");
+        // The DID field and the echo in the reason are both replaced. The
+        // value depends on the process-wide key (another test may install
+        // one), so check the shape, not the value.
+        assert!(log.starts_with("DID error: did("), "{log}");
+        let shown = &log["DID error: did(".len()..][..crate::log_pseudonym::PSEUDONYM_LEN];
+        assert!(shown.chars().all(|c| c.is_ascii_hexdigit()), "{log}");
+        assert!(log.contains("couldn't resolve "), "{log}");
 
         // A placeholder that is not a DID is shown as is.
         let err = MediatorError::DIDError(1, "s".into(), "NA".into(), "resolver down".into());

@@ -186,8 +186,8 @@ pub async fn reconcile(
                     }
                 }
                 Err(e) => warn!(
-                    member = %c.did_hash,
-                    principal = %c.principal_hash,
+                    member = %crate::log_events::hash_log(&c.did_hash),
+                    principal = %crate::log_events::hash_log(&c.principal_hash),
                     "stored mux grant not carried from another instance, store unreadable: {e}"
                 ),
             }
@@ -221,8 +221,8 @@ pub async fn reconcile(
             // sweep look again.
             Err(e) => {
                 warn!(
-                    member = %c.did_hash,
-                    principal = %c.principal_hash,
+                    member = %crate::log_events::hash_log(&c.did_hash),
+                    principal = %crate::log_events::hash_log(&c.principal_hash),
                     "mux change from another instance not applied, store unreadable; the \
                      periodic re-check retries: {e}"
                 );
@@ -237,7 +237,7 @@ pub async fn reconcile(
                         .await
                         .is_some()
                     {
-                        debug!(member = %c.did_hash, principal = %c.principal_hash, ?reason, "detached mux member on a change from another instance");
+                        debug!(member = %crate::log_events::hash_log(&c.did_hash), principal = %crate::log_events::hash_log(&c.principal_hash), ?reason, "detached mux member on a change from another instance");
                     }
                 }
                 // Still active. Re-scope only a grant that was narrowed, as

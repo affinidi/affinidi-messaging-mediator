@@ -192,7 +192,7 @@ pub(crate) async fn accept(
         TrustTaskVerification::Warn => {
             tracing::warn!(
                 type_uri = %doc.type_uri,
-                sender_hash = %affinidi_messaging_mediator_common::did_identity::did_hash(sender_did),
+                sender = %crate::log_events::did_log(sender_did),
                 code = rejection.code(),
                 "{} — accepted anyway (security.trust_task_verification = \"warn\"); \
                  the default, \"enforce\", refuses it",

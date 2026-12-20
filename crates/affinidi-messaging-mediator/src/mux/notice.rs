@@ -183,7 +183,7 @@ pub async fn set_wire(state: &SharedData, did_hash: &str, wire: NoticeWire) {
         }
         Ok(_) => {}
         Err(e) => {
-            debug!(did_hash, "notice wire not recorded: {e}");
+            debug!(did = %crate::log_events::hash_log(did_hash), "notice wire not recorded: {e}");
             return;
         }
     }
@@ -193,7 +193,7 @@ pub async fn set_wire(state: &SharedData, did_hash: &str, wire: NoticeWire) {
     })
     .await
     {
-        debug!(did_hash, "notice wire not recorded: {e}");
+        debug!(did = %crate::log_events::hash_log(did_hash), "notice wire not recorded: {e}");
     }
 }
 
@@ -224,9 +224,9 @@ pub async fn store(state: &SharedData, notice: &Notice) -> bool {
     .await
     {
         // The notice is in the inbox; only the `pendingNotices` count misses it.
-        warn!(recipient = %notice.recipient_hash, "mux notice stored but not tracked: {e}");
+        warn!(recipient = %crate::log_events::hash_log(&notice.recipient_hash), "mux notice stored but not tracked: {e}");
     }
-    debug!(recipient = %notice.recipient_hash, kind = %notice.payload["notice"], ?wire, "mux notice stored");
+    debug!(recipient = %crate::log_events::hash_log(&notice.recipient_hash), kind = %notice.payload["notice"], ?wire, "mux notice stored");
     true
 }
 
@@ -246,7 +246,7 @@ async fn store_sealed(state: &SharedData, notice: &Notice, wire: NoticeWire) -> 
     {
         Ok(id) => Some(id),
         Err(e) => {
-            warn!(recipient = %notice.recipient_hash, "mux notice not stored: {e}");
+            warn!(recipient = %crate::log_events::hash_log(&notice.recipient_hash), "mux notice not stored: {e}");
             None
         }
     }
@@ -303,7 +303,7 @@ async fn seal_tsp(state: &SharedData, notice: &Notice, signed: Value) -> Option<
 
 #[cfg(not(feature = "tsp"))]
 async fn seal_tsp(_: &SharedData, notice: &Notice, _: Value) -> Option<String> {
-    warn!(recipient = %notice.recipient_hash, "mux notice not stored: TSP is not built in");
+    warn!(recipient = %crate::log_events::hash_log(&notice.recipient_hash), "mux notice not stored: TSP is not built in");
     None
 }
 
@@ -334,11 +334,11 @@ async fn pack_didcomm(state: &SharedData, notice: &Notice, signed: Value) -> Opt
     {
         Ok((packed, _)) => Some(packed),
         Err(e) => {
-            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+            let e = affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(
                 &e.to_string(),
                 &notice.recipient_did,
             );
-            warn!(recipient = %notice.recipient_hash, "mux notice not packed: {e}");
+            warn!(recipient = %crate::log_events::hash_log(&notice.recipient_hash), "mux notice not packed: {e}");
             None
         }
     }
@@ -346,7 +346,7 @@ async fn pack_didcomm(state: &SharedData, notice: &Notice, signed: Value) -> Opt
 
 #[cfg(not(feature = "didcomm"))]
 async fn pack_didcomm(_: &SharedData, notice: &Notice, _: Value) -> Option<String> {
-    warn!(recipient = %notice.recipient_hash, "mux notice not stored: DIDComm is not built in");
+    warn!(recipient = %crate::log_events::hash_log(&notice.recipient_hash), "mux notice not stored: DIDComm is not built in");
     None
 }
 
@@ -363,7 +363,7 @@ pub async fn reissue(state: &SharedData, did_hash: &str, did: &str, wire: Notice
     let rec = match mux::load(&*state.database, did_hash, &limits, now).await {
         Ok(rec) => rec,
         Err(e) => {
-            debug!(did_hash, "notices not re-issued: {e}");
+            debug!(did = %crate::log_events::hash_log(did_hash), "notices not re-issued: {e}");
             return;
         }
     };
@@ -379,7 +379,7 @@ pub async fn reissue(state: &SharedData, did_hash: &str, did: &str, wire: Notice
     let present = match state.database.get_messages(did_hash, &ids).await {
         Ok(found) => found,
         Err(e) => {
-            debug!(did_hash, "notices not re-issued: {e}");
+            debug!(did = %crate::log_events::hash_log(did_hash), "notices not re-issued: {e}");
             return;
         }
     };
@@ -412,7 +412,7 @@ pub async fn reissue(state: &SharedData, did_hash: &str, did: &str, wire: Notice
     .await
     {
         warn!(
-            did_hash,
+            did = %crate::log_events::hash_log(did_hash),
             "re-issued notices not tracked, old copies kept: {e}"
         );
         return;
@@ -428,11 +428,11 @@ pub async fn reissue(state: &SharedData, did_hash: &str, did: &str, wire: Notice
             )
             .await
         {
-            warn!(did_hash, message_id = %old, "notice re-issued, old copy not deleted: {e}");
+            warn!(did = %crate::log_events::hash_log(did_hash), message_id = %old, "notice re-issued, old copy not deleted: {e}");
         }
     }
     debug!(
-        did_hash,
+        did = %crate::log_events::hash_log(did_hash),
         count = moved.len(),
         ?wire,
         "pending mux notices re-issued for this wire"
@@ -715,7 +715,7 @@ pub async fn expiring(state: &SharedData, principal_hash: &str) {
         {
             Ok(r) => r,
             Err(e) => {
-                debug!(principal_hash, "grantsExpiring deferred: {e}");
+                debug!(principal = %crate::log_events::hash_log(principal_hash), "grantsExpiring deferred: {e}");
                 return;
             }
         };
@@ -783,7 +783,7 @@ async fn tell_present(state: &SharedData, did: &str, did_hash: &str, suspended: 
     let rec = match mux::load(&*state.database, did_hash, &limits, now).await {
         Ok(rec) => rec,
         Err(e) => {
-            debug!(did_hash, "grantsPresent deferred: {e}");
+            debug!(did = %crate::log_events::hash_log(did_hash), "grantsPresent deferred: {e}");
             return;
         }
     };
@@ -804,7 +804,7 @@ async fn tell_present(state: &SharedData, did: &str, did_hash: &str, suspended: 
     })
     .await
     {
-        debug!(did_hash, "grantsPresent stored but not recorded: {e}");
+        debug!(did = %crate::log_events::hash_log(did_hash), "grantsPresent stored but not recorded: {e}");
     }
 }
 
@@ -831,7 +831,7 @@ pub async fn recover(state: &SharedData, principal_hash: &str) {
         {
             Ok(r) => r,
             Err(e) => {
-                debug!(principal_hash, "mux notice recovery deferred: {e}");
+                debug!(principal = %crate::log_events::hash_log(principal_hash), "mux notice recovery deferred: {e}");
                 return;
             }
         };
@@ -887,7 +887,7 @@ pub async fn pending(state: &SharedData, did_hash: &str) -> u64 {
     let rec = match mux::load(&*state.database, did_hash, &limits, now).await {
         Ok(rec) => rec,
         Err(e) => {
-            warn!(did_hash, "pendingNotices unknown, reported as 0: {e}");
+            warn!(did = %crate::log_events::hash_log(did_hash), "pendingNotices unknown, reported as 0: {e}");
             return 0;
         }
     };
@@ -900,7 +900,7 @@ pub async fn pending(state: &SharedData, did_hash: &str) -> u64 {
             // Over-report rather than under-report: a client told of notices
             // that are gone finds none; one told of none may not look.
             warn!(
-                did_hash,
+                did = %crate::log_events::hash_log(did_hash),
                 "pendingNotices not checked against the inbox: {e}"
             );
             return rec.notices.len() as u64;
@@ -921,7 +921,7 @@ pub async fn pending(state: &SharedData, did_hash: &str) -> u64 {
         })
         .await
     {
-        debug!(did_hash, "deleted notices not forgotten yet: {e}");
+        debug!(did = %crate::log_events::hash_log(did_hash), "deleted notices not forgotten yet: {e}");
     }
     waiting
 }

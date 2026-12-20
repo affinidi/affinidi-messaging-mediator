@@ -30,7 +30,6 @@ use affinidi_messaging_didcomm_v1::identity::Verkey;
 use affinidi_messaging_didcomm_v1::message::MessageV1;
 use affinidi_messaging_didcomm_v1::protocols::coordinate_mediation as cm;
 use affinidi_messaging_didcomm_v1::protocols::message_pickup as mp;
-use affinidi_messaging_mediator_common::did_identity::did_hash;
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_mediator_common::store::MediatorStoreExt;
 use affinidi_messaging_mediator_common::store::types::{DeletionAuthority, MessageScope};
@@ -127,7 +126,7 @@ async fn client_account(
         // mode an unknown identity is refused rather than self-registered.
         if state.config.security.mediator_acl_mode == AccessListModeType::ExplicitAllow {
             warn!(
-                %did_hash,
+                did = %crate::log_events::hash_log(&did_hash),
                 "v1 mediation refused: no account and mediator_acl_mode is explicit_allow"
             );
             return Err(v1_problem(
@@ -139,7 +138,7 @@ async fn client_account(
             ));
         }
 
-        debug!(%did, "v1 mediation: registering a new account for the client verkey");
+        debug!(did = %crate::log_events::did_log(&did), "v1 mediation: registering a new account for the client verkey");
         state
             .database
             .account_add(&did_hash, &state.config.security.global_acl_default, None)
@@ -176,7 +175,7 @@ async fn coordinate_mediation(
             // has misconfigured it, and both are better surfaced than hidden.
             if !account_can_receive(state, account).await? {
                 warn!(
-                    did_hash = %account.did_hash,
+                    did = %crate::log_events::hash_log(&account.did_hash),
                     "denying v1 mediation: the account is not permitted to receive messages, so \
                      granting it would promise routing the mediator would then refuse"
                 );
@@ -186,7 +185,7 @@ async fn coordinate_mediation(
             let identity = state.didcomm_v1_identity().await?;
             let endpoint = mediator_endpoint(state);
 
-            debug!(did_hash = %account.did_hash, "granting v1 mediation");
+            debug!(did = %crate::log_events::hash_log(&account.did_hash), "granting v1 mediation");
             cm::mediate_grant(
                 &msg.id,
                 &endpoint,
@@ -376,7 +375,7 @@ impl KeylistBatch {
             Ok(held) if held <= max => return,
             Ok(held) => {
                 warn!(
-                    did_hash = %account.did_hash,
+                    did = %crate::log_events::hash_log(&account.did_hash),
                     held,
                     max,
                     "v1 keylist adds withdrawn: concurrent adds took the account over its limit"
@@ -385,7 +384,7 @@ impl KeylistBatch {
             }
             Err(e) => {
                 warn!(
-                    did_hash = %account.did_hash,
+                    did = %crate::log_events::hash_log(&account.did_hash),
                     error = %e,
                     "v1 keylist recount failed; withdrawing this request's adds"
                 );
@@ -401,7 +400,7 @@ impl KeylistBatch {
             {
                 Ok(_) => refused,
                 Err(e) => {
-                    warn!(verkey_hash = %did_hash(verkey), error = %e, "v1 keylist add could not be withdrawn");
+                    warn!(verkey = %crate::log_events::did_log(verkey), error = %e, "v1 keylist add could not be withdrawn");
                     cm::KeylistResult::ServerError
                 }
             };
@@ -438,7 +437,7 @@ async fn apply_keylist_update(
                     }
                     Ok(false) => cm::KeylistResult::NoChange,
                     Err(e) => {
-                        warn!(verkey_hash = %did_hash(&verkey), error = %e, "v1 keylist remove failed");
+                        warn!(verkey = %crate::log_events::did_log(&verkey), error = %e, "v1 keylist remove failed");
                         cm::KeylistResult::ServerError
                     }
                 },
@@ -449,7 +448,7 @@ async fn apply_keylist_update(
                 // which keys other accounts hold.
                 Ok(Some(_)) => cm::KeylistResult::ClientError,
                 Err(e) => {
-                    warn!(verkey_hash = %did_hash(&verkey), error = %e, "v1 keylist lookup failed");
+                    warn!(verkey = %crate::log_events::did_log(&verkey), error = %e, "v1 keylist lookup failed");
                     cm::KeylistResult::ServerError
                 }
             }
@@ -482,7 +481,7 @@ async fn add_routing_key(
     let owner = match state.database.v1_routing_key_lookup(&verkey).await {
         Ok(owner) => owner,
         Err(e) => {
-            warn!(verkey_hash = %did_hash(&verkey), error = %e, "v1 keylist lookup failed");
+            warn!(verkey = %crate::log_events::did_log(&verkey), error = %e, "v1 keylist lookup failed");
             return cm::KeylistResult::ServerError;
         }
     };
@@ -494,8 +493,8 @@ async fn add_routing_key(
 
     if !batch.can_receive {
         warn!(
-            did_hash = %account.did_hash,
-            verkey_hash = %did_hash(&verkey),
+            did = %crate::log_events::hash_log(&account.did_hash),
+            verkey = %crate::log_events::did_log(&verkey),
             "v1 keylist add refused: the account is not permitted to receive messages"
         );
         return cm::KeylistResult::ClientError;
@@ -509,8 +508,8 @@ async fn add_routing_key(
     let proven = update.recipient_key == account.verkey;
     if !proven && !policy.allow_unproven_routing_keys {
         warn!(
-            did_hash = %account.did_hash,
-            verkey_hash = %did_hash(&verkey),
+            did = %crate::log_events::hash_log(&account.did_hash),
+            verkey = %crate::log_events::did_log(&verkey),
             "v1 keylist add refused: the key is not the one that authenticated the request \
              and [didcomm_v1] allow_unproven_routing_keys is off"
         );
@@ -522,8 +521,8 @@ async fn add_routing_key(
     // being the holder's `did:key`, is the one case `proven` excludes here).
     if owner.is_some() && !proven {
         warn!(
-            did_hash = %account.did_hash,
-            verkey_hash = %did_hash(&verkey),
+            did = %crate::log_events::hash_log(&account.did_hash),
+            verkey = %crate::log_events::did_log(&verkey),
             "v1 keylist add refused: the key is registered to another account"
         );
         return cm::KeylistResult::ClientError;
@@ -533,8 +532,8 @@ async fn add_routing_key(
     match batch.held(state, account).await {
         Ok(held) if held >= max => {
             warn!(
-                did_hash = %account.did_hash,
-                verkey_hash = %did_hash(&verkey),
+                did = %crate::log_events::hash_log(&account.did_hash),
+                verkey = %crate::log_events::did_log(&verkey),
                 held,
                 max,
                 "v1 keylist add refused: the account holds the maximum number of routing keys"
@@ -543,7 +542,7 @@ async fn add_routing_key(
         }
         Ok(_) => {}
         Err(e) => {
-            warn!(verkey_hash = %did_hash(&verkey), error = %e, "v1 keylist count failed");
+            warn!(verkey = %crate::log_events::did_log(&verkey), error = %e, "v1 keylist count failed");
             return cm::KeylistResult::ServerError;
         }
     }
@@ -557,14 +556,14 @@ async fn add_routing_key(
             .await
         {
             Ok(_) => warn!(
-                did_hash = %account.did_hash,
-                previous_owner_hash = %affinidi_messaging_mediator_common::did_identity::did_hash(previous),
-                verkey_hash = %did_hash(&verkey),
+                did = %crate::log_events::hash_log(&account.did_hash),
+                previous_owner = %crate::log_events::did_log(previous),
+                verkey = %crate::log_events::did_log(&verkey),
                 "v1 routing key taken over by its holder from an account that registered it \
                  without proof"
             ),
             Err(e) => {
-                warn!(verkey_hash = %did_hash(&verkey), error = %e, "v1 keylist takeover failed");
+                warn!(verkey = %crate::log_events::did_log(&verkey), error = %e, "v1 keylist takeover failed");
                 return cm::KeylistResult::ServerError;
             }
         }
@@ -587,14 +586,14 @@ async fn add_routing_key(
         Err(e) => match state.database.v1_routing_key_lookup(&verkey).await {
             Ok(Some(other)) if other != account.did => {
                 warn!(
-                    did_hash = %account.did_hash,
-                    verkey_hash = %did_hash(&verkey),
+                    did = %crate::log_events::hash_log(&account.did_hash),
+                    verkey = %crate::log_events::did_log(&verkey),
                     "v1 keylist add refused: the key is registered to another account"
                 );
                 cm::KeylistResult::ClientError
             }
             _ => {
-                warn!(verkey_hash = %did_hash(&verkey), error = %e, "v1 keylist add failed");
+                warn!(verkey = %crate::log_events::did_log(&verkey), error = %e, "v1 keylist add failed");
                 cm::KeylistResult::ServerError
             }
         },

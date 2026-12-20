@@ -184,7 +184,8 @@ impl DatabaseHandler {
                     } else if err_str.contains("PERMISSION_DENIED") {
                         warn!(
                             "Permission denied deleting message_hash({}) by did_hash({})",
-                            message_hash, did_hash
+                            message_hash,
+                            crate::log_pseudonym::of_hash(did_hash)
                         );
                         Err(ops::delete_permission_denied(message_hash, None))
                     } else if let Some(cap) = StorageCap::of_redis(&err) {

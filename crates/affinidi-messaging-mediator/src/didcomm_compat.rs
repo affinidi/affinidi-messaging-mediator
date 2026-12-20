@@ -333,7 +333,8 @@ impl MetaEnvelope {
     /// first) and *who* it is between, so an operator can act on it without
     /// having to correlate against anything else.
     fn report_wrapping(&self, layers: &[CryptoLayer], msg: &Message) {
-        use affinidi_messaging_mediator_common::did_identity::did_hash;
+        // Keyed pseudonyms, never the DIDs or their hashes.
+        let did_hash = |did: &str| crate::log_events::did_log(did).to_string();
 
         if MessageWrappingType::classify(layers).is_some() {
             return;
@@ -354,9 +355,9 @@ impl MetaEnvelope {
         // The message id and type are attacker-influenced: Debug fields escape
         // control characters, so a crafted value cannot forge log lines.
         warn!(
-            sender_hash = %sender_hash,
+            sender = %sender_hash,
             sender_source = %sender_source,
-            recipient_hash = %recipient_hash,
+            recipient = %recipient_hash,
             message_id = ?msg.id,
             message_type = ?msg.typ,
             layers = %describe_layers(layers),

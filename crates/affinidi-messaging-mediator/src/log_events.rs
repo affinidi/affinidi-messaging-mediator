@@ -1,0 +1,368 @@
+//! Log volume and privacy helpers shared by the data plane.
+//!
+//! - [`install_log_key`]: the deployment's DID pseudonym key, read from (or
+//!   created in) the store at start. Every log line that names a DID prints
+//!   [`hash_log`] / [`did_log`] (a keyed pseudonym), never the DID or its
+//!   SHA-256. See `affinidi_messaging_mediator_common::log_pseudonym`.
+//! - [`live_transition`]: live delivery is logged at INFO only when it turns
+//!   on or off for a session; a client re-asserting the state it is already
+//!   in is DEBUG.
+//! - [`RefusalThrottle`]: queue-limit refusals are logged at most once per
+//!   [`REFUSAL_WINDOW`] per (gate, sender, recipient), carrying how many were
+//!   refused since that pair's last line. Its memory is capped at
+//!   [`REFUSAL_PAIRS_CAP`] pairs.
+//! - [`summary_loop`]: one `event="summary"` INFO line a minute with the
+//!   connection, live-delivery and refusal counts, and the most-refused pairs.
+//!
+//! The counters and the throttle are process-wide: a process running several
+//! mediators (tests) shares them, which only merges their summaries.
+
+use affinidi_messaging_mediator_common::{log_pseudonym, store::MediatorStore};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+pub(crate) use affinidi_messaging_mediator_common::log_pseudonym::{
+    of_did as did_log, of_hash as hash_log,
+};
+
+/// At most one queue-refusal WARN per pair in this window.
+pub(crate) const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
+
+/// Pairs the refusal throttle remembers. Past it the least recently logged
+/// pair is forgotten, so a sender cycling through recipients cannot grow it.
+pub(crate) const REFUSAL_PAIRS_CAP: usize = 1024;
+
+/// Pairs named in a summary line.
+const SUMMARY_TOP: usize = 3;
+
+/// How often [`summary_loop`] logs.
+pub(crate) const SUMMARY_EVERY: Duration = Duration::from_secs(60);
+
+/// Read the deployment's log pseudonym key from the store, creating it on the
+/// first start, and install it. Never fails the start: a store that cannot
+/// keep it leaves a per-process key in place (pseudonyms then change on
+/// restart), with a warning. The key itself is never logged.
+pub(crate) async fn install_log_key(store: &dyn MediatorStore) {
+    match log_pseudonym::install_from_store(store).await {
+        (log_pseudonym::KeySource::ProcessOnly, why) => warn!(
+            event = "log.pseudonym_key",
+            "could not read or create the log pseudonym key ({}); using a per-process key \
+             (pseudonyms change on restart)",
+            why.unwrap_or_default()
+        ),
+        (source, _) => info!(
+            event = "log.pseudonym_key",
+            created = source == log_pseudonym::KeySource::Created,
+            "DIDs in logs are keyed pseudonyms"
+        ),
+    }
+}
+
+/// The live-delivery state a session moved to, or `None` when it asked for
+/// the state it was already in (the common case: clients re-assert it).
+pub(crate) fn live_transition(was_active: bool, active: bool) -> Option<&'static str> {
+    match (was_active, active) {
+        (false, true) => Some("on"),
+        (true, false) => Some("off"),
+        _ => None,
+    }
+}
+
+// ─── Summary counters ───────────────────────────────────────────────────────
+
+static WS_OPENED: AtomicU64 = AtomicU64::new(0);
+static WS_CLOSED: AtomicU64 = AtomicU64::new(0);
+static LIVE_ON: AtomicU64 = AtomicU64::new(0);
+static LIVE_OFF: AtomicU64 = AtomicU64::new(0);
+
+/// A WebSocket connection was established.
+pub(crate) fn note_ws_opened() {
+    WS_OPENED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A WebSocket connection closed.
+pub(crate) fn note_ws_closed() {
+    WS_CLOSED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A session's live delivery changed (`"on"` or `"off"`).
+pub(crate) fn note_live_transition(state: &str) {
+    if state == "on" {
+        LIVE_ON.fetch_add(1, Ordering::Relaxed);
+    } else {
+        LIVE_OFF.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// ─── Queue-limit refusals ───────────────────────────────────────────────────
+
+/// One refusing gate and the DID hashes it refused between. A gate that
+/// knows only one side leaves the other empty.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RefusalKey {
+    pub gate: &'static str,
+    pub sender: String,
+    pub recipient: String,
+}
+
+#[derive(Debug)]
+struct PairState {
+    /// When this pair last had a WARN line.
+    last_logged: Instant,
+    /// Refusals since then, not yet in a WARN line.
+    suppressed: u64,
+    /// Refusals since the last summary.
+    in_summary: u64,
+}
+
+/// Rate-limits queue-refusal log lines per pair. See the module docs.
+#[derive(Debug)]
+pub(crate) struct RefusalThrottle {
+    pairs: HashMap<RefusalKey, PairState>,
+    cap: usize,
+    window: Duration,
+    /// Refusals since the last summary, every pair.
+    total: u64,
+}
+
+impl RefusalThrottle {
+    pub(crate) fn new(cap: usize, window: Duration) -> Self {
+        Self {
+            pairs: HashMap::new(),
+            cap: cap.max(1),
+            window,
+            total: 0,
+        }
+    }
+
+    /// Count one refusal. `Some(n)` when it should be logged now, `n` being
+    /// the refusals for this pair since its previous line (this one
+    /// included); `None` when it is suppressed.
+    pub(crate) fn record(&mut self, key: RefusalKey, now: Instant) -> Option<u64> {
+        self.total += 1;
+        if let Some(pair) = self.pairs.get_mut(&key) {
+            pair.in_summary += 1;
+            if now.saturating_duration_since(pair.last_logged) >= self.window {
+                let refused = pair.suppressed + 1;
+                pair.suppressed = 0;
+                pair.last_logged = now;
+                return Some(refused);
+            }
+            pair.suppressed += 1;
+            return None;
+        }
+        if self.pairs.len() >= self.cap {
+            self.evict(now);
+        }
+        self.pairs.insert(
+            key,
+            PairState {
+                last_logged: now,
+                suppressed: 0,
+                in_summary: 1,
+            },
+        );
+        Some(1)
+    }
+
+    /// Make room for one pair: forget the pairs whose window has passed, and
+    /// if none has, the one logged longest ago.
+    fn evict(&mut self, now: Instant) {
+        let window = self.window;
+        self.pairs
+            .retain(|_, p| now.saturating_duration_since(p.last_logged) < window);
+        if self.pairs.len() >= self.cap
+            && let Some(oldest) = self
+                .pairs
+                .iter()
+                .min_by_key(|(_, p)| p.last_logged)
+                .map(|(k, _)| k.clone())
+        {
+            self.pairs.remove(&oldest);
+        }
+    }
+
+    /// The refusals since the last call, and the `top` pairs refused most in
+    /// that time; resets both. Pairs whose window has passed are forgotten.
+    pub(crate) fn take_summary(
+        &mut self,
+        top: usize,
+        now: Instant,
+    ) -> (u64, Vec<(RefusalKey, u64)>) {
+        let total = std::mem::take(&mut self.total);
+        let mut counts: Vec<(RefusalKey, u64)> = self
+            .pairs
+            .iter_mut()
+            .filter_map(|(k, p)| {
+                let n = std::mem::take(&mut p.in_summary);
+                (n > 0).then(|| (k.clone(), n))
+            })
+            .collect();
+        counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+        counts.truncate(top);
+        let window = self.window;
+        self.pairs
+            .retain(|_, p| now.saturating_duration_since(p.last_logged) < window);
+        (total, counts)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.pairs.len()
+    }
+}
+
+static REFUSALS: LazyLock<Mutex<RefusalThrottle>> =
+    LazyLock::new(|| Mutex::new(RefusalThrottle::new(REFUSAL_PAIRS_CAP, REFUSAL_WINDOW)));
+
+/// Count a queue-limit refusal, logging it at WARN unless this pair already
+/// had a line in the last [`REFUSAL_WINDOW`]. Log output only: the refusal
+/// sent to the client is unchanged, and the refusal metric is counted by the
+/// caller.
+pub(crate) fn queue_refused(gate: &'static str, sender: &str, recipient: &str) {
+    let key = RefusalKey {
+        gate,
+        sender: sender.to_string(),
+        recipient: recipient.to_string(),
+    };
+    let refused = REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(key, Instant::now());
+    if let Some(refused) = refused {
+        warn!(
+            event = "queue.refused",
+            gate,
+            sender = %side(sender),
+            recipient = %side(recipient),
+            refused,
+            window_secs = REFUSAL_WINDOW.as_secs(),
+            "queue limit refused messages"
+        );
+    }
+}
+
+/// The pseudonym of one side of a refusal, or `-` when the gate has none.
+fn side(did_hash: &str) -> String {
+    if did_hash.is_empty() {
+        "-".into()
+    } else {
+        log_pseudonym::hash_pseudonym(did_hash)
+    }
+}
+
+/// Log one `event="summary"` line every [`SUMMARY_EVERY`]. Runs until
+/// aborted.
+pub(crate) async fn summary_loop() {
+    let mut tick = tokio::time::interval(SUMMARY_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is immediate; a summary of nothing is not worth a line.
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        log_summary();
+    }
+}
+
+fn log_summary() {
+    let (refused, top) = REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_summary(SUMMARY_TOP, Instant::now());
+    let top_refused = top
+        .iter()
+        .map(|(k, n)| format!("{}:{}>{}={n}", k.gate, side(&k.sender), side(&k.recipient)))
+        .collect::<Vec<_>>()
+        .join(",");
+    info!(
+        event = "summary",
+        window_secs = SUMMARY_EVERY.as_secs(),
+        ws_opened = WS_OPENED.swap(0, Ordering::Relaxed),
+        ws_closed = WS_CLOSED.swap(0, Ordering::Relaxed),
+        live_on = LIVE_ON.swap(0, Ordering::Relaxed),
+        live_off = LIVE_OFF.swap(0, Ordering::Relaxed),
+        queue_refused = refused,
+        top_refused = %top_refused,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(gate: &'static str, s: &str, r: &str) -> RefusalKey {
+        RefusalKey {
+            gate,
+            sender: s.into(),
+            recipient: r.into(),
+        }
+    }
+
+    #[test]
+    fn live_delivery_logs_only_changes() {
+        assert_eq!(live_transition(false, true), Some("on"));
+        assert_eq!(live_transition(true, false), Some("off"));
+        assert_eq!(live_transition(true, true), None);
+        assert_eq!(live_transition(false, false), None);
+    }
+
+    #[test]
+    fn a_pair_is_logged_once_per_window_with_the_suppressed_count() {
+        let mut t = RefusalThrottle::new(16, Duration::from_secs(60));
+        let start = Instant::now();
+        let k = key("peer", "a", "b");
+        assert_eq!(t.record(k.clone(), start), Some(1));
+        for i in 1..=5 {
+            assert_eq!(
+                t.record(k.clone(), start + Duration::from_secs(i * 10 - 1)),
+                None
+            );
+        }
+        // The window has passed: one line, carrying the five suppressed and
+        // this one.
+        assert_eq!(
+            t.record(k.clone(), start + Duration::from_secs(60)),
+            Some(6)
+        );
+        assert_eq!(t.record(k.clone(), start + Duration::from_secs(61)), None);
+        // Another pair is not held back by the first.
+        assert_eq!(t.record(key("peer", "a", "c"), start), Some(1));
+    }
+
+    #[test]
+    fn memory_is_capped() {
+        let mut t = RefusalThrottle::new(8, Duration::from_secs(60));
+        let now = Instant::now();
+        for i in 0..1000u64 {
+            let at = now + Duration::from_millis(i);
+            assert_eq!(t.record(key("peer", "a", &i.to_string()), at), Some(1));
+            assert!(t.len() <= 8);
+        }
+        // The pairs logged longest ago went first; the newest is still held.
+        assert_eq!(
+            t.record(key("peer", "a", "999"), now + Duration::from_millis(1000)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_summary_counts_and_resets() {
+        let mut t = RefusalThrottle::new(16, Duration::from_secs(60));
+        let now = Instant::now();
+        for _ in 0..3 {
+            t.record(key("peer", "a", "b"), now);
+        }
+        t.record(key("sender", "c", ""), now);
+        let (total, top) = t.take_summary(1, now);
+        assert_eq!(total, 4);
+        assert_eq!(top, vec![(key("peer", "a", "b"), 3)]);
+        let (total, top) = t.take_summary(3, now);
+        assert_eq!((total, top.len()), (0, 0));
+        // Pairs whose window has passed are forgotten at the summary.
+        t.take_summary(3, now + Duration::from_secs(61));
+        assert_eq!(t.len(), 0);
+    }
+}

@@ -73,6 +73,6 @@ pub(crate) async fn count_stored(
 
 async fn bump(state: &SharedData, did_hash: &str, delta: AccountStatsDelta) {
     if let Err(e) = state.database.account_stats_bump(did_hash, delta).await {
-        debug!("couldn't count a message against {did_hash}: {e}");
+        debug!(did = %crate::log_events::hash_log(did_hash), "couldn't count a message against the account: {e}");
     }
 }

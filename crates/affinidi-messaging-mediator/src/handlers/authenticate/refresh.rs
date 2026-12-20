@@ -362,7 +362,7 @@ pub async fn authentication_refresh(
 
         // Does the Global ACL still allow them to connect?
         if authz::require_capability(&session_check.acls, Capability::NotBlocked).is_err() {
-            info!(did_hash = %affinidi_messaging_mediator_common::did_identity::did_hash(&session_check.did), "DID is blocked from connecting");
+            info!(did = %crate::log_events::did_log(&session_check.did), "DID is blocked from connecting");
             return Err(MediatorError::problem(
                 error_codes::AUTH_DID_BLOCKED,
                 "",
@@ -445,7 +445,7 @@ pub async fn authentication_refresh(
             info!(
                 "{}: refresh refused ({reason}); session ended for DID({})",
                 session_check.session_id,
-                affinidi_messaging_mediator_common::did_identity::did_hash(&session_check.did)
+                crate::log_events::did_log(&session_check.did)
             );
             return Err(MediatorError::problem_with_log(
                 error_codes::REFRESH_TOKEN_REUSE,
@@ -466,7 +466,7 @@ pub async fn authentication_refresh(
         info!(
             "{}: JWT tokens refreshed for DID({})",
             session_check.session_id,
-            affinidi_messaging_mediator_common::did_identity::did_hash(&session_check.did)
+            crate::log_events::did_log(&session_check.did)
         );
 
         Ok((

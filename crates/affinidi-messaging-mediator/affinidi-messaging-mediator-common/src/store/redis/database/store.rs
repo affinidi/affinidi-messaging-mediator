@@ -18,7 +18,7 @@ mod names {
     pub const MESSAGES_STORED_TOTAL: &str = "messages_stored_total";
 }
 use sha256::digest;
-use tracing::{Instrument, Level, debug, event, info, span, warn};
+use tracing::{Instrument, Level, debug, event, span, warn};
 
 /// A message's metadata, as the store trait reports it.
 pub use crate::store::types::MessageMetaData;
@@ -44,10 +44,10 @@ impl Database {
 
             let from_hash = from_hash.filter(|s| !s.is_empty()).unwrap_or("ANONYMOUS");
             debug!(
-                "trying to store msg_id({}), from_hash({:?}) to_hash({}), bytes({})",
+                "trying to store msg_id({}), from({}) to({}), bytes({})",
                 message_hash,
-                from_hash,
-                to_did_hash,
+                crate::log_pseudonym::of_hash(from_hash),
+                crate::log_pseudonym::of_hash(to_did_hash),
                 message.len()
             );
 
@@ -106,9 +106,13 @@ impl Database {
                 .record(start.elapsed().as_secs_f64());
             metrics::counter!(names::MESSAGES_STORED_TOTAL).increment(1);
 
-            info!(
+            // DEBUG: one line per stored message was most of a busy
+            // mediator's log; the stored-message metrics count them.
+            debug!(
                 "Message hash({}) from({}) to({}) stored in database",
-                message_hash, from_hash, to_did_hash
+                message_hash,
+                crate::log_pseudonym::of_hash(from_hash),
+                crate::log_pseudonym::of_hash(to_did_hash)
             );
 
             Ok(message_hash)

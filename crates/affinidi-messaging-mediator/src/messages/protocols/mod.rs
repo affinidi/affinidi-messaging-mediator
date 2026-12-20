@@ -20,13 +20,14 @@ pub(crate) mod trust_task_verify;
 pub(crate) mod trust_task_versions;
 pub mod trust_tasks;
 
-/// The sender of `msg` as logs show it: the DID hash of its `from`, or
-/// `ANONYMOUS`. Logs carry hashes so they don't record who talked to whom.
+/// The sender of `msg` as logs show it: the keyed pseudonym of its `from`
+/// (`crate::log_events::did_log`), or
+/// `ANONYMOUS`. Logs carry pseudonyms so they don't record who talked to whom.
 #[cfg(feature = "didcomm")]
 pub(crate) fn sender_for_log(msg: &affinidi_messaging_didcomm::message::Message) -> String {
     msg.from.as_deref().map_or_else(
         || "ANONYMOUS".to_string(),
-        affinidi_messaging_mediator_common::did_identity::did_hash,
+        |did| crate::log_events::did_log(did).to_string(),
     )
 }
 

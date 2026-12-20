@@ -393,7 +393,7 @@ pub async fn tsp_authentication_response(
 
         if form == Form::Unbound {
             warn!(
-                did_hash = %session.did_hash,
+                did = %crate::log_events::hash_log(&session.did_hash),
                 "TSP login accepted in the older form (signature over the challenge alone) \
                  under security.tsp_auth_accept_unbound_until; this client should move to \
                  affinidi-messaging-sdk 0.45.16 or later"
@@ -455,7 +455,7 @@ pub async fn tsp_authentication_response(
             // Unauthenticated: say nothing of storage capacity.
             .map_err(MediatorError::opaque_storage)?;
 
-        debug!(did_hash = %session.did_hash, "TSP client authenticated");
+        debug!(did = %crate::log_events::hash_log(&session.did_hash), "TSP client authenticated");
         crate::scid_sources::remember(&*state.database, &state.did_resolver, &session.did).await;
         state
             .activity

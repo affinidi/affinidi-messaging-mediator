@@ -295,7 +295,7 @@ impl HandedOver {
                 .await
             {
                 tracing::warn!(
-                    recipient = %self.recipient_did_hash,
+                    recipient = %crate::log_events::hash_log(&self.recipient_did_hash),
                     "couldn't stamp {} written message(s) as delivered: {e}",
                     ids.len()
                 );

@@ -238,7 +238,7 @@ pub(super) async fn drain_tsp_inbox(
 
     if walk.total > 0 {
         debug!(
-            did_hash = %session.did_hash,
+            did = %crate::log_events::hash_log(&session.did_hash),
             total = walk.total,
             awaiting_ack = inflight.len(),
             "TSP inbox drain complete"
@@ -375,7 +375,7 @@ pub(super) async fn drain_tsp_page(
         Ok(page) => page,
         Err(err) => {
             warn!(
-                %did_hash,
+                did = %crate::log_events::hash_log(did_hash),
                 "TSP inbox drain fetch failed, aborting drain: {err}"
             );
             return TspPage::Stopped;
@@ -410,7 +410,7 @@ pub(super) async fn drain_tsp_page(
         )
         .await
     {
-        warn!(%did_hash, "couldn't record {} TSP frames as delivered: {err}", written.len());
+        warn!(did = %crate::log_events::hash_log(did_hash), "couldn't record {} TSP frames as delivered: {err}", written.len());
     }
     outcome
 }
@@ -462,11 +462,11 @@ pub(super) async fn drain_tsp_elements(
         let qb2 = match BASE64_URL_SAFE_NO_PAD.decode(&body) {
             Ok(bytes) if affinidi_tsp::is_tsp(&bytes) => bytes,
             Ok(_) => {
-                debug!(%did_hash, message_id = %id, "not a TSP frame; left for another client");
+                debug!(did = %crate::log_events::hash_log(did_hash), message_id = %id, "not a TSP frame; left for another client");
                 continue;
             }
             Err(_) => {
-                debug!(%did_hash, message_id = %id, "not a TSP frame (not base64url); left for another client");
+                debug!(did = %crate::log_events::hash_log(did_hash), message_id = %id, "not a TSP frame (not base64url); left for another client");
                 continue;
             }
         };
@@ -494,7 +494,7 @@ pub(super) async fn drain_tsp_elements(
             // frame; until then it stays recoverable across a reconnect.
             inflight.insert(id.clone());
             debug!(
-                %did_hash,
+                did = %crate::log_events::hash_log(did_hash),
                 message_id = %id,
                 "Sent TSP message, awaiting client ack (tsp-ack mode)"
             );
@@ -525,7 +525,7 @@ pub(super) async fn drain_tsp_elements(
                     Some(body.as_str()),
                 ),
                 Err(err) => warn!(
-                    %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     message_id = %id,
                     "Failed to delete delivered TSP message: {err}"
                 ),
@@ -536,7 +536,7 @@ pub(super) async fn drain_tsp_elements(
         walk.budget = walk.budget.saturating_sub(1);
         if walk.budget == 0 {
             warn!(
-                did_hash = %session.did_hash,
+                did = %crate::log_events::hash_log(&session.did_hash),
                 max = TSP_DRAIN_MAX,
                 "TSP inbox drain hit its safety cap; remaining messages left for the next drain"
             );
@@ -582,7 +582,7 @@ pub(super) async fn send_tsp_member_live(
     let qb2 = match BASE64_URL_SAFE_NO_PAD.decode(body) {
         Ok(b) if affinidi_tsp::is_tsp(&b) => b,
         _ => {
-            debug!(%did_hash, "not writing a non-TSP live frame to a tsp-mux socket; it stays stored");
+            debug!(did = %crate::log_events::hash_log(did_hash), "not writing a non-TSP live frame to a tsp-mux socket; it stays stored");
             return ControlFlow::Continue(false);
         }
     };

@@ -84,6 +84,10 @@ pub mod database;
 /// [`MediatorError`](errors::MediatorError), the error every store and
 /// handler returns, and its HTTP rendering.
 pub mod errors;
+/// Keyed pseudonyms for DIDs in log output (`HMAC-SHA256(log key,
+/// did_hash)`, truncated): every log line that names a DID goes through it.
+#[cfg(feature = "server")]
+pub mod log_pseudonym;
 #[cfg(feature = "server")]
 pub mod secrets;
 #[cfg(feature = "server")]

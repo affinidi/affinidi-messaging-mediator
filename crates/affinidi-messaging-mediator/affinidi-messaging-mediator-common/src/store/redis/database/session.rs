@@ -53,9 +53,9 @@ impl Database {
             session.challenge.clone_from(challenge);
         } else {
             warn!(
-                "Session ({}): No challenge found, did_hash={}",
+                "Session ({}): No challenge found, did={}",
                 session_id,
-                crate::did_identity::did_hash(did)
+                crate::log_pseudonym::of_did(did)
             );
             return Err(MediatorError::SessionError(
                 error_codes::SESSION_INVALID_STATE,

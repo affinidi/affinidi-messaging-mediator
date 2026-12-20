@@ -274,7 +274,7 @@ pub(super) async fn handle_inbound_didcomm(
                         None,
                     )?;
 
-                    debug!("Direct delivery message from({:?}) to({}) msg_hash({})", envelope.from_did, to_did, envelope.sha256_hash);
+                    debug!("Direct delivery message from({:?}) to({}) msg_hash({})", envelope.from_did.as_deref().map(crate::log_events::did_log), crate::log_events::did_log(to_did), envelope.sha256_hash);
 
                     let msg_id = store_envelope(
                         state,

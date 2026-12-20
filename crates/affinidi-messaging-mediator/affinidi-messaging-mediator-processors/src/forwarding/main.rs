@@ -36,7 +36,7 @@ use affinidi_messaging_mediator_common::{
 use clap::Parser;
 use config::Config;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::filter;
 
 mod config;
@@ -86,6 +86,19 @@ async fn main() -> Result<(), ProcessorError> {
         config.database.circuit_breaker_recovery_secs,
         config.database.functions_file.clone(),
     ));
+
+    // The same DID pseudonyms in this process's logs as in the mediator's:
+    // the key lives in the shared store.
+    match affinidi_messaging_mediator_common::log_pseudonym::install_from_store(store.as_ref())
+        .await
+    {
+        (affinidi_messaging_mediator_common::log_pseudonym::KeySource::ProcessOnly, why) => warn!(
+            "could not read the log pseudonym key ({}); DID pseudonyms in this \
+             process's logs will not match the mediator's",
+            why.unwrap_or_default()
+        ),
+        _ => info!("DIDs in logs are keyed pseudonyms"),
+    }
 
     let processor =
         ForwardingProcessor::new(config.processors.forwarding, store).map_err(|err| {

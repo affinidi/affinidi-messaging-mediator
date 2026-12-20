@@ -212,8 +212,8 @@ impl Mailbox for StoreMailbox<'_> {
         .map_err(|e| e.to_string())?;
         match outcome {
             ReplyAccount::Created => info!(
-                credential = %client_did,
-                vta_did_hash = %did_hash(vta_did),
+                credential = %crate::log_events::did_log(client_did),
+                vta = %crate::log_events::did_log(vta_did),
                 "VTA loopback: created an account for the mediator's VTA credential to receive \
                  the VTA's replies; only the VTA may deliver to it"
             ),
@@ -350,8 +350,9 @@ impl<M: Mailbox> Loopback<'_, M> {
             // The credential's key-agreement key is derived from its signing
             // seed only for a did:key; any other DID's keys live elsewhere.
             return Err(LoopbackError::Unavailable(format!(
-                "the VTA credential ({client_did}) is not a did:key; re-provision the mediator \
-                 with a did:key VTA credential"
+                "the VTA credential (did {}) is not a did:key; re-provision the mediator \
+                 with a did:key VTA credential",
+                crate::log_events::did_log(client_did)
             )));
         }
         // The VTA's own account is the VTA's business: without one it is not
@@ -360,9 +361,9 @@ impl<M: Mailbox> Loopback<'_, M> {
             Ok(true) => {}
             Ok(false) => {
                 return Err(LoopbackError::Unavailable(format!(
-                    "the VTA (DID hash {}) holds no account on this mediator; the VTA must \
+                    "the VTA (did {}) holds no account on this mediator; the VTA must \
                      connect to this mediator (its account is created when it authenticates)",
-                    did_hash(vta_did)
+                    crate::log_events::did_log(vta_did)
                 )));
             }
             Err(e) => return Err(failed(format!("account lookup: {e}"))),
@@ -378,11 +379,12 @@ impl<M: Mailbox> Loopback<'_, M> {
         if reply_account == ReplyAccount::ExistingWithoutVta {
             // Never adopted: nothing records that the mediator made it.
             return Err(LoopbackError::Unavailable(format!(
-                "the mediator's VTA credential ({client_did}) already has an account here whose \
-                 access list does not admit the VTA (DID hash {}), so the VTA's reply could not \
+                "the mediator's VTA credential (did {}) already has an account here whose \
+                 access list does not admit the VTA (did {}), so the VTA's reply could not \
                  reach it; the mediator does not change an account it did not just create: an \
                  admin must add the VTA's DID to that account's access list",
-                did_hash(vta_did)
+                crate::log_events::did_log(client_did),
+                crate::log_events::did_log(vta_did)
             )));
         }
 
