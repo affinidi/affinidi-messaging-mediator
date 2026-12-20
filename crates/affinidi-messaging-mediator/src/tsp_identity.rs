@@ -158,6 +158,7 @@ mod tsp_paths {
     use affinidi_tsp::message::direct::{
         self, DecryptionKey, EncryptionKey, OpenedWith, PackedMessage, SigningKey, UnpackedMessage,
     };
+    use affinidi_tsp::message::routed;
     use affinidi_tsp::vid::VidKeys;
     use affinidi_tsp::{DidVidResolver, MessageType, TspError};
 
@@ -307,6 +308,91 @@ mod tsp_paths {
             require_pq: bool,
         ) -> Result<PackedMessage, TspPathError> {
             let recipient_did = recipient.id.as_str();
+            match self.keys_for(recipient, require_pq)? {
+                (SigningKey::Ed25519(sk), EncryptionKey::X25519(pk)) => {
+                    direct::pack(payload, message_type, &self.vid, recipient_did, sk, pk)
+                }
+                (signer, key) => direct::pack_with_keys(
+                    payload,
+                    message_type,
+                    &self.vid,
+                    recipient_did,
+                    signer,
+                    key,
+                ),
+            }
+            .map_err(TspPathError::Crypto)
+        }
+
+        /// Re-seal a routed layer from the mediator to `next_hop_did`, the
+        /// next hop on `remaining_route`, as a relay hop.
+        ///
+        /// Not [`Self::pq_active`]: Ed25519 and X25519 through `ResolvedVid`,
+        /// as before post-quantum TSP. Otherwise the keys [`Self::seal_to`]
+        /// would choose for the hop, through `pack_routed_with_keys`, so a hop
+        /// that publishes an `MLKEM768-X25519` key gets the layer sealed to it
+        /// and a `pq` mediator relays rather than refusing.
+        pub async fn seal_routed(
+            &self,
+            did_resolver: &DIDCacheClient,
+            inner: &[u8],
+            remaining_route: &[String],
+            next_hop_did: &str,
+        ) -> Result<PackedMessage, TspPathError> {
+            let resolver = DidVidResolver::new(did_resolver.clone());
+            if !self.pq_active() {
+                let hop = resolver
+                    .resolve_did(next_hop_did)
+                    .await
+                    .map_err(TspPathError::Resolve)?;
+                return routed::pack_routed(
+                    inner,
+                    remaining_route,
+                    &self.vid,
+                    next_hop_did,
+                    &self.signing_key,
+                    &hop.encryption_key,
+                )
+                .map_err(TspPathError::Crypto);
+            }
+            let hop = resolver
+                .vid_keys(next_hop_did)
+                .await
+                .map_err(TspPathError::Resolve)?;
+            self.seal_routed_to(&hop, inner, remaining_route)
+        }
+
+        /// [`Self::seal_routed`]'s post-quantum path, for a hop already
+        /// resolved.
+        pub fn seal_routed_to(
+            &self,
+            hop: &VidKeys,
+            inner: &[u8],
+            remaining_route: &[String],
+        ) -> Result<PackedMessage, TspPathError> {
+            let (signer, key) = self.keys_for(hop, false)?;
+            routed::pack_routed_with_keys(
+                inner,
+                remaining_route,
+                &self.vid,
+                hop.id.as_str(),
+                signer,
+                key,
+            )
+            .map_err(TspPathError::Crypto)
+        }
+
+        /// The signing key and the encryption key to seal to `recipient` with:
+        /// the recipient's own key choice (`tsp_encryption_key`), the signer
+        /// `sender_signing_key` chooses for its posture, and a refusal rather
+        /// than a classical seal or signature whenever the mediator, the
+        /// recipient or this message requires `pq`.
+        fn keys_for<'a>(
+            &'a self,
+            recipient: &'a VidKeys,
+            require_pq: bool,
+        ) -> Result<(SigningKey<'a>, EncryptionKey<'a>), TspPathError> {
+            let recipient_did = recipient.id.as_str();
             let require_pq =
                 require_pq || self.require_pq() || matches!(recipient.posture, CryptoPosture::Pq);
             let Some(published) = recipient.encryption_key.as_ref() else {
@@ -333,20 +419,7 @@ mod tsp_paths {
                         .into(),
                 )));
             }
-            match (signer, published.as_encryption_key()) {
-                (SigningKey::Ed25519(sk), EncryptionKey::X25519(pk)) => {
-                    direct::pack(payload, message_type, &self.vid, recipient_did, sk, pk)
-                }
-                (signer, key) => direct::pack_with_keys(
-                    payload,
-                    message_type,
-                    &self.vid,
-                    recipient_did,
-                    signer,
-                    key,
-                ),
-            }
-            .map_err(TspPathError::Crypto)
+            Ok((signer, published.as_encryption_key()))
         }
     }
 }
@@ -696,6 +769,60 @@ mod pq_tests {
         let err = m
             .identity(Some("hybrid"))
             .seal_to(&peer.keys(None), b"hi", MessageType::Direct, true)
+            .unwrap_err();
+        assert!(
+            matches!(err, TspPathError::Crypto(TspError::PqRequired(_))),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_pq_mediator_reseals_a_routed_layer_to_a_hybrid_hop() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let hop = Party::new("did:web:hop.example", 40, true);
+        let route = vec!["did:web:final.example".to_string()];
+        // Any packed TSP message will do as the opaque inner.
+        let inner = m
+            .identity(Some("pq"))
+            .seal_to(&hop.keys(Some("hybrid")), b"hi", MessageType::Direct, false)
+            .unwrap()
+            .bytes;
+        let packed = m
+            .identity(Some("pq"))
+            .seal_routed_to(&hop.keys(Some("hybrid")), &inner, &route)
+            .expect("seals");
+        assert_eq!(
+            direct::signature_scheme(&packed.bytes).unwrap(),
+            SignatureScheme::MlDsa65
+        );
+        let mediator = m.keys(Some("pq"));
+        let (msg, opened) = direct::unpack_trying(
+            &packed.bytes,
+            &[
+                DecryptionKey::MlKem768X25519(&private(hop.hybrid.as_ref().unwrap())),
+                DecryptionKey::X25519(&private(&hop.x)),
+            ],
+            mediator.verifying_key(SignatureScheme::MlDsa65).unwrap(),
+            true,
+        )
+        .expect("the hop opens it with its hybrid key");
+        assert_eq!(msg.message_type, MessageType::Routed);
+        assert_eq!(opened, OpenedWith::MlKem768X25519 { index: 0 });
+        let step = affinidi_tsp::message::routed::next_hop(&msg).expect("a route step");
+        assert!(
+            format!("{step:?}").contains("did:web:final.example"),
+            "{step:?}"
+        );
+    }
+
+    #[test]
+    fn a_pq_mediator_will_not_reseal_to_a_classical_hop() {
+        let m = Party::new("did:web:mediator.example", 10, true);
+        let hop = Party::new("did:web:hop.example", 40, false);
+        let route = vec!["did:web:final.example".to_string()];
+        let err = m
+            .identity(Some("pq"))
+            .seal_routed_to(&hop.keys(None), b"inner", &route)
             .unwrap_err();
         assert!(
             matches!(err, TspPathError::Crypto(TspError::PqRequired(_))),

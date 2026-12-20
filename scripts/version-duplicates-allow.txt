@@ -8,3 +8,5 @@
 # fails once an entry's review-by date has passed: clear the duplicate, or
 # re-date the entry with what changed. It prints entries that match nothing as
 # stale; delete those.
+affinidi-messaging-sdk 2027-01-10 vta-sdk 0.116 requires affinidi-messaging-sdk ^0.58; the workspace is on 0.59 (hybrid PQ TSP). No SDK type crosses the vta-sdk API here. Clears when vta-sdk releases on messaging-sdk 0.59 / affinidi-tdk 0.61.
+affinidi-tdk 2027-01-10 vta-sdk 0.116 requires affinidi-tdk ^0.60; the workspace is on 0.61. Clears with the vta-sdk release on affinidi-tdk 0.61.
