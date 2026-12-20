@@ -43,4 +43,6 @@ pub mod storage_timeout;
 #[doc(hidden)]
 pub mod time;
 #[doc(hidden)]
+pub mod vta_reply_account;
+#[doc(hidden)]
 pub mod ws_budget;
