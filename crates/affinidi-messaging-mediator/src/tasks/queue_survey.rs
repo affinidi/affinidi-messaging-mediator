@@ -581,7 +581,7 @@ async fn probe_queues(
             Ok(entries) => entries,
             Err(e) => {
                 tracing::debug!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(&did_hash),
                     ?folder,
                     "queue age probe failed this cycle: {e}"
                 );
@@ -611,7 +611,7 @@ async fn probe_queues(
             }
             Err(e) => {
                 tracing::debug!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(&did_hash),
                     ?folder,
                     "delivered-unacked sample failed this cycle: {e}"
                 );

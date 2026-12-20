@@ -397,8 +397,9 @@ impl Database {
         {
             Ok(_) => {
                 debug!(
-                    "published message to channel(CHANNEL:{}) for did_hash({})",
-                    stream_uuid, did_hash
+                    "published message to channel(CHANNEL:{}) for did({})",
+                    stream_uuid,
+                    crate::log_pseudonym::of_hash(did_hash)
                 );
                 Ok(())
             }
@@ -440,7 +441,7 @@ impl Database {
             .invoke_async(&mut conn)
             .await
             .map_err(|err| {
-                error!("streaming_release() for did_hash({did_hash}) from ({stream_uuid}) failed: {err}");
+                error!(did = %crate::log_pseudonym::of_hash(did_hash), "streaming_release() from ({stream_uuid}) failed: {err}");
                 MediatorError::database_from_redis(
                     error_codes::DB_OPERATION_ERROR,
                     "NA".into(),
@@ -449,10 +450,12 @@ impl Database {
                 )
             })?;
         match outcome {
-            0 => debug!(
-                "did_hash({did_hash}) left ({stream_uuid}); its global entry belongs to another instance, kept"
+            0 => debug!(did = %crate::log_pseudonym::of_hash(did_hash),
+                "DID left ({stream_uuid}); its global entry belongs to another instance, kept"
             ),
-            _ => debug!("did_hash({did_hash}) deregistered from ({stream_uuid})"),
+            _ => {
+                debug!(did = %crate::log_pseudonym::of_hash(did_hash), "DID deregistered from ({stream_uuid})")
+            }
         }
         Ok(outcome == 2)
     }
@@ -488,8 +491,8 @@ impl Database {
             .invoke_async(&mut conn)
             .await
             .map_err(|err| {
-                error!(
-                    "streaming_claim() for did_hash({did_hash}) on ({stream_uuid}) failed: {err}"
+                error!(did = %crate::log_pseudonym::of_hash(did_hash),
+                    "streaming_claim() on ({stream_uuid}) failed: {err}"
                 );
                 MediatorError::database_from_redis(
                     error_codes::DB_OPERATION_ERROR,
@@ -499,7 +502,7 @@ impl Database {
                 )
             })?;
         if held == 0 {
-            debug!("did_hash({did_hash}) is held by another instance; ({stream_uuid}) stands by");
+            debug!(did = %crate::log_pseudonym::of_hash(did_hash), "DID is held by another instance; ({stream_uuid}) stands by");
         }
         Ok(StreamingClaim {
             held_here: held == 1,

@@ -252,7 +252,7 @@ pub async fn pack_event(state: &SharedData, principal_did: &str, payload: Value)
     {
         Ok((packed, _)) => Some(packed),
         Err(e) => {
-            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+            let e = affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(
                 &e.to_string(),
                 principal_did,
             );
@@ -317,7 +317,7 @@ pub async fn seal_document(
     {
         Ok(packed) => Some(packed.bytes),
         Err(crate::tsp_identity::TspPathError::Resolve(e)) => {
-            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+            let e = affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(
                 &e.to_string(),
                 recipient_did,
             );
@@ -325,7 +325,7 @@ pub async fn seal_document(
             None
         }
         Err(crate::tsp_identity::TspPathError::Crypto(e)) => {
-            let e = affinidi_messaging_mediator_common::did_identity::hash_did_in(
+            let e = affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(
                 &e.to_string(),
                 recipient_did,
             );
@@ -445,7 +445,7 @@ pub async fn open(
     let (admitted, refused) = match mux.load_grants(&c).await {
         Ok(r) => r,
         Err(e) => {
-            warn!(principal = %session.did_hash, "mux grants could not be loaded: {e}");
+            warn!(principal = %crate::log_events::hash_log(&session.did_hash), "mux grants could not be loaded: {e}");
             (Vec::new(), Vec::new())
         }
     };
@@ -519,7 +519,7 @@ pub async fn open(
     // Grants that failed re-validation, and valid ones with no room here,
     // in one `detached` event (spec event rule 4).
     if !refused.is_empty() {
-        debug!(principal = %session.did_hash, refused = refused.len(), "stored grants not carried on connect");
+        debug!(principal = %crate::log_events::hash_log(&session.did_hash), refused = refused.len(), "stored grants not carried on connect");
         for r in &refused {
             r.reason.count(1);
         }
@@ -961,7 +961,9 @@ pub async fn sweep(state: &SharedData, conn: &MuxConn, revalidate: bool) {
             }
             // Unknown is neither stale nor fine: keep the member and look
             // again next sweep.
-            Err(e) => debug!(did = %m.did, "mux key re-check deferred: {e}"),
+            Err(e) => {
+                debug!(did = %crate::log_events::did_log(&m.did), "mux key re-check deferred: {e}")
+            }
         }
     }
 }
@@ -1031,7 +1033,7 @@ pub async fn member_standing(state: &SharedData, member: &MuxMember) -> Standing
         Err(e) => match super::session::standing_leave_reason(&e) {
             Some(reason) => Standing::Lapsed(reason),
             None => {
-                debug!(did = %member.did, "mux member standing re-check deferred: {e}");
+                debug!(did = %crate::log_events::did_log(&member.did), "mux member standing re-check deferred: {e}");
                 Standing::Unknown
             }
         },
@@ -1060,7 +1062,7 @@ async fn apply_standing(
                 )
                 .await;
             if gone.is_some() {
-                debug!(did = %member.did, reason = reason.wire(), "mux member's account standing lapsed; detached");
+                debug!(did = %crate::log_events::did_log(&member.did), reason = reason.wire(), "mux member's account standing lapsed; detached");
             }
         }
         Standing::Good => {
@@ -1249,18 +1251,18 @@ pub async fn sender_session(
     let (acls, account_type) = match state.database.account_get(&hash).await {
         Ok(Some(account)) => (MediatorACLSet::from_u64(account.acls), account._type),
         Ok(None) => {
-            debug!(principal = %session.did_hash, session_id = %session.session_id, member = %hash, "mux send refused: member has no account");
+            debug!(principal = %crate::log_events::hash_log(&session.did_hash), session_id = %session.session_id, member = %crate::log_events::hash_log(&hash), "mux send refused: member has no account");
             lapsed().await;
             return None;
         }
         Err(e) => {
-            warn!(principal = %session.did_hash, session_id = %session.session_id, member = %hash, "mux send refused: member account unreadable: {e}");
+            warn!(principal = %crate::log_events::hash_log(&session.did_hash), session_id = %session.session_id, member = %crate::log_events::hash_log(&hash), "mux send refused: member account unreadable: {e}");
             return None;
         }
     };
     let send = MuxScope::new([MuxCapability::Send]).ok()?;
     if let Err(e) = super::grants::check_scope(&acls, &send) {
-        debug!(member = %hash, "mux send refused: {e}");
+        debug!(member = %crate::log_events::hash_log(&hash), "mux send refused: {e}");
         // Its account no longer stands for `send`, which is in the member's
         // scope, so its whole admission no longer stands: as at admission, a
         // member whose ACLs do not cover its scope leaves (`accountBlocked`)
@@ -1268,7 +1270,7 @@ pub async fn sender_session(
         lapsed().await;
         return None;
     }
-    debug!(principal = %session.did_hash, member = %hash, "frame accepted as sent by mux member");
+    debug!(principal = %crate::log_events::hash_log(&session.did_hash), member = %crate::log_events::hash_log(&hash), "frame accepted as sent by mux member");
     Some(Session {
         session_id: session.session_id.clone(),
         did: sender_did.to_string(),

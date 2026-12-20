@@ -54,9 +54,10 @@ pub(crate) fn process(
     debug!("Response requested: {}", respond);
 
     info!(
-        "ping received from: ({}) Respond?({})",
-        super::sender_for_log(msg),
-        respond
+        event = "ping",
+        from = %super::sender_for_log(msg),
+        respond,
+        "ping received"
     );
 
     if respond {
@@ -139,10 +140,10 @@ mod tests {
         assert_eq!(reply.to, Some(vec!["did:example:alice".to_string()]));
     }
 
-    /// The INFO line for a ping names the sender by its DID hash, never the
-    /// raw DID.
+    /// The INFO line for a ping names the sender by its pseudonym, never the
+    /// raw DID or its hash.
     #[test]
-    fn a_ping_logs_the_sender_hash_not_the_did() {
+    fn a_ping_logs_the_sender_pseudonym_not_the_did() {
         use std::sync::{Arc, Mutex};
 
         #[derive(Clone, Default)]
@@ -170,10 +171,17 @@ mod tests {
 
         let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         let hash = affinidi_messaging_mediator_common::did_identity::did_hash("did:example:alice");
+        // The pseudonym itself depends on the process-wide key, which other
+        // tests in this binary may replace: check its shape.
+        let named = logs.split("from=").nth(1).unwrap_or_default();
         assert!(
-            logs.contains(&hash),
-            "the ping line names the sender's hash: {logs}"
+            named.len() >= affinidi_messaging_mediator_common::log_pseudonym::PSEUDONYM_LEN
+                && named[..affinidi_messaging_mediator_common::log_pseudonym::PSEUDONYM_LEN]
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit()),
+            "the ping line names the sender's pseudonym: {logs}"
         );
+        assert!(!logs.contains(&hash), "raw sender hash logged: {logs}");
         assert!(
             !logs.contains("did:example:alice"),
             "raw sender DID logged: {logs}"

@@ -250,9 +250,29 @@ Fields worth indexing:
 
 - Every HTTP request runs in a `request` span with `method`, `path` (no
   query string) and `request_id`, so anything a handler logs carries them.
-- One access-log line per request, target `http_access`, with `request_id`,
-  `method`, `route` (the matched route, not the raw path), `status` (or
-  `outcome = cancelled`) and `latency_ms`.
+- One access-log line per request, target `http_access`, with `route` (the
+  matched route, not the raw path), `status` (or `outcome = cancelled`) and
+  `latency_ms`; `request_id`, `method` and `path` come from the enclosing
+  `request` span, not repeated in the line. A 2xx on `/inbound` or `/delete`
+  is DEBUG, as is a 503 with `Retry-After` (a pacing refusal its gate logs);
+  everything else, and any request taking 1 s or longer, is INFO.
+- Lines that name a DID carry its **pseudonym** (`did=`, `sender=`,
+  `recipient=`, `principal=`, ...), never the DID or its SHA-256: see
+  [DID pseudonyms in logs](#did-pseudonyms-in-logs).
+- Structured events carry an `event` field. At INFO: `ws.connected` and
+  `ws.closed` (with `did`, `mode`, and on close `initiator` = `client`,
+  `client_gone` or `server`, `code`, `reason`, and the client's own
+  `peer_code` / `peer_reason` when it sent a Close frame), `ws.live_delivery`
+  (only when a session's live delivery turns `on` or `off`; a client
+  re-asserting it is DEBUG), `ws.stream.registered` /
+  `ws.stream.deregistered` (mux members; a direct socket's are DEBUG, its
+  `ws.connected` / `ws.closed` say the same), and once a minute `summary`
+  (`ws_opened`, `ws_closed`, `live_on`, `live_off`, `queue_refused`,
+  `top_refused` as `gate:sender>recipient=count`). At WARN: `queue.refused`,
+  at most one line per gate, sender and recipient a minute, with `refused`
+  (how many that line stands for) and `window_secs`.
+- The instance id (`streaming_uuid`, by default the host name) is logged
+  once at start (`event = "instance"`), not on every streaming line.
 - `request_id` is the caller's `x-request-id` when it is a plausible id (up
   to 128 characters of letters, digits, `-`, `_`, `.`, `:`), otherwise a new
   UUID. It is echoed back in the `x-request-id` response header.
@@ -261,6 +281,39 @@ Fields worth indexing:
 
 Embedded mediators (`MediatorBuilder`) install no tracing subscriber unless
 asked to.
+
+### DID pseudonyms in logs
+
+Accounts are keyed by the SHA-256 of a DID, and that hash is no privacy in a
+log: anyone holding a DID can hash it and search for it. So log lines show a
+keyed pseudonym instead:
+
+```text
+pseudonym = first 12 hex characters of HMAC-SHA256(log key, did_hash)
+did_hash  = lowercase hex SHA-256 of the DID (without a did:scid `src`)
+```
+
+The log key is 32 random bytes the mediator creates on its first start and
+keeps in its store (`LOG_PSEUDONYM_KEY`, hex; in Redis a plain key, in Fjall
+the globals partition), so pseudonyms are the same across restarts and on
+every instance sharing the store, and the standalone forwarding processor
+reads the same key. A store that cannot give it back leaves a per-process key
+in use, with a WARN at start. The key is never logged; treat it as a secret
+(it links pseudonyms back to DIDs). Storage keys are unchanged: this is log
+output only. A memory-backend (test) mediator keeps no key, so its
+pseudonyms change on every start.
+
+To find the lines for a DID you know (Redis):
+
+```sh
+KEY=$(redis-cli GET LOG_PSEUDONYM_KEY)
+DID_HASH=$(printf %s "$DID" | shasum -a 256 | cut -c1-64)
+printf %s "$DID_HASH" | openssl dgst -sha256 -mac HMAC -macopt hexkey:"$KEY" \
+  | awk '{print $NF}' | cut -c1-12
+```
+
+In Rust, `affinidi_messaging_mediator_common::log_pseudonym::LogKey::from_hex`
+with the stored key, then `pseudonym_of_did`, gives the same value.
 
 ## Shutdown
 

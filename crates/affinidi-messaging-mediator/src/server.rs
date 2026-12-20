@@ -301,6 +301,16 @@ pub async fn serve_internal(
         lua_integrity,
     } = build_store(&config, pre_built_store).await?;
 
+    // DIDs in log lines are keyed pseudonyms; the key lives in the store so
+    // they stay stable across restarts and instances. Before anything that
+    // logs a DID runs.
+    crate::log_events::install_log_key(store.as_ref()).await;
+    info!(
+        event = "instance",
+        instance = %config.streaming_uuid,
+        "mediator instance id (for streaming ownership)"
+    );
+
     // Optional signal handler — cancels the same token the caller
     // provided so the embedded path's caller-driven cancellation and
     // the binary's signal-driven cancellation share a code path.
@@ -805,6 +815,13 @@ fn spawn_background(
             }
         });
     }
+
+    // One `event="summary"` line a minute: connections, live-delivery
+    // changes and queue-limit refusals. Logging only.
+    supervisor.spawn::<_, _, String>("log_summary", false, || async {
+        crate::log_events::summary_loop().await;
+        Ok(())
+    });
 
     // Message expiry sweep — non-load-bearing housekeeping. Runs against
     // any backend via `MessageStore::sweep_expired_messages`. The
@@ -1950,7 +1967,10 @@ pub(crate) async fn seed_privileged_accounts(
                 &config.security.global_acl_default,
             )
             .await?;
-        info!("Root admin account: {} ({admin_hash})", config.admin_did);
+        info!(
+            admin = %crate::log_events::hash_log(&admin_hash),
+            "Root admin account set up"
+        );
     }
     Ok(())
 }

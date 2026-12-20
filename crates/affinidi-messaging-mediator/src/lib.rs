@@ -125,6 +125,9 @@ pub mod didcomm_compat;
 pub mod didcomm_v1_identity;
 #[doc(hidden)]
 pub mod handlers;
+/// DID pseudonyms, change-only live-delivery lines, rate-limited queue
+/// refusals and the once-a-minute summary line.
+pub(crate) mod log_events;
 #[doc(hidden)]
 pub mod messages;
 #[doc(hidden)]

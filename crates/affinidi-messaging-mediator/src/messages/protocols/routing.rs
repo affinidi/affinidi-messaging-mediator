@@ -447,8 +447,9 @@ async fn deliver_forward(
     }
 
     debug!(
-        "Forwarded message: to_did_hash={}, ephemeral={}",
-        next_did_hash, ephemeral
+        "Forwarded message: to={}, ephemeral={}",
+        crate::log_events::hash_log(next_did_hash),
+        ephemeral
     );
 
     if ephemeral {
@@ -578,8 +579,10 @@ async fn deliver_forward(
                 crate::monitor::Protocol::DidComm,
             );
             info!(
-                "FORWARD_ENQUEUED: to_did_hash={} from_did_hash={} endpoint={:?}",
-                next_did_hash, sender_of_record, endpoint_url
+                "FORWARD_ENQUEUED: to={} from={} endpoint={:?}",
+                crate::log_events::hash_log(next_did_hash),
+                crate::log_events::hash_log(sender_of_record),
+                endpoint_url
             );
         } else {
             // Local destination — store as before
@@ -626,7 +629,7 @@ pub(crate) async fn send_as_mediator(
     match classify_next_hop(state, to_did).await {
         NextHop::Local => {
             if !state.database.account_exists(&to_hash).await? {
-                debug!(%to_did, "mediator message not stored: the recipient has no account here");
+                debug!(did = %crate::log_events::did_log(to_did), "mediator message not stored: the recipient has no account here");
                 return Ok(());
             }
             crate::messages::store::store_system_message(state, packed, &to_hash, expires_at)
@@ -734,7 +737,7 @@ async fn classify_next_hop(state: &SharedData, next: &str) -> NextHop {
             // log it as a Debug field so control characters are escaped.
             warn!(
                 next_hash = %next_hash,
-                error = ?affinidi_messaging_mediator_common::did_identity::hash_did_in(&e.to_string(), next),
+                error = ?affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(&e.to_string(), next),
                 "Next hop couldn't be resolved; delivering only to a local account"
             );
             NextHop::Local

@@ -539,7 +539,7 @@ impl MuxRegistry {
                 })
                 .await;
             if gone.is_some() {
-                debug!(member = did_hash, ?reason, "ended a mux session attach");
+                debug!(member = %crate::log_events::hash_log(did_hash), ?reason, "ended a mux session attach");
             }
         }
     }
@@ -583,7 +583,7 @@ impl MuxRegistry {
                 Ok(Some(current)) => current,
                 Ok(None) => continue,
                 Err(e) => {
-                    warn!(principal = %g.principal_hash, grant = %g.grant_id, "grant not carried live, store unreadable: {e}");
+                    warn!(principal = %crate::log_events::hash_log(&g.principal_hash), grant = %g.grant_id, "grant not carried live, store unreadable: {e}");
                     continue;
                 }
             };
@@ -626,7 +626,7 @@ impl MuxRegistry {
                     // reconnect; this one is told `connectionFull`.
                     Err(e) => {
                         debug!(
-                            principal = %g.principal_hash,
+                            principal = %crate::log_events::hash_log(&g.principal_hash),
                             grant = %g.grant_id,
                             "stored grant not carried live: {e}"
                         );

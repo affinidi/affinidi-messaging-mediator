@@ -463,7 +463,7 @@ impl MessageHandler for Message {
                     None,
                 )),
                 StatusCode::BAD_REQUEST.as_u16(),
-                affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(
                     &format!("DID ({to_did}) couldn't be resolved: {e}"),
                     to_did,
                 ),
@@ -495,7 +495,7 @@ impl MessageHandler for Message {
                 format!(
                     "Couldn't pack DIDComm message: recipient ({}) publishes {key_count} \
                      key-agreement keys, more than the limit of {}",
-                    affinidi_messaging_mediator_common::did_identity::did_hash(to_did),
+                    affinidi_messaging_mediator_common::log_pseudonym::of_did(to_did),
                     pack_options.to_keys_per_recipient_limit
                 ),
             ));
@@ -527,7 +527,7 @@ impl MessageHandler for Message {
                             None,
                         )),
                         StatusCode::BAD_REQUEST.as_u16(),
-                        affinidi_messaging_mediator_common::did_identity::hash_did_in(
+                        affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(
                             &format!("Couldn't pack DIDComm message: {e}"),
                             to_did,
                         ),

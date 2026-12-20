@@ -87,7 +87,7 @@ pub async fn authentication_challenge(
         let (allowed, known) = authz::authentication_check(&state, &session.did_hash, None).await?;
 
         if !allowed {
-            info!(did_hash = %session.did_hash, "DID is blocked from connecting");
+            info!(did = %crate::log_events::hash_log(&session.did_hash), "DID is blocked from connecting");
             return Err(MediatorError::problem(
                 error_codes::AUTH_DID_BLOCKED,
                 session.session_id,
@@ -104,7 +104,7 @@ pub async fn authentication_challenge(
             && state.config.security.mediator_acl_mode == AccessListModeType::ExplicitAllow
         {
             info!(
-                did_hash = %session.did_hash,
+                did = %crate::log_events::hash_log(&session.did_hash),
                 "DID is unknown and mediator_acl_mode is explicit_allow — rejecting"
             );
             return Err(MediatorError::problem(
@@ -129,7 +129,7 @@ pub async fn authentication_challenge(
             .map_err(MediatorError::opaque_storage)?;
 
         metrics::counter!(crate::common::metrics::names::AUTH_CHALLENGES_TOTAL).increment(1);
-        debug!(did_hash = %session.did_hash, "Challenge sent");
+        debug!(did = %crate::log_events::hash_log(&session.did_hash), "Challenge sent");
 
         Ok((
             StatusCode::OK,

@@ -28,13 +28,17 @@ impl Database {
                 .await?
                 .is_some()
         {
-            debug!("Admin account didn't exist, created: {}", admin_did_hash);
+            debug!(
+                "Admin account didn't exist, created: {}",
+                crate::log_pseudonym::of_hash(admin_did_hash)
+            );
         }
         let mut con = self.get_connection().await?;
 
         debug!(
             "Admin DID ({}) == hash ({})",
-            admin_did_hash, admin_did_hash
+            crate::log_pseudonym::of_hash(admin_did_hash),
+            crate::log_pseudonym::of_hash(admin_did_hash)
         );
 
         // ROLE_TYPE alone grants admin rights (sessions read it), so it is
@@ -58,8 +62,8 @@ impl Database {
                         .admin_account_in_place(&mut con, admin_did_hash, admin_type)
                         .await =>
             {
-                warn!(
-                    "Database is full; admin account {admin_did_hash} already set up, not rewritten"
+                warn!(did = %crate::log_pseudonym::of_hash(admin_did_hash),
+                    "Database is full; admin account already set up, not rewritten"
                 );
             }
             Err(err) => {
@@ -72,7 +76,10 @@ impl Database {
             }
         }
 
-        info!("Admin account successfully setup: {}", admin_did_hash);
+        info!(
+            "Admin account successfully setup: {}",
+            crate::log_pseudonym::of_hash(admin_did_hash)
+        );
         Ok(())
     }
 

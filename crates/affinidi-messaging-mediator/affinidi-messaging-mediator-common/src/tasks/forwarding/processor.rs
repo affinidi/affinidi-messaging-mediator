@@ -1281,8 +1281,10 @@ impl ForwardingProcessor {
             match self.finish(msg, None).await {
                 Ok(true) => {
                     info!(
-                        "FORWARD_EXPIRED: to_did_hash={} from_did_hash={} endpoint={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url
+                        "FORWARD_EXPIRED: to={} from={} endpoint={}",
+                        crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                        crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                        endpoint_url
                     );
                     self.observe(msg, ForwardOutcome::Expired);
                 }
@@ -1390,9 +1392,9 @@ impl ForwardingProcessor {
                     };
 
                     info!(
-                        "FORWARD_DELIVERED: to_did_hash={} from_did_hash={} endpoint={} transport={} forward_time={}ms{}",
-                        msg.to_did_hash,
-                        msg.from_did_hash,
+                        "FORWARD_DELIVERED: to={} from={} endpoint={} transport={} forward_time={}ms{}",
+                        crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                        crate::log_pseudonym::of_hash(&msg.from_did_hash),
                         endpoint_url,
                         transport,
                         forward_time_ms,
@@ -1417,8 +1419,12 @@ impl ForwardingProcessor {
                 // does not count towards backoff.
                 Err(RelayFailure::Refused { status, reason }) => {
                     warn!(
-                        "FORWARD_REFUSED: to_did_hash={} from_did_hash={} endpoint={} status={} error={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url, status, reason
+                        "FORWARD_REFUSED: to={} from={} endpoint={} status={} error={}",
+                        crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                        crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                        endpoint_url,
+                        status,
+                        reason
                     );
                     self.drop_final(&msg, endpoint_url, ForwardOutcome::Refused { status })
                         .await;
@@ -1427,8 +1433,11 @@ impl ForwardingProcessor {
                 // URL or the policy, and nothing was sent.
                 Err(RelayFailure::NotPermitted(reason)) => {
                     warn!(
-                        "FORWARD_NOT_PERMITTED: to_did_hash={} from_did_hash={} endpoint={} error={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url, reason
+                        "FORWARD_NOT_PERMITTED: to={} from={} endpoint={} error={}",
+                        crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                        crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                        endpoint_url,
+                        reason
                     );
                     self.drop_final(&msg, endpoint_url, ForwardOutcome::NotPermitted)
                         .await;
@@ -1446,8 +1455,12 @@ impl ForwardingProcessor {
                 }
                 Err(e @ RelayFailure::Retryable(_)) => {
                     warn!(
-                        "FORWARD_FAILED: to_did_hash={} from_did_hash={} endpoint={} error={} retry_count={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url, e, msg.retry_count
+                        "FORWARD_FAILED: to={} from={} endpoint={} error={} retry_count={}",
+                        crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                        crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                        endpoint_url,
+                        e,
+                        msg.retry_count
                     );
                     let retry_after_ms = self.record_endpoint_failure(endpoint_url).await;
 
@@ -1560,8 +1573,11 @@ impl ForwardingProcessor {
                 }
             }
             warn!(
-                "FORWARD_ABANDONED: to_did_hash={} from_did_hash={} endpoint={} retries={}",
-                msg.to_did_hash, msg.from_did_hash, endpoint_url, msg.retry_count
+                "FORWARD_ABANDONED: to={} from={} endpoint={} retries={}",
+                crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                endpoint_url,
+                msg.retry_count
             );
             self.observe(
                 msg,
@@ -1747,7 +1763,8 @@ impl ForwardingProcessor {
             warn!(
                 "FORWARD_PROBLEM_REPORT_UNSENT: the abandoned forward to {} (endpoint {}) has no \
                  sender with an account on this mediator to report to",
-                msg.to_did_hash, endpoint_url
+                crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                endpoint_url
             );
             return;
         }
@@ -1756,7 +1773,9 @@ impl ForwardingProcessor {
             error!(
                 "FORWARD_PROBLEM_REPORT_UNSENT: no system message packer configured, so the \
                  abandoned forward to {} (sender {}, endpoint {}) cannot be reported to its sender",
-                msg.to_did_hash, msg.from_did_hash, endpoint_url
+                crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                endpoint_url
             );
             return;
         };
@@ -1779,10 +1798,10 @@ impl ForwardingProcessor {
                 error!(
                     "FORWARD_PROBLEM_REPORT_UNSENT: couldn't pack the abandonment report for \
                      sender {} (abandoned forward to {}, endpoint {}): {}",
-                    msg.from_did_hash,
-                    msg.to_did_hash,
+                    crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                    crate::log_pseudonym::of_hash(&msg.to_did_hash),
                     endpoint_url,
-                    crate::did_identity::hash_did_in(&e, &msg.from_did)
+                    crate::log_pseudonym::redact_did_in(&e, &msg.from_did)
                 );
                 return;
             }
@@ -1807,7 +1826,8 @@ impl ForwardingProcessor {
             Ok(hash) => {
                 info!(
                     "FORWARD_PROBLEM_REPORT: stored problem report {} for sender {}",
-                    hash, msg.from_did_hash
+                    hash,
+                    crate::log_pseudonym::of_hash(&msg.from_did_hash)
                 );
                 // Notify after the store, as every other inbox write does: a
                 // live socket only learns of the report from this, and a
@@ -1827,14 +1847,16 @@ impl ForwardingProcessor {
                     warn!(
                         "FORWARD_PROBLEM_REPORT: live notification for sender {} not published \
                          (the report waits in the inbox): {}",
-                        msg.from_did_hash, e
+                        crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                        e
                     );
                 }
             }
             Err(e) => {
                 error!(
                     "Failed to store forwarding problem report for {}: {}",
-                    msg.from_did_hash, e
+                    crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                    e
                 );
             }
         }

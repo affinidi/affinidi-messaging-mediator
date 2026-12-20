@@ -125,6 +125,21 @@ impl ConnectionMode {
         matches!(self, ConnectionMode::Tsp { ack: true, .. })
     }
 
+    /// The mode as log lines name it. Never the relay's source address.
+    pub(super) fn log_label(&self) -> &'static str {
+        match self {
+            ConnectionMode::Relay { .. } => "relay",
+            ConnectionMode::DidComm { mux: false } => "didcomm",
+            ConnectionMode::DidComm { mux: true } => "didcomm-mux",
+            #[cfg(feature = "tsp")]
+            ConnectionMode::Tsp { mux: true, .. } => "tsp-mux",
+            #[cfg(feature = "tsp")]
+            ConnectionMode::Tsp { ack: true, .. } => "tsp-ack",
+            #[cfg(feature = "tsp")]
+            ConnectionMode::Tsp { .. } => "tsp",
+        }
+    }
+
     /// The wire a mux connection's events travel on.
     fn mux_wire(&self) -> crate::mux::connection::MuxWire {
         if self.is_tsp() {
@@ -137,6 +152,33 @@ impl ConnectionMode {
 
 /// A close frame's code and reason.
 pub(super) type CloseFrameReason = (u16, &'static str);
+
+/// Longest client close reason a log line repeats.
+const PEER_REASON_LOG_MAX: usize = 64;
+
+/// Who ended a connection, for its `ws.closed` line: the client with a Close
+/// frame (`client`, e.g. the SDK swapping in a refreshed token), the client
+/// going away without one (`client_gone`), or the mediator (`server`, e.g.
+/// 1008 when the session's token expires).
+pub(super) fn close_initiator(reason: CloseFrameReason, peer_closed: bool) -> &'static str {
+    if peer_closed {
+        "client"
+    } else if matches!(reason.1, "client disconnected" | "peer disconnected") {
+        "client_gone"
+    } else {
+        "server"
+    }
+}
+
+/// A client's close reason, made safe to log: control characters dropped and
+/// cut to [`PEER_REASON_LOG_MAX`] characters. It is client-chosen text.
+fn peer_reason_for_log(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(PEER_REASON_LOG_MAX)
+        .collect()
+}
 
 /// What handling one wake-up of the connection loop decided.
 pub(super) enum Step {
@@ -239,7 +281,9 @@ async fn admit(
     if per_did_cap != 0 && per_did_count as usize > per_did_cap {
         warn!(
             "Per-DID WebSocket connection limit reached for {} ({}/{})",
-            session.did_hash, per_did_count, per_did_cap
+            crate::log_events::hash_log(&session.did_hash),
+            per_did_count,
+            per_did_cap
         );
         // Released before the close is written, which may take a while.
         drop(slot);
@@ -413,7 +457,13 @@ pub(super) async fn handle_socket(
             return;
         }
 
-        info!("Websocket connection established");
+        crate::log_events::note_ws_opened();
+        info!(
+            event = "ws.connected",
+            did = %crate::log_events::hash_log(&session.did_hash),
+            mode = mode.log_label(),
+            "Websocket connection established"
+        );
 
         // A mux connection admits its stored grants and tells the client its
         // nonce and members before anything else is written.
@@ -504,6 +554,7 @@ pub(super) async fn handle_socket(
             relay_meter,
             message_meter,
             held: None,
+            peer_close: None,
             #[cfg(feature = "tsp")]
             tsp_inflight: std::collections::HashSet::new(),
             #[cfg(feature = "tsp")]
@@ -525,7 +576,14 @@ pub(super) async fn handle_socket(
                 crate::mux::connection::close(&connection.state, &connection.session, conn).await;
             }
             connection.slot.release().await;
-            info!("Websocket connection closed during TSP flush-on-connect");
+            crate::log_events::note_ws_closed();
+            info!(
+                event = "ws.closed",
+                did = %crate::log_events::hash_log(&connection.session.did_hash),
+                mode = connection.mode.log_label(),
+                initiator = "client_gone",
+                "Websocket connection closed during TSP flush-on-connect"
+            );
             return;
         }
 
@@ -566,6 +624,9 @@ pub(super) struct Connection {
     message_meter: Option<crate::handlers::ws_message_meter::WsMessageMeter>,
     /// A message read but held back until it is due (see `next_inbound`).
     held: Option<Message>,
+    /// The code and (log-safe) reason of the client's Close frame, when the
+    /// client closed: logged on `ws.closed`.
+    peer_close: Option<(u16, String)>,
     /// Sent-but-not-yet-acked message ids, for `tsp-ack` mode only.
     ///
     /// In ack mode the mediator no longer deletes on send, so every drain
@@ -819,7 +880,24 @@ impl Connection {
             debug!("Failed to send WebSocket close frame: {e}");
         }
 
-        info!("Websocket connection closed");
+        crate::log_events::note_ws_closed();
+        let initiator = close_initiator(close_reason, self.peer_close.is_some());
+        let (peer_code, peer_reason) = match &self.peer_close {
+            Some((code, reason)) => (Some(*code), Some(reason.as_str())),
+            None => (None, None),
+        };
+        // R6.2: every close is visible at INFO, with why and who ended it.
+        info!(
+            event = "ws.closed",
+            did = %crate::log_events::hash_log(&self.session.did_hash),
+            mode = self.mode.log_label(),
+            initiator,
+            code = close_reason.0,
+            reason = close_reason.1,
+            peer_code,
+            peer_reason,
+            "Websocket connection closed"
+        );
     }
 
     /// A frame from the peer (or the end of the stream).
@@ -846,8 +924,13 @@ impl Connection {
             // pong (like any frame) has already cleared the ping deadline.
             Message::Ping(_) | Message::Pong(_) => Step::Proceed,
             Message::Binary(msg) => self.on_binary(msg.into()).await,
-            Message::Close(_) => {
+            Message::Close(frame) => {
                 debug!("Received close message, closing connection");
+                self.peer_close = Some(match frame {
+                    Some(f) => (f.code, peer_reason_for_log(f.reason.as_str())),
+                    // No status code (RFC 6455 1005).
+                    None => (1005, String::new()),
+                });
                 Step::Close((close_code::NORMAL, "normal closure"))
             }
         }
@@ -1001,7 +1084,7 @@ impl Connection {
                 "Dropping a TSP frame from {}: this mediator was built without \
                  TSP support (cargo feature `tsp`). Rebuild with \
                  `--features didcomm,tsp` to accept TSP traffic.",
-                self.session.did_hash
+                crate::log_events::hash_log(&self.session.did_hash)
             );
             return Step::Skip;
         }
@@ -1166,14 +1249,14 @@ impl Connection {
                 LiveFrame::Nudge => {
                     metrics::counter!(MUX_LIVE_FRAMES_WITHHELD_TOTAL, "outcome" => "nudge")
                         .increment(1);
-                    debug!(did_hash = %for_did, "pickup-only mux member has mail; resync raised");
+                    debug!(did = %crate::log_events::hash_log(for_did), "pickup-only mux member has mail; resync raised");
                     conn.nudge(for_did);
                     return Step::Proceed;
                 }
                 LiveFrame::Drop => {
                     metrics::counter!(MUX_LIVE_FRAMES_WITHHELD_TOTAL, "outcome" => "drop")
                         .increment(1);
-                    debug!(did_hash = %for_did, "dropping a queued frame for a mux member without receive");
+                    debug!(did = %crate::log_events::hash_log(for_did), "dropping a queued frame for a mux member without receive");
                     return Step::Skip;
                 }
             }
@@ -1258,7 +1341,7 @@ impl Connection {
                             Err(e) => warn!("Failed to send frame to WebSocket client: {e}"),
                         },
                         Err(e) => warn!(
-                            did_hash = %self.session.did_hash,
+                            did = %crate::log_events::hash_log(&self.session.did_hash),
                             "dropping a verbatim frame that isn't base64url: {e}"
                         ),
                     }
@@ -1468,7 +1551,7 @@ impl Connection {
                             warn!("Failed to send resync status to WebSocket client: {e}");
                         } else {
                             debug!(
-                                did_hash = %did_hash,
+                                did = %crate::log_events::hash_log(&did_hash),
                                 "sent message-pickup status after a dropped live notification"
                             );
                         }
@@ -1478,7 +1561,7 @@ impl Connection {
                         // will fail identically next time, and re-raising it
                         // would spin. The client still recovers on its next
                         // poll; this is the enhancement failing, not delivery.
-                        warn!("Couldn't build resync status for {did_hash}: {e}");
+                        warn!(did = %crate::log_events::hash_log(&did_hash), "Couldn't build resync status: {e}");
                     }
                 }
             }
@@ -1543,5 +1626,32 @@ pub(super) async fn refresh_standing(
             "couldn't refresh the account behind session {}: {e}",
             session.session_id
         ),
+    }
+}
+
+#[cfg(test)]
+mod close_log_tests {
+    use super::*;
+
+    #[test]
+    fn the_close_line_says_who_ended_the_connection() {
+        assert_eq!(close_initiator((1000, "normal closure"), true), "client");
+        assert_eq!(
+            close_initiator((1001, "client disconnected"), false),
+            "client_gone"
+        );
+        assert_eq!(
+            close_initiator((1008, "authentication token expired"), false),
+            "server"
+        );
+    }
+
+    #[test]
+    fn a_client_close_reason_is_cut_and_stripped() {
+        assert_eq!(peer_reason_for_log("swap\ntoken\u{7}"), "swaptoken");
+        assert_eq!(
+            peer_reason_for_log(&"x".repeat(500)).len(),
+            PEER_REASON_LOG_MAX
+        );
     }
 }

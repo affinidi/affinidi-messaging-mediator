@@ -5,9 +5,15 @@
 //!   duration (histogram) — the `http_requests_*` metrics defined in
 //!   [`super::metrics`];
 //! - emits one structured `tracing` event (target `http_access`) with the
-//!   request id, method, matched route, status, and latency. This is the
-//!   mediator's only access log: the `TraceLayer` in `server.rs` opens a span
-//!   for each request but logs no request or response events of its own.
+//!   matched route, status, and latency. The request id, method and path come
+//!   from the request span the `TraceLayer` in `server.rs` opens around it
+//!   (which logs no request or response events of its own), so they are not
+//!   repeated in the event. This is the mediator's only access log.
+//!
+//! **Level:** a routine success on a high-volume message route
+//! ([`QUIET_ROUTES`]) is DEBUG; so is a 503 carrying `Retry-After`, a pacing
+//! refusal its gate already logs (rate-limited) itself. Everything else, and
+//! any request slower than [`SLOW_REQUEST`], is INFO.
 //!
 //! **Cancellation:** a request whose client goes away before the response is
 //! ready has its future dropped mid-flight. The accounting lives in a drop
@@ -26,11 +32,31 @@
 //! layer has stamped the id and inside the router where `MatchedPath` is set.
 
 use axum::{extract::MatchedPath, extract::Request, middleware::Next, response::Response};
-use std::time::Instant;
-use tracing::info;
+use std::time::{Duration, Instant};
+use tracing::{debug, info};
 
 use super::metrics::names;
-use super::request_id::RequestId;
+
+/// Routes whose successful requests are logged at DEBUG: clients send and
+/// delete messages on them continuously, and a line per request was a fifth
+/// of the log. Matched on the end of the route template, so the API prefix
+/// does not matter.
+pub(crate) const QUIET_ROUTES: &[&str] = &["/inbound", "/delete"];
+
+/// A request at least this slow is logged at INFO whatever its route.
+pub(crate) const SLOW_REQUEST: Duration = Duration::from_millis(1000);
+
+/// Whether a finished request's access line is INFO (`true`) or DEBUG.
+pub(crate) fn access_at_info(route: &str, outcome: &str, paced: bool, latency: Duration) -> bool {
+    if latency >= SLOW_REQUEST {
+        return true;
+    }
+    if paced {
+        return false;
+    }
+    let success = outcome.len() == 3 && outcome.starts_with('2');
+    !(success && QUIET_ROUTES.iter().any(|r| route.ends_with(r)))
+}
 
 /// Label value used when a request matches no route (e.g. a 404).
 const UNMATCHED_ROUTE: &str = "unmatched";
@@ -48,16 +74,13 @@ pub async fn track_request(req: Request, next: Next) -> Response {
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_owned())
         .unwrap_or_else(|| UNMATCHED_ROUTE.to_owned());
-    // Stamped by the outer `RequestIdLayer`; absent only if that layer is gone.
-    let request_id = req
-        .extensions()
-        .get::<RequestId>()
-        .map(|r| r.0.clone())
-        .unwrap_or_default();
-
-    let guard = InFlight::start(req.method().as_str().to_owned(), route, request_id);
+    let guard = InFlight::start(req.method().as_str().to_owned(), route);
     let response = next.run(req).await;
-    guard.finish(&response.status().as_u16().to_string());
+    // A 503 with `Retry-After` is a pacing refusal (a full queue, a busy
+    // store), logged where it was made.
+    let paced = response.status() == http::StatusCode::SERVICE_UNAVAILABLE
+        && response.headers().contains_key(http::header::RETRY_AFTER);
+    guard.finish_paced(&response.status().as_u16().to_string(), paced);
     response
 }
 
@@ -68,24 +91,32 @@ pub(crate) struct InFlight {
     start: Instant,
     method: String,
     route: String,
-    request_id: String,
+    paced: bool,
     done: bool,
 }
 
 impl InFlight {
-    pub(crate) fn start(method: String, route: String, request_id: String) -> Self {
+    pub(crate) fn start(method: String, route: String) -> Self {
         metrics::gauge!(names::HTTP_REQUESTS_IN_FLIGHT).increment(1.0);
         Self {
             start: Instant::now(),
             method,
             route,
-            request_id,
+            paced: false,
             done: false,
         }
     }
 
     /// The request produced a response with this status.
-    pub(crate) fn finish(mut self, status: &str) {
+    #[cfg(test)]
+    pub(crate) fn finish(self, status: &str) {
+        self.finish_paced(status, false);
+    }
+
+    /// As [`Self::finish`]; `paced` marks a refusal that told the client when
+    /// to retry, which its own gate logs.
+    pub(crate) fn finish_paced(mut self, status: &str, paced: bool) {
+        self.paced = paced;
         self.record(status);
     }
 
@@ -109,24 +140,31 @@ impl InFlight {
         )
         .record(latency.as_secs_f64());
 
+        // The request id, method and path are on the enclosing request span
+        // (`server::request_span`); repeating them here doubled the line.
+        let latency_ms = latency.as_millis() as u64;
         if outcome == CANCELLED_OUTCOME {
             info!(
                 target: "http_access",
-                request_id = %self.request_id,
-                method = %self.method,
                 route = %self.route,
                 outcome = CANCELLED_OUTCOME,
-                latency_ms = latency.as_millis() as u64,
+                latency_ms,
                 "http request cancelled before a response"
             );
-        } else {
+        } else if access_at_info(&self.route, outcome, self.paced, latency) {
             info!(
                 target: "http_access",
-                request_id = %self.request_id,
-                method = %self.method,
                 route = %self.route,
                 status = %outcome,
-                latency_ms = latency.as_millis() as u64,
+                latency_ms,
+                "http request completed"
+            );
+        } else {
+            debug!(
+                target: "http_access",
+                route = %self.route,
+                status = %outcome,
+                latency_ms,
                 "http request completed"
             );
         }
@@ -144,6 +182,30 @@ impl Drop for InFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routine_successes_on_message_routes_are_quiet() {
+        let fast = Duration::from_millis(3);
+        assert!(!access_at_info("/mediator/v1/inbound", "200", false, fast));
+        assert!(!access_at_info("/mediator/v1/delete", "204", false, fast));
+        // A failure, another route, or a slow request stays at INFO.
+        assert!(access_at_info("/mediator/v1/inbound", "400", false, fast));
+        assert!(access_at_info(
+            "/mediator/v1/authenticate",
+            "200",
+            false,
+            fast
+        ));
+        assert!(access_at_info(
+            "/mediator/v1/inbound",
+            "200",
+            false,
+            SLOW_REQUEST
+        ));
+        // A pacing refusal is logged by its gate.
+        assert!(!access_at_info("/mediator/v1/inbound", "503", true, fast));
+        assert!(access_at_info("/mediator/v1/inbound", "503", false, fast));
+    }
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
     /// What was recorded since the last look. The debugging recorder resets
@@ -194,12 +256,12 @@ mod tests {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         metrics::with_local_recorder(&recorder, || {
-            let dropped = InFlight::start("GET".into(), "/fetch".into(), "id".into());
+            let dropped = InFlight::start("GET".into(), "/fetch".into());
             assert_eq!(recorded(&snapshotter), change(1.0, 0, 0));
             drop(dropped);
             assert_eq!(recorded(&snapshotter), change(-1.0, 1, 0));
 
-            InFlight::start("GET".into(), "/fetch".into(), "id".into()).finish("200");
+            InFlight::start("GET".into(), "/fetch".into()).finish("200");
             assert_eq!(recorded(&snapshotter), change(0.0, 0, 1));
         });
     }

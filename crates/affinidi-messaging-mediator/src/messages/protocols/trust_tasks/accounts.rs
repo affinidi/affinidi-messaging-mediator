@@ -417,8 +417,8 @@ pub(super) async fn consume_account_update(
     if let Some(require_pq) = update.require_pq {
         // The shared audit vocabulary has no action for it yet; logged instead.
         tracing::info!(
-            account = %target_hash,
-            by = %session.did_hash,
+            account = %crate::log_events::hash_log(&target_hash),
+            by = %crate::log_events::hash_log(&session.did_hash),
             require_pq,
             "account post-quantum requirement changed"
         );
@@ -669,7 +669,7 @@ pub(super) async fn consume_account_remove(
             }
             Ok(_) => {}
             Err(e) => tracing::error!(
-                did_hash = %target_hash,
+                did = %crate::log_events::hash_log(&target_hash),
                 "account removed, but its DID multiplexing grants could not be: {e}"
             ),
         }

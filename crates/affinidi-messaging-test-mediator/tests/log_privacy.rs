@@ -1,5 +1,6 @@
-//! The mediator's INFO-and-above logs name a customer by DID hash, never by
-//! raw DID.
+//! The mediator's INFO-and-above logs name a customer by a keyed pseudonym,
+//! never by raw DID or by its SHA-256 (which anyone holding the DID can
+//! compute).
 //!
 //! Installs a process-wide subscriber that captures the mediator's log lines,
 //! so this binary keeps a process of its own.
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use affinidi_messaging_didcomm::message::Message;
-use affinidi_messaging_mediator_common::did_identity::did_hash;
+use affinidi_messaging_mediator_common::{did_identity::did_hash, log_pseudonym};
 use affinidi_messaging_test_mediator::{TestEnvironment, TestMediator, TestUser};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -100,7 +101,7 @@ async fn post(env: &TestEnvironment, user: &TestUser, msg: &Message) -> u16 {
 }
 
 #[tokio::test]
-async fn ping_and_pickup_log_the_sender_hash_not_the_did() {
+async fn ping_and_pickup_log_the_sender_pseudonym_not_the_did() {
     let logs = capture();
     let env = TestEnvironment::new(TestMediator::spawn().await.expect("spawn mediator"))
         .await
@@ -136,20 +137,31 @@ async fn ping_and_pickup_log_the_sender_hash_not_the_did() {
 
     let text = logs.text();
     let hash = did_hash(&alice.did);
+    // The key the mediator installed when it started, in this process.
+    let pseudonym = log_pseudonym::of_did(&alice.did).to_string();
     for line in [
-        "ping received from",
+        "ping received",
         "Discover Features query received from",
-        "MessagePickup Status-Request",
-        "MessagePickup live_delivery received from",
-        "MessagePickup Delivery-Request",
+        "pickup.status_request",
+        "pickup.delivery_request",
     ] {
         assert!(
-            text.lines().any(|l| l.contains(line) && l.contains(&hash)),
-            "expected a `{line}` line naming the sender's hash:\n{text}"
+            text.lines()
+                .any(|l| l.contains(line) && l.contains(&pseudonym)),
+            "expected a `{line}` line naming the sender's pseudonym:\n{text}"
         );
     }
+    // A client re-asserting live delivery is DEBUG: not in an INFO log.
+    assert!(
+        !text.contains("pickup.live_delivery"),
+        "the live-delivery request is logged at INFO:\n{text}"
+    );
     assert!(
         !text.contains(&alice.did),
         "a mediator log line carries the sender's raw DID:\n{text}"
+    );
+    assert!(
+        !text.contains(&hash),
+        "a mediator log line carries the sender's raw DID hash:\n{text}"
     );
 }

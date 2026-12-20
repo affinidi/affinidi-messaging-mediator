@@ -78,6 +78,9 @@ const TSP_RELATIONSHIPS_KEY: &str = "TSP_RELATIONSHIPS";
 const DID_RECORDS_KEY: &str = "DID_RECORDS";
 /// The `did_privacy_mode` the store was last started in.
 const DID_PRIVACY_MODE_KEY: &str = "DID_PRIVACY_MODE";
+/// The log pseudonym key (hex), shared by every instance on this store
+/// (`crate::log_pseudonym`). A secret: never logged.
+const LOG_PSEUDONYM_KEY: &str = "LOG_PSEUDONYM_KEY";
 
 /// Rebuild [`AccountStats`] from the stored hash. A missing field is a
 /// counter never touched, which is zero.
@@ -1580,7 +1583,7 @@ impl AccountStore for RedisStore {
             .exec_async(&mut conn)
             .await
         {
-            warn!("account {did_hash} added, but its old activity or counters remain: {e}");
+            warn!(did = %crate::log_pseudonym::of_hash(did_hash), "account added, but its old activity or counters remain: {e}");
         }
         Ok(Some(account))
     }
@@ -1605,7 +1608,7 @@ impl AccountStore for RedisStore {
                 .exec_async(&mut conn)
                 .await
             {
-                warn!("account {did_hash} removed, but not its activity or counters: {e}");
+                warn!(did = %crate::log_pseudonym::of_hash(did_hash), "account removed, but not its activity or counters: {e}");
             }
             if let Err(e) = redis::cmd("HDEL")
                 .arg("SCID_SOURCES")
@@ -1613,7 +1616,7 @@ impl AccountStore for RedisStore {
                 .exec_async(&mut conn)
                 .await
             {
-                warn!("account {did_hash} removed, but not its did:scid source record: {e}");
+                warn!(did = %crate::log_pseudonym::of_hash(did_hash), "account removed, but not its did:scid source record: {e}");
             }
             if let Err(e) = redis::cmd("HDEL")
                 .arg(WAKE_HANDLES_KEY)
@@ -1621,7 +1624,7 @@ impl AccountStore for RedisStore {
                 .exec_async(&mut conn)
                 .await
             {
-                warn!("account {did_hash} removed, but not its wake handle: {e}");
+                warn!(did = %crate::log_pseudonym::of_hash(did_hash), "account removed, but not its wake handle: {e}");
             }
         }
         Ok(removed)
@@ -3098,6 +3101,28 @@ impl AuxiliaryStore for RedisStore {
                     format!("storing the DID privacy mode: {e}"),
                 )
             })
+    }
+
+    async fn log_pseudonym_key(&self, candidate: &str) -> Result<String, MediatorError> {
+        let mut conn = self.get_connection().await?;
+        // `SET NX GET` (Redis 7): one round trip, and the first instance to
+        // ask decides the key for every other one.
+        let existing: Option<String> = redis::cmd("SET")
+            .arg(LOG_PSEUDONYM_KEY)
+            .arg(candidate)
+            .arg("NX")
+            .arg("GET")
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| {
+                MediatorError::database_from_redis(
+                    error_codes::DB_OPERATION_ERROR,
+                    "NA".into(),
+                    &e,
+                    format!("reading or creating the log pseudonym key: {e}"),
+                )
+            })?;
+        Ok(existing.unwrap_or_else(|| candidate.to_string()))
     }
 }
 

@@ -213,7 +213,7 @@ async fn forward_tsp_remote(
         &entry.message,
         crate::monitor::Protocol::Tsp,
     );
-    tracing::info!(next_hash = %entry.to_did_hash, %endpoint_url, "TSP message enqueued for remote forwarding");
+    tracing::info!(next = %crate::log_events::hash_log(&entry.to_did_hash), %endpoint_url, "TSP message enqueued for remote forwarding");
     Ok(InboundMessageResponse::Forwarded)
 }
 
@@ -449,7 +449,7 @@ fn next_hop_problem(
     message: String,
     status: StatusCode,
 ) -> MediatorError {
-    let log = affinidi_messaging_mediator_common::did_identity::hash_did_in(&message, next);
+    let log = affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(&message, next);
     MediatorError::problem_with_log(
         code,
         &session.session_id,
@@ -477,7 +477,7 @@ mod tsp_relay_tests {
 
     /// The sender is told the next hop it named; the log shows its hash.
     #[test]
-    fn next_hop_problem_logs_the_hash_and_tells_the_sender_the_vid() {
+    fn next_hop_problem_logs_the_pseudonym_and_tells_the_sender_the_vid() {
         use affinidi_messaging_mediator_common::{did_identity::did_hash, errors::MediatorError};
         let next = "did:example:bob";
         let session = crate::common::session::Session {
@@ -498,7 +498,7 @@ mod tsp_relay_tests {
         assert!(report.comment.contains(next), "{}", report.comment);
         let log = err.log_text();
         assert!(!log.contains(next), "{log}");
-        assert!(log.contains(&did_hash(next)), "{log}");
+        assert!(!log.contains(&did_hash(next)), "{log}");
     }
 
     /// This mediator.

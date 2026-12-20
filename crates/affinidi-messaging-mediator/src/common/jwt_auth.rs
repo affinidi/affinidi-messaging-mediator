@@ -252,8 +252,8 @@ pub(crate) async fn authenticate_token(
     if !affinidi_messaging_mediator_common::did_identity::same_account(&saved_session.did, &did) {
         warn!(
             session_id = %session_id,
-            jwt_did_hash = %did_hash,
-            session_did_hash = %saved_session.did_hash,
+            jwt_did = %crate::log_events::hash_log(&did_hash),
+            session_did = %crate::log_events::hash_log(&saved_session.did_hash),
             "JWT sub does not match session DID — rejecting"
         );
         return Err(AuthError::InvalidToken);
@@ -261,7 +261,7 @@ pub(crate) async fn authenticate_token(
 
     // Check if ACL is satisfied
     if authz::require_capability(&saved_session.acls, Capability::NotBlocked).is_err() {
-        info!(did_hash = %did_hash, "DID is blocked from connecting");
+        info!(did = %crate::log_events::hash_log(&did_hash), "DID is blocked from connecting");
         return Err(AuthError::Blocked);
     }
 
@@ -277,7 +277,7 @@ pub(crate) async fn authenticate_token(
             .increment(1);
         warn!(
             session_id,
-            did_hash,
+            did = %crate::log_events::hash_log(&did_hash),
             retry_after_secs = limited.retry_after_secs,
             "Per-DID rate limit exceeded"
         );
@@ -289,7 +289,7 @@ pub(crate) async fn authenticate_token(
     // Update the expires at time
     saved_session.expires_at = token_data.claims.exp;
 
-    debug!(session_id, did_hash, "JWT auth accepted");
+    debug!(session_id, did = %crate::log_events::hash_log(&did_hash), "JWT auth accepted");
 
     Ok(saved_session)
 }

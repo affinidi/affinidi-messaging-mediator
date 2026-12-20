@@ -27,7 +27,7 @@ pub(crate) async fn record_audit(
         metrics::counter!(crate::common::metrics::names::AUDIT_WRITE_FAILURES_TOTAL).increment(1);
         warn!(
             action = ?action,
-            target = %target_did_hash,
+            target = %crate::log_events::hash_log(target_did_hash),
             "Failed to record audit-log entry: {e}"
         );
     }

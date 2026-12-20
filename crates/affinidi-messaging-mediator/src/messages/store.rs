@@ -71,7 +71,7 @@ async fn _store_message(
             )
             .await
     {
-        warn!("Live notification for did_hash({to_did_hash}) not published: {err}");
+        warn!(did = %crate::log_events::hash_log(to_did_hash), "Live notification not published: {err}");
     }
     state.activity.received(state, to_did_hash).await;
     crate::account_stats::count_stored(state, from_did_hash, to_did_hash, data).await;
@@ -324,8 +324,8 @@ async fn store_reply(
             }
             Err(e) => {
                 warn!(
-                    "error storing message recipient_hash({}): {}",
-                    affinidi_messaging_mediator_common::did_identity::did_hash(recipient),
+                    "error storing message recipient({}): {}",
+                    crate::log_events::did_log(recipient),
                     e.log_text()
                 );
                 stored_messages
@@ -391,15 +391,16 @@ pub(crate) async fn store_envelope(
         Ok(msg_id) => {
             debug!(
                 "message id({}) stored successfully recipient({})",
-                msg_id, to_did
+                msg_id,
+                crate::log_events::did_log(to_did)
             );
             crate::monitor::accepted_for_delivery();
             Ok(msg_id)
         }
         Err(e) => {
             warn!(
-                "error storing message recipient_hash({}): {}",
-                to_hash,
+                "error storing message recipient({}): {}",
+                crate::log_events::hash_log(&to_hash),
                 e.log_text()
             );
             Err(e)
@@ -446,7 +447,7 @@ async fn _live_stream(
             true
         }
         Err(err) => {
-            warn!("Live notification for did_hash({did_hash}) not published: {err}");
+            warn!(did = %crate::log_events::hash_log(did_hash), "Live notification not published: {err}");
             false
         }
     }
@@ -515,8 +516,8 @@ pub(crate) async fn store_forwarded_message(
             // forwarded.
             Err(e) => {
                 warn!(
-                    "error storing message recipient_hash({}): {}",
-                    recipient_did_hash,
+                    "error storing message recipient({}): {}",
+                    crate::log_events::hash_log(&recipient_did_hash),
                     e.log_text()
                 );
                 return Err(e);

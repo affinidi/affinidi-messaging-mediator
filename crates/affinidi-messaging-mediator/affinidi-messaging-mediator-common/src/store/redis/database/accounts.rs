@@ -101,7 +101,10 @@ impl Database {
         // A record holding only queue counters is not an account (see
         // `account_exists`).
         if !details.contains_key("ACLS") && !details.contains_key("ROLE_TYPE") {
-            debug!("Account {} does not exist", did_hash);
+            debug!(
+                "Account {} does not exist",
+                crate::log_pseudonym::of_hash(did_hash)
+            );
             return Ok(None);
         }
         let mut account = _to_account(details, access_list_count);
@@ -645,8 +648,8 @@ impl Database {
                     .exec_async(&mut con)
                     .await
                 {
-                    tracing::warn!(
-                        "account_update: could not unlist {did_hash} after finding no account: {e}"
+                    tracing::warn!(did = %crate::log_pseudonym::of_hash(did_hash),
+                        "account_update: could not unlist after finding no account: {e}"
                     );
                 }
             } else if updated == 1 && listing == Some(false) {

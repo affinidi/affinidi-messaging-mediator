@@ -211,7 +211,7 @@ pub(super) async fn register_account_after_proof(
             None => {
                 info!(
                     "DID({}) has no account and mediator_acl_mode is explicit_allow — rejecting",
-                    did_hash
+                    crate::log_events::hash_log(did_hash)
                 );
                 return Err(blocked());
             }
@@ -228,10 +228,13 @@ pub(super) async fn register_account_after_proof(
     };
 
     if !authz::grants(&acls, Capability::NotBlocked) {
-        info!("DID({}) is blocked from connecting", did_hash);
+        info!(
+            "DID({}) is blocked from connecting",
+            crate::log_events::hash_log(did_hash)
+        );
         return Err(blocked());
     }
-    debug!("DID({}) admitted", did_hash);
+    debug!("DID({}) admitted", crate::log_events::hash_log(did_hash));
     Ok(())
 }
 

@@ -110,7 +110,7 @@ pub(crate) async fn status_request(
                 {
                     debug!(
                         "recipient_did: ({}) doesn't match session.did!",
-                        recipient_did
+                        crate::log_events::did_log(&recipient_did)
                     );
                     return Err(MediatorError::problem_with_log(
                         error_codes::SESSION_DID_MISMATCH,
@@ -135,12 +135,10 @@ pub(crate) async fn status_request(
         } else {
             (session.did.clone(), session.did_hash.clone())
         };
-        debug!("Body: recipient_did: {}", recipient_did);
-
         info!(
-            "MessagePickup Status-Request received from: ({}) recipient_did_hash({:?})",
-            super::sender_for_log(msg),
-            recipient_did_hash
+            event = "pickup.status_request",
+            from = %super::sender_for_log(msg),
+            recipient = %crate::log_events::hash_log(&recipient_did_hash),
         );
 
         generate_status_reply(
@@ -292,13 +290,15 @@ pub(crate) async fn toggle_live_delivery(
                     ));
                 }
             };
-        debug!("Body: live_delivery: {live_delivery} redeliver: {redeliver}");
-
-        info!(
-            "MessagePickup live_delivery received from: ({}) live_delivery?({}) redeliver?({})",
-            super::sender_for_log(msg),
+        // DEBUG: clients re-send this as a receive-leg probe (every ~80s on
+        // the SDK) and it changes nothing. The streaming task logs at INFO
+        // when live delivery actually turns on or off (`ws.live_delivery`).
+        debug!(
+            event = "pickup.live_delivery",
+            from = %super::sender_for_log(msg),
             live_delivery,
-            redeliver
+            redeliver,
+            "live delivery change requested"
         );
 
         // Live delivery needs the streaming task. Without it the mediator
@@ -435,15 +435,16 @@ pub(crate) async fn delivery_request(
             affinidi_messaging_mediator_common::did_identity::did_hash(recipient_did.clone());
 
         debug!(
-            "Body: recipient_did: {}, limit: {}",
-            recipient_did_hash, limit
+            recipient = %crate::log_events::hash_log(&recipient_did_hash),
+            limit,
+            "delivery request body"
         );
 
         info!(
-            "MessagePickup Delivery-Request received from: ({}) recipient_did_hash({}) limit({})",
-            super::sender_for_log(msg),
-            recipient_did_hash,
-            limit
+            event = "pickup.delivery_request",
+            from = %super::sender_for_log(msg),
+            recipient = %crate::log_events::hash_log(&recipient_did_hash),
+            limit,
         );
 
         // All the parsing is done, lets attempt to retrieve messages. Nothing
@@ -655,7 +656,7 @@ pub(crate) async fn messages_received(
                         break;
                     }
                     Err(err) => {
-                        debug!("Delete of {msg_id} as {owner_hash} refused: {err:?}");
+                        debug!(owner = %crate::log_events::hash_log(owner_hash), "Delete of {msg_id} refused: {err:?}");
                     }
                 }
             }

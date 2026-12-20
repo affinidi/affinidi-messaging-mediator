@@ -26,7 +26,10 @@ impl Database {
         let _span = span!(Level::DEBUG, "set_acl");
 
         async move {
-            debug!("Setting ACL for ({}) DID in mediator", did_hash);
+            debug!(
+                "Setting ACL for ({}) DID in mediator",
+                crate::log_pseudonym::of_hash(did_hash)
+            );
 
             let mut con = self.get_connection().await?;
 
@@ -57,7 +60,10 @@ impl Database {
         let _span = span!(Level::DEBUG, "get_did_acl");
 
         async move {
-            debug!("Requesting ACL for ({}) DID from mediator", did_hash);
+            debug!(
+                "Requesting ACL for ({}) DID from mediator",
+                crate::log_pseudonym::of_hash(did_hash)
+            );
 
             let mut con = self.get_connection().await?;
 
@@ -168,7 +174,10 @@ impl Database {
         match self.delivery_decision(to_hash, from_hash).await {
             Ok(Some(decision)) => decision.access_list_allows,
             Ok(None) => {
-                debug!("ACL not found for DID: {}", to_hash);
+                debug!(
+                    "ACL not found for DID: {}",
+                    crate::log_pseudonym::of_hash(to_hash)
+                );
                 false
             }
             Err(err) => {
@@ -250,7 +259,7 @@ impl Database {
         let access_list_allows = ops::access_list_allowed(&acls, sender);
 
         debug!(
-            to_hash,
+            to = %crate::log_pseudonym::of_hash(to_hash),
             access_list_allows, "delivery_decision resolved for recipient"
         );
 

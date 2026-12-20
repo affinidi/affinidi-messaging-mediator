@@ -173,11 +173,11 @@ pub(crate) async fn authentication_check(
             )
             .await?;
         if let Some(acl) = acls.acl_response.first() {
-            debug!(did_hash, acl = acl.acls.to_hex_string(), "ACL found");
+            debug!(did = %crate::log_events::hash_log(did_hash), acl = acl.acls.to_hex_string(), "ACL found");
             known = true;
             acl.acls.clone()
         } else {
-            debug!(did_hash, "No ACL set, using default");
+            debug!(did = %crate::log_events::hash_log(did_hash), "No ACL set, using default");
             shared.config.security.global_acl_default.clone()
         }
     };

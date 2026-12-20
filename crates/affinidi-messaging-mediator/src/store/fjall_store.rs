@@ -297,6 +297,8 @@ fn did_record_key(did_hash: &str) -> String {
 
 /// `globals` key holding the `did_privacy_mode` the store was last started in.
 const DID_PRIVACY_MODE_KEY: &str = "DID_PRIVACY_MODE";
+/// The log pseudonym key (hex), `crate::log_pseudonym`. A secret: never logged.
+const LOG_PSEUDONYM_KEY: &str = "LOG_PSEUDONYM_KEY";
 
 /// `globals` key holding one of an account's activity times (a big-endian
 /// `u64` of Unix seconds). One key per [`ActivityKind`], so recording one
@@ -4640,6 +4642,21 @@ impl AuxiliaryStore for FjallStore {
             .insert(DID_PRIVACY_MODE_KEY, mode.as_bytes())
             .map_err(|e| Self::db_err("did_privacy_mode_set", e))
     }
+
+    async fn log_pseudonym_key(&self, candidate: &str) -> Result<String, MediatorError> {
+        // Fjall is single-process: no other writer can race this.
+        if let Some(existing) = self
+            .globals
+            .get(LOG_PSEUDONYM_KEY)
+            .map_err(|e| Self::db_err("log_pseudonym_key", e))?
+        {
+            return Ok(String::from_utf8_lossy(&existing).into_owned());
+        }
+        self.globals
+            .insert(LOG_PSEUDONYM_KEY, candidate.as_bytes())
+            .map_err(|e| Self::db_err("log_pseudonym_key", e))?;
+        Ok(candidate.to_string())
+    }
 }
 
 // ─── Smoke tests ────────────────────────────────────────────────────────────
@@ -4657,6 +4674,23 @@ mod tests {
         store.initialize().await.expect("initialize");
         assert!(matches!(store.health().await, StoreHealth::Healthy));
         store.shutdown().await.expect("shutdown");
+    }
+
+    /// The first candidate becomes the log pseudonym key and survives a
+    /// reopen, so pseudonyms are stable across restarts.
+    #[tokio::test]
+    async fn the_log_pseudonym_key_is_created_once_and_kept() {
+        let dir = TempDir::new().expect("tempdir");
+        {
+            let store = FjallStore::open(dir.path()).expect("open");
+            store.initialize().await.expect("initialize");
+            assert_eq!(store.log_pseudonym_key("aa").await.expect("key"), "aa");
+            assert_eq!(store.log_pseudonym_key("bb").await.expect("key"), "aa");
+            store.shutdown().await.expect("shutdown");
+        }
+        let store = FjallStore::open(dir.path()).expect("reopen");
+        store.initialize().await.expect("initialize");
+        assert_eq!(store.log_pseudonym_key("cc").await.expect("key"), "aa");
     }
 
     #[tokio::test]

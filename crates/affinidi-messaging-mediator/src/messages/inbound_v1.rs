@@ -282,7 +282,7 @@ async fn deliver_v1_forward(
         false,
     )
     .await?;
-    debug!(%to_verkey, %to_did, "DIDComm v1 forward stored for local recipient");
+    debug!(%to_verkey, did = %crate::log_events::did_log(&to_did), "DIDComm v1 forward stored for local recipient");
     let mut stored = InboundMessageList::default();
     stored.messages.push((to_did, msg_id));
     Ok(InboundMessageResponse::Stored(stored))

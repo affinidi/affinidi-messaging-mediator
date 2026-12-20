@@ -728,7 +728,7 @@ fn try_queue(
         None => None,
         Some(Ok(slot)) => Some(slot),
         Some(Err(why)) => {
-            debug!(did_hash = %did_hash, refusal = ?why, "mux send share full; dropping live notification");
+            debug!(did = %crate::log_events::hash_log(did_hash), refusal = ?why, "mux send share full; dropping live notification");
             if why == SlotRefusal::Member {
                 metrics::counter!(MUX_QUEUE_FAIRNESS_SKIPS_TOTAL).increment(1);
             }
@@ -741,7 +741,7 @@ fn try_queue(
             "WebSocket send buffer exhausted ({} bytes total); dropping live notification for {}. \
              Client will pick the message up from its inbox.",
             budget.total_bytes(),
-            did_hash
+            crate::log_events::hash_log(did_hash)
         );
         metrics::counter!(WS_LIVE_DELIVERY_DROPPED).increment(1);
         return false;
@@ -762,7 +762,7 @@ fn try_queue(
     if tx.try_send(queued).is_err() {
         // Channel full (slow consumer) or closed (socket gone). Either way the
         // push is dropped; a closed channel is reaped by the caller.
-        debug!("Send queue unavailable for {did_hash}; dropping live notification");
+        debug!(did = %crate::log_events::hash_log(did_hash), "Send queue unavailable; dropping live notification");
         metrics::counter!(WS_LIVE_DELIVERY_DROPPED).increment(1);
         return false;
     }
@@ -862,12 +862,12 @@ fn deliver_live(
         verbatim,
         report,
     ) {
-        debug!("Sent message to client ({did_hash})");
+        debug!(did = %crate::log_events::hash_log(did_hash), "Sent message to client");
         return true;
     }
     raise_resync(entry.slots.as_ref(), &entry.resync, did_hash);
     debug!(
-        did_hash = %did_hash,
+        did = %crate::log_events::hash_log(did_hash),
         "live notification dropped; resync raised for the socket handler"
     );
     false
@@ -964,10 +964,12 @@ impl StreamingTask {
         registered: &mut Registered,
         replay_in_progress: Arc<Redeliveries>,
     ) -> Result<(), MediatorError> {
-        let _span = span!(Level::INFO, "ws_streaming_task", uuid = &self.uuid);
+        // The instance id is logged once here, not on every line of the task:
+        // it names this host, and every streaming line repeated it.
+        let _span = span!(Level::INFO, "ws_streaming_task");
 
         async move {
-            info!("WebSocket streaming task starting");
+            info!(instance = %self.uuid, "WebSocket streaming task starting");
 
             // Clean up any existing sessions left over from previous runs
             database.streaming_clean_start(&self.uuid).await?;
@@ -1079,7 +1081,7 @@ impl StreamingTask {
                                     if !clients.contains_key(&value.did_hash)
                                         && self.promote_standby(&database, clients, standby, &replay_in_progress, &value.did_hash).await
                                     {
-                                        debug!(did_hash = %value.did_hash, "the DID's owner elsewhere left; its mux entry here took it back");
+                                        debug!(did = %crate::log_events::hash_log(&value.did_hash), "the DID's owner elsewhere left; its mux entry here took it back");
                                     }
                                 }
                             }
@@ -1122,7 +1124,7 @@ impl StreamingTask {
                     // reason to tear the connection down. Distinguish them, or a
                     // brief burst would evict a perfectly healthy client.
                     if entry.tx.is_closed() {
-                        warn!("Dead WebSocket channel for ({did_hash}), cleaning up");
+                        warn!(did = %crate::log_events::hash_log(&did_hash), "Dead WebSocket channel, cleaning up");
                         clients.remove(&did_hash);
                         if self
                             .promote_standby(
@@ -1164,9 +1166,9 @@ impl StreamingTask {
                     // Already corrected once since the entry last went
                     // inactive: a notification in flight from before the
                     // correction landed, not a reason for another write.
-                    debug!("pub/sub msg received for did_hash({did_hash}) but it is not active");
+                    debug!(did = %crate::log_events::hash_log(&did_hash), "pub/sub msg received for a DID that is not active");
                 } else {
-                    debug!("pub/sub msg received for did_hash({did_hash}) but it is not active");
+                    debug!(did = %crate::log_events::hash_log(&did_hash), "pub/sub msg received for a DID that is not active");
                     let kind = entry.kind;
                     match database
                         .streaming_claim(
@@ -1184,7 +1186,7 @@ impl StreamingTask {
                             }
                         }
                         Err(err) => {
-                            error!("Error stopping streaming for client ({did_hash}): {err}");
+                            error!(did = %crate::log_events::hash_log(&did_hash), "Error stopping streaming for client: {err}");
                         }
                     }
                 }
@@ -1195,8 +1197,8 @@ impl StreamingTask {
                 // stale claim. Not the sender's problem (the message is in the
                 // inbox), so not a warning; release the claim so later
                 // messages stop being routed here (#148).
-                debug!(
-                    "pub/sub msg received for did_hash({did_hash}) with no client here; releasing its stale streaming claim"
+                debug!(did = %crate::log_events::hash_log(&did_hash),
+                    "pub/sub msg received for a DID with no client here; releasing its stale streaming claim"
                 );
                 if !self
                     .promote_standby(database, clients, standby, replay_in_progress, &did_hash)
@@ -1269,7 +1271,7 @@ impl StreamingTask {
                     return false;
                 }
                 debug!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     requesting_session = %session_id,
                     current_session = %entry.session_id,
                     active,
@@ -1289,7 +1291,7 @@ impl StreamingTask {
                     return false;
                 }
                 debug!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     requesting_session = %session_id,
                     active,
                     "Ignoring a live-delivery change for a DID with no registered client",
@@ -1298,8 +1300,28 @@ impl StreamingTask {
             }
         };
 
-        let verb = if active { "Starting" } else { "Stopping" };
-        info!("{verb} streaming for DID: ({did_hash})");
+        // INFO only when live delivery actually turns on or off: clients
+        // re-assert the state they are in (the SDK's receive-leg probe), and
+        // a line per repeat was most of an idle mediator's log.
+        match crate::log_events::live_transition(was_active, active) {
+            Some(state) => {
+                crate::log_events::note_live_transition(state);
+                info!(
+                    event = "ws.live_delivery",
+                    did = %crate::log_events::hash_log(did_hash),
+                    session = %session_id,
+                    state,
+                    "live delivery changed"
+                );
+            }
+            None => debug!(
+                event = "ws.live_delivery",
+                did = %crate::log_events::hash_log(did_hash),
+                session = %session_id,
+                active,
+                "live delivery unchanged"
+            ),
+        }
         match database
             .streaming_claim(
                 did_hash,
@@ -1311,7 +1333,7 @@ impl StreamingTask {
             .await
         {
             Err(err) => {
-                error!("Error changing streaming state for client ({did_hash}): {err}");
+                error!(did = %crate::log_events::hash_log(did_hash), "Error changing streaming state for client: {err}");
             }
             // Another instance took the DID between this entry's registration
             // and this change. A mux entry stands by, as it would have had
@@ -1366,7 +1388,7 @@ impl StreamingTask {
             self.redeliver(database, replay_in_progress, did_hash, target);
             false
         } else if active {
-            debug!(did_hash = %did_hash, "live delivery already on; no redelivery");
+            debug!(did = %crate::log_events::hash_log(did_hash), "live delivery already on; no redelivery");
             true
         } else {
             false
@@ -1428,7 +1450,7 @@ impl StreamingTask {
         metrics::counter!(WS_REDELIVERY_REQUESTS_TOTAL, "outcome" => outcome.label()).increment(1);
         if outcome != RedeliveryRequest::Started {
             debug!(
-                did_hash = %did_hash,
+                did = %crate::log_events::hash_log(did_hash),
                 outcome = outcome.label(),
                 "client's inbox redelivery request refused"
             );
@@ -1436,7 +1458,7 @@ impl StreamingTask {
         }
         entry.last_redelivery = Some(Instant::now());
         let target = entry.drain_target();
-        info!("Redelivering the stored inbox on request for DID: ({did_hash})");
+        info!(did = %crate::log_events::hash_log(did_hash), "Redelivering the stored inbox on request");
         self.redeliver(database, replays, did_hash, target);
     }
 
@@ -1456,7 +1478,7 @@ impl StreamingTask {
     ) {
         // A standby entry leaving takes nothing live with it.
         if remove_standby(standby, did_hash, session_id, channel) {
-            debug!(did_hash = %did_hash, leaving_session = %session_id, "Deregistered a standby entry");
+            debug!(did = %crate::log_events::hash_log(did_hash), leaving_session = %session_id, "Deregistered a standby entry");
             return;
         }
         // Only the connection that currently owns the slot may vacate it. One
@@ -1472,19 +1494,33 @@ impl StreamingTask {
         match clients.get(did_hash) {
             Some(entry) if !entry.is_registered_by(session_id, channel) => {
                 debug!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     leaving_session = %session_id,
                     current_session = %entry.session_id,
                     "Ignoring deregistration from a replaced connection; the slot belongs to a newer one",
                 );
             }
             Some(_) => {
-                clients.remove(did_hash);
-                info!(
-                    "Deregistered streaming for DID: ({}) registered_clients({})",
-                    did_hash,
-                    clients.len()
-                );
+                let kind = clients.remove(did_hash).map(|e| e.kind).unwrap_or_default();
+                // A direct socket's own `ws.closed` line already says this at
+                // INFO, with the DID; a mux member has no line of its own.
+                if kind == EntryKind::Mux {
+                    info!(
+                        event = "ws.stream.deregistered",
+                        did = %crate::log_events::hash_log(did_hash),
+                        session = %session_id,
+                        kind = ?kind,
+                        registered_clients = clients.len(),
+                    );
+                } else {
+                    debug!(
+                        event = "ws.stream.deregistered",
+                        did = %crate::log_events::hash_log(did_hash),
+                        session = %session_id,
+                        kind = ?kind,
+                        registered_clients = clients.len(),
+                    );
+                }
                 if !self
                     .promote_standby(database, clients, standby, replay_in_progress, did_hash)
                     .await
@@ -1494,7 +1530,7 @@ impl StreamingTask {
             }
             None => {
                 debug!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     leaving_session = %session_id,
                     "Deregistration for a DID with no registered client",
                 );
@@ -1538,7 +1574,7 @@ impl StreamingTask {
         if did.is_empty() || value.did_hash.is_empty() {
             error!(
                 session = new_session_id,
-                did_hash = %value.did_hash,
+                did = %crate::log_events::hash_log(&value.did_hash),
                 "Refusing to register streaming client with empty DID — \
                  the upstream session is missing its authenticated DID. \
                  Closing the channel."
@@ -1576,7 +1612,7 @@ impl StreamingTask {
             live.slots = client_slots.clone();
             live.wake_only = *wake_only;
             debug!(
-                did = did,
+                did = %crate::log_events::did_log(did),
                 session = new_session_id,
                 "re-registration of the live entry; updated in place"
             );
@@ -1615,7 +1651,7 @@ impl StreamingTask {
                 },
             );
             debug!(
-                did = did,
+                did = %crate::log_events::did_log(did),
                 session = new_session_id,
                 "re-registration of a standby entry; updated in place"
             );
@@ -1641,7 +1677,7 @@ impl StreamingTask {
                         .or_default()
                         .push(new_entry(0));
                     debug!(
-                        did = did,
+                        did = %crate::log_events::did_log(did),
                         session = new_session_id,
                         "Mux member registered behind a direct socket; standing by"
                     );
@@ -1705,7 +1741,7 @@ impl StreamingTask {
                 // path is hot by definition and the metric is the live signal.
                 if churn_streak == CHURN_REFUSE_STREAK {
                     warn!(
-                        did_hash = %value.did_hash,
+                        did = %crate::log_events::hash_log(&value.did_hash),
                         incumbent_session = old.session_id,
                         refused_session = new_session_id,
                         since_last_ms,
@@ -1717,7 +1753,7 @@ impl StreamingTask {
                     );
                 } else {
                     debug!(
-                        did = did,
+                        did = %crate::log_events::did_log(did),
                         incumbent_session = old.session_id,
                         refused_session = new_session_id,
                         churn_streak,
@@ -1739,7 +1775,7 @@ impl StreamingTask {
             // (non-churn) is still noteworthy, so keep it at WARN.
             if churn {
                 debug!(
-                    did = did,
+                    did = %crate::log_events::did_log(did),
                     old_session = old.session_id,
                     new_session = new_session_id,
                     since_last_ms,
@@ -1748,7 +1784,7 @@ impl StreamingTask {
                 );
             } else {
                 warn!(
-                    did_hash = %value.did_hash,
+                    did = %crate::log_events::hash_log(&value.did_hash),
                     old_session = old.session_id,
                     new_session = new_session_id,
                     since_last_ms,
@@ -1817,7 +1853,7 @@ impl StreamingTask {
             Err(err) => {
                 // As before this check existed: the entry is installed, and
                 // the store will catch up on its next state change.
-                error!("Error starting streaming to client ({did_hash}) streaming: {err}");
+                error!(did = %crate::log_events::hash_log(did_hash), "Error starting streaming to client: {err}");
                 StreamingClaim {
                     held_here: true,
                     displaced_mux: None,
@@ -1833,7 +1869,7 @@ impl StreamingTask {
                 },
             );
             debug!(
-                did_hash = %did_hash,
+                did = %crate::log_events::hash_log(did_hash),
                 session = %entry.session_id,
                 "a direct socket on another instance holds this DID; the mux entry stands by"
             );
@@ -1860,11 +1896,25 @@ impl StreamingTask {
         } else {
             clients.len() + 1
         };
-        info!(
-            session = %entry.session_id,
-            kind = ?entry.kind,
-            "Registered streaming for DID: ({did_hash}) registered_clients({registered_clients})",
-        );
+        // A direct socket's own `ws.connected` line already says this at
+        // INFO, with the DID; a mux member has no line of its own.
+        if entry.kind == EntryKind::Mux {
+            info!(
+                event = "ws.stream.registered",
+                did = %crate::log_events::hash_log(did_hash),
+                session = %entry.session_id,
+                kind = ?entry.kind,
+                registered_clients,
+            );
+        } else {
+            debug!(
+                event = "ws.stream.registered",
+                did = %crate::log_events::hash_log(did_hash),
+                session = %entry.session_id,
+                kind = ?entry.kind,
+                registered_clients,
+            );
+        }
         let target = entry.drain_target();
         clients.insert(did_hash.to_string(), entry);
 
@@ -1893,7 +1943,7 @@ impl StreamingTask {
     ) {
         if target.wake_only {
             raise_resync(target.slots.as_ref(), &target.resync, did_hash);
-            debug!(did_hash = %did_hash, "redelivery to a socket that drains itself; woken");
+            debug!(did = %crate::log_events::hash_log(did_hash), "redelivery to a socket that drains itself; woken");
             return;
         }
         match replays.claim(did_hash, target) {
@@ -1905,7 +1955,7 @@ impl StreamingTask {
                 Arc::clone(replays),
             ),
             None => debug!(
-                did_hash = %did_hash,
+                did = %crate::log_events::hash_log(did_hash),
                 "inbox redelivery already running for this DID; handed over to the newest socket"
             ),
         }
@@ -2036,7 +2086,7 @@ impl StreamingTask {
                     {
                         behind_other.push(did_hash);
                     } else if stand_by_taken(clients, standby, &did_hash) {
-                        info!(did_hash = %did_hash, "a lost handoff: another instance streams this DID; mux entry stood by");
+                        info!(did = %crate::log_events::hash_log(&did_hash), "a lost handoff: another instance streams this DID; mux entry stood by");
                     }
                 }
                 None => {
@@ -2100,7 +2150,7 @@ impl StreamingTask {
                     .promote_standby(database, clients, standby, replay_in_progress, &did_hash)
                     .await
             {
-                info!(did_hash = %did_hash, "nobody live streams this DID; mux entry took it back");
+                info!(did = %crate::log_events::hash_log(&did_hash), "nobody live streams this DID; mux entry took it back");
             }
         }
     }
@@ -2140,7 +2190,7 @@ impl StreamingTask {
         match database.streaming_evict(did_hash, owner).await {
             Ok(true) => {
                 warn!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     dead_instance = %owner,
                     "the instance streaming this DID stopped renewing its heartbeat; took over its entry"
                 );
@@ -2149,7 +2199,7 @@ impl StreamingTask {
             }
             Ok(false) => false,
             Err(err) => {
-                warn!(did_hash = %did_hash, "couldn't take over a dead instance's streaming entry: {err}");
+                warn!(did = %crate::log_events::hash_log(did_hash), "couldn't take over a dead instance's streaming entry: {err}");
                 false
             }
         }
@@ -2176,7 +2226,7 @@ impl StreamingTask {
         };
         let kind = entry.kind;
         warn!(
-            did_hash = %did_hash,
+            did = %crate::log_events::hash_log(did_hash),
             kind = ?kind,
             reason = ?reason,
             "claiming this instance's streaming entry back"
@@ -2219,7 +2269,9 @@ impl StreamingTask {
                 .await;
             }
             Ok(false) => {}
-            Err(err) => error!("Error stopping streaming for client ({did_hash}): {err}"),
+            Err(err) => {
+                error!(did = %crate::log_events::hash_log(did_hash), "Error stopping streaming for client: {err}")
+            }
         }
     }
 
@@ -2322,7 +2374,7 @@ fn stand_by_taken(
         },
     );
     standby.entry(did_hash.to_string()).or_default().push(entry);
-    debug!(did_hash = %did_hash, "another instance took this DID; its mux entry stands by");
+    debug!(did = %crate::log_events::hash_log(did_hash), "another instance took this DID; its mux entry stands by");
     true
 }
 
@@ -2384,18 +2436,18 @@ fn spawn_inbox_redelivery(
         loop {
             match drain_inbox(&database, &target, &budget, &did_hash, &redeliveries).await {
                 DrainEnd::HandedOver(next) => {
-                    debug!(did_hash = %did_hash, "inbox redelivery handed over to a newer socket");
+                    debug!(did = %crate::log_events::hash_log(&did_hash), "inbox redelivery handed over to a newer socket");
                     target = next;
                     continue;
                 }
                 DrainEnd::Complete(total) => {
                     if total > 0 {
-                        debug!(did_hash = %did_hash, total, "Inbox redelivery complete");
+                        debug!(did = %crate::log_events::hash_log(&did_hash), total, "Inbox redelivery complete");
                     }
                 }
                 DrainEnd::CutShort(total) => {
                     raise_resync(target.slots.as_ref(), &target.resync, &did_hash);
-                    debug!(did_hash = %did_hash, total, "Inbox redelivery stopped early; resync raised");
+                    debug!(did = %crate::log_events::hash_log(&did_hash), total, "Inbox redelivery stopped early; resync raised");
                 }
             }
             match redeliveries.finish(&did_hash) {
@@ -2445,7 +2497,7 @@ async fn drain_inbox(
         {
             Ok(page) => page,
             Err(err) => {
-                warn!(did_hash = %did_hash, "Inbox redelivery fetch failed, aborting drain: {err}");
+                warn!(did = %crate::log_events::hash_log(did_hash), "Inbox redelivery fetch failed, aborting drain: {err}");
                 return DrainEnd::CutShort(total);
             }
         };
@@ -2480,7 +2532,7 @@ async fn drain_inbox(
                 .await
             {
                 debug!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     "no room on the socket for a redelivered message; \
                      stopping drain, remainder left for message-pickup"
                 );
@@ -2491,7 +2543,7 @@ async fn drain_inbox(
 
             if total >= REDELIVERY_MAX {
                 warn!(
-                    did_hash = %did_hash,
+                    did = %crate::log_events::hash_log(did_hash),
                     max = REDELIVERY_MAX,
                     "Inbox redelivery hit its safety cap; remaining messages \
                      left for normal message-pickup"

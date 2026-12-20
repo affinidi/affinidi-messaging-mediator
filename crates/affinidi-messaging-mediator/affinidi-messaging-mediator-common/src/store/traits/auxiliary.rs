@@ -172,4 +172,17 @@ pub trait AuxiliaryStore: Send + Sync + std::fmt::Debug {
     /// mode change completes, so a change that stops part-way is resumed by
     /// the next start.
     async fn did_privacy_mode_set(&self, mode: &str) -> Result<(), MediatorError>;
+
+    /// The deployment's log pseudonym key (hex), creating it from
+    /// `candidate` when the store holds none: the first caller's candidate
+    /// wins and every later caller, on any instance sharing the store, gets
+    /// the same key back. See [`crate::log_pseudonym`]. Log output only;
+    /// nothing is keyed by it.
+    ///
+    /// The default keeps nothing and returns `candidate`: pseudonyms are then
+    /// stable for the life of the process only. A persistent backend
+    /// overrides it.
+    async fn log_pseudonym_key(&self, candidate: &str) -> Result<String, MediatorError> {
+        Ok(candidate.to_string())
+    }
 }

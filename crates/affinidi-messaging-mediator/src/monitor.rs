@@ -1999,7 +1999,7 @@ impl DeliveryTask {
                 }
                 self.subscriptions.remove(&self.subscription_id);
                 self.deliver(pending, seq).await;
-                tracing::info!(subscription = %self.subscription_id, owner = %self.owner_did_hash, "monitor subscription ended: {why}");
+                tracing::info!(subscription = %self.subscription_id, owner = %crate::log_events::hash_log(&self.owner_did_hash), "monitor subscription ended: {why}");
                 if reached {
                     use affinidi_messaging_mediator_common::types::audit::{
                         AuditAction, AuditLogEntry,

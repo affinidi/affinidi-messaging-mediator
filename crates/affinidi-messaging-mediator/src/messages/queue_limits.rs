@@ -24,7 +24,6 @@ use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_sdk::messages::problem_report::{ProblemReportScope, ProblemReportSorter};
 use affinidi_messaging_sdk::protocols::mediator::accounts::Account;
 use http::StatusCode;
-use tracing::warn;
 
 use crate::SharedData;
 use crate::common::metrics::names;
@@ -42,6 +41,12 @@ const GATE_RECIPIENT: &str = "recipient";
 /// later and refuse silently — every `return Err` below goes through this.
 /// Without it a refusal left only a `warn!`, which is legible to somebody
 /// already reading logs for the DID in question and to nobody else.
+///
+/// Each refusal is also logged through
+/// [`crate::log_events::queue_refused`]: one `event="queue.refused"` WARN per
+/// (gate, sender, recipient) a minute, carrying the count it stands for. A
+/// sender retrying into a full queue every few seconds used to write two WARN
+/// lines per attempt.
 fn count_refusal(gate: &'static str) {
     metrics::counter!(names::QUEUE_LIMIT_REFUSALS_TOTAL, "gate" => gate).increment(1);
 }
@@ -91,10 +96,7 @@ pub(crate) async fn validate_peer_queue_limit(
         .await?;
     if queue_at_capacity(queued, attachment_count, limit, ephemeral) {
         count_refusal(GATE_PEER);
-        warn!(
-            "Sender DID ({}) has too many messages waiting for recipient ({})",
-            session.did_hash, next_did_hash
-        );
+        crate::log_events::queue_refused(GATE_PEER, &session.did_hash, next_did_hash);
         return Err(MediatorError::problem(
             error_codes::PEER_QUEUE_FULL,
             &session.session_id,
@@ -137,10 +139,7 @@ pub(crate) fn validate_sender_queue_limit(
         ephemeral,
     ) {
         count_refusal(GATE_SENDER);
-        warn!(
-            "Sender DID ({}) has too many messages waiting to be delivered",
-            session.did_hash
-        );
+        crate::log_events::queue_refused(GATE_SENDER, &session.did_hash, "");
         return Err(MediatorError::problem(
             error_codes::SENDER_QUEUE_FULL,
             &session.session_id,
@@ -177,10 +176,7 @@ pub(crate) fn validate_recipient_queue_limit(
         ephemeral,
     ) {
         count_refusal(GATE_RECIPIENT);
-        warn!(
-            "Next DID ({}) has too many messages waiting to be delivered",
-            next_did_hash
-        );
+        crate::log_events::queue_refused(GATE_RECIPIENT, &session.did_hash, next_did_hash);
         return Err(MediatorError::problem(
             error_codes::RECIPIENT_QUEUE_FULL,
             &session.session_id,

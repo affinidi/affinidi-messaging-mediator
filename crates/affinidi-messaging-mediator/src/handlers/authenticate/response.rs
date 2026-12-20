@@ -407,7 +407,7 @@ pub async fn authentication_response(
         }
 
         metrics::counter!(crate::common::metrics::names::AUTH_SUCCESS_TOTAL).increment(1);
-        info!(did_hash = %session.did_hash, "Authentication successful");
+        info!(did = %crate::log_events::hash_log(&session.did_hash), "Authentication successful");
 
         Ok((
             StatusCode::OK,
