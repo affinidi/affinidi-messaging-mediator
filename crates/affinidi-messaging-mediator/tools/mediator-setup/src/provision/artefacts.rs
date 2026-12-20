@@ -177,6 +177,7 @@ pub(crate) fn write_config_artefacts(
     artefacts: &MintedArtefacts,
     save_recipe: bool,
     update_existing: bool,
+    allow_identity_change: bool,
 ) -> anyhow::Result<()> {
     let conf_dir = config_writer::config_dir(config);
     secure_fs::create_private_dir_all(&conf_dir)
@@ -228,7 +229,12 @@ pub(crate) fn write_config_artefacts(
 
     let config_path = Path::new(&config.config_path);
     if update_existing && config_path.exists() {
-        written.extend(update_existing_config(config, config_path, &generated)?);
+        written.extend(update_existing_config(
+            config,
+            config_path,
+            &generated,
+            allow_identity_change,
+        )?);
     } else {
         if let Some(backup) = backup_existing(config_path)? {
             written.push(backup);
@@ -343,11 +349,13 @@ fn update_existing_config(
     config: &app::WizardConfig,
     config_path: &Path,
     generated: &config_writer::GeneratedValues,
+    allow_identity_change: bool,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
     let existing = std::fs::read_to_string(config_path)
         .with_context(|| format!("could not read {}", config_path.display()))?;
-    let update = config_writer::update_existing_toml(&existing, config, generated)?;
+    let update =
+        config_writer::update_existing_toml(&existing, config, generated, allow_identity_change)?;
     for note in &update.notes {
         err!("  \x1b[33mNote:\x1b[0m {note}");
         tracing::warn!("{note}");

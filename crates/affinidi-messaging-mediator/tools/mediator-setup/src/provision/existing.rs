@@ -19,6 +19,10 @@ pub(crate) struct ExistingConfig {
     /// Its `[server].admin_did`, `did://` stripped. `None` when absent or
     /// empty.
     pub admin_did: Option<String>,
+    /// Its top-level `mediator_did` when that is a `did://` literal,
+    /// `did://` stripped. `None` when absent, empty or a reference (such as
+    /// `aws_parameter_store://`), which a re-provision never rewrites.
+    pub mediator_did: Option<String>,
 }
 
 impl ExistingConfig {
@@ -44,9 +48,16 @@ impl ExistingConfig {
             .and_then(|a| a.as_str())
             .map(|a| a.strip_prefix("did://").unwrap_or(a).trim().to_string())
             .filter(|a| !a.is_empty());
+        let mediator_did = doc
+            .get("mediator_did")
+            .and_then(|a| a.as_str())
+            .and_then(|a| a.strip_prefix("did://"))
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
         Ok(Some(Self {
             path: path.to_path_buf(),
             admin_did,
+            mediator_did,
         }))
     }
 
@@ -58,11 +69,23 @@ impl ExistingConfig {
     /// when the config has none, add none). An explicit choice still wins:
     /// `import` of a DID, or `vta` (the admin follows the VTA credential).
     /// The returned lines say what was decided.
-    pub fn resolve_admin(&self, config: &WizardConfig) -> (WizardConfig, Vec<String>) {
+    pub fn resolve_admin(
+        &self,
+        config: &WizardConfig,
+    ) -> anyhow::Result<(WizardConfig, Vec<String>)> {
         let mut config = config.clone();
         let mut notes = Vec::new();
         match (config.admin_did_mode, self.admin_did.as_deref()) {
-            (Some(AdminMode::Generate) | Some(AdminMode::Skip) | None, Some(existing)) => {
+            // An explicit `skip` asks for no admin, but a re-provision never
+            // removes one: refuse rather than keep it against the request.
+            (Some(AdminMode::Skip), Some(existing)) => anyhow::bail!(
+                "security.admin = \"skip\", but {} names the admin {existing}. A \
+                 re-provision does not remove an admin: leave security.admin unset (or \
+                 \"generate\") to keep it, or remove admin_did from {} yourself to revoke it.",
+                self.path.display(),
+                self.path.display()
+            ),
+            (Some(AdminMode::Generate) | None, Some(existing)) => {
                 config.admin_did_mode = Some(AdminMode::Paste);
                 config.admin_did = existing.to_string();
                 notes.push(format!(
@@ -80,7 +103,35 @@ impl ExistingConfig {
             }
             _ => {}
         }
-        (config, notes)
+        Ok((config, notes))
+    }
+
+    /// Refuse a re-provision whose minted identity would replace the DIDs
+    /// this config already names, unless `allow_identity_change`. Run
+    /// before anything is stored, so a refused run leaves the backend and
+    /// the config as they were. See
+    /// [`crate::config_writer::refuse_identity_change`].
+    pub fn check_identity(
+        &self,
+        mediator_did: &str,
+        admin_did: Option<&str>,
+        allow_identity_change: bool,
+    ) -> anyhow::Result<()> {
+        crate::config_writer::refuse_identity_change(
+            "mediator_did",
+            self.mediator_did.as_deref(),
+            mediator_did,
+            allow_identity_change,
+        )?;
+        if let Some(admin) = admin_did {
+            crate::config_writer::refuse_identity_change(
+                "server.admin_did",
+                self.admin_did.as_deref(),
+                admin,
+                allow_identity_change,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +143,7 @@ mod tests {
         ExistingConfig {
             path: PathBuf::from("/etc/mediator/mediator.toml"),
             admin_did: admin.map(str::to_string),
+            mediator_did: Some("did:webvh:QmOld:mediator.example.com".into()),
         }
     }
 
@@ -136,8 +188,8 @@ mod tests {
     #[test]
     fn the_generate_default_keeps_the_existing_admin() {
         let e = existing(Some("did:webvh:Qm:admin.example.com"));
-        for mode in [Some(AdminMode::Generate), Some(AdminMode::Skip), None] {
-            let (config, notes) = e.resolve_admin(&with_admin(mode, ""));
+        for mode in [Some(AdminMode::Generate), None] {
+            let (config, notes) = e.resolve_admin(&with_admin(mode, "")).unwrap();
             assert_eq!(config.admin_did_mode, Some(AdminMode::Paste), "{mode:?}");
             assert_eq!(config.admin_did, "did:webvh:Qm:admin.example.com");
             assert_eq!(notes.len(), 1);
@@ -146,19 +198,72 @@ mod tests {
 
     #[test]
     fn no_admin_is_generated_for_a_config_without_one() {
-        let (config, _) = existing(None).resolve_admin(&with_admin(Some(AdminMode::Generate), ""));
+        let (config, _) = existing(None)
+            .resolve_admin(&with_admin(Some(AdminMode::Generate), ""))
+            .unwrap();
         assert_eq!(config.admin_did_mode, Some(AdminMode::Skip));
     }
 
     #[test]
     fn an_explicit_admin_choice_is_honoured() {
         let e = existing(Some("did:webvh:Qm:admin.example.com"));
-        let (config, notes) =
-            e.resolve_admin(&with_admin(Some(AdminMode::Paste), "did:key:z6MkNewAdmin"));
+        let (config, notes) = e
+            .resolve_admin(&with_admin(Some(AdminMode::Paste), "did:key:z6MkNewAdmin"))
+            .unwrap();
         assert_eq!(config.admin_did_mode, Some(AdminMode::Paste));
         assert_eq!(config.admin_did, "did:key:z6MkNewAdmin");
         assert!(notes.is_empty());
-        let (config, _) = e.resolve_admin(&with_admin(Some(AdminMode::Vta), ""));
+        let (config, _) = e
+            .resolve_admin(&with_admin(Some(AdminMode::Vta), ""))
+            .unwrap();
         assert_eq!(config.admin_did_mode, Some(AdminMode::Vta));
+    }
+
+    #[test]
+    fn an_explicit_skip_does_not_silently_keep_the_admin() {
+        let e = existing(Some("did:webvh:Qm:admin.example.com"));
+        let err = e
+            .resolve_admin(&with_admin(Some(AdminMode::Skip), ""))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("does not remove an admin"),
+            "{err}"
+        );
+        // With no admin configured, skip is simply honoured.
+        let (config, _) = existing(None)
+            .resolve_admin(&with_admin(Some(AdminMode::Skip), ""))
+            .unwrap();
+        assert_eq!(config.admin_did_mode, Some(AdminMode::Skip));
+    }
+
+    #[test]
+    fn a_different_identity_is_refused_before_anything_is_stored() {
+        let e = existing(Some("did:webvh:Qm:admin.example.com"));
+        // The same identity passes.
+        e.check_identity(
+            "did:webvh:QmOld:mediator.example.com",
+            Some("did:webvh:Qm:admin.example.com"),
+            false,
+        )
+        .unwrap();
+        // A different mediator DID or admin is refused unless allowed.
+        assert!(
+            e.check_identity("did:webvh:QmNew:mediator.example.com", None, false)
+                .is_err()
+        );
+        assert!(
+            e.check_identity(
+                "did:webvh:QmOld:mediator.example.com",
+                Some("did:key:z6MkOther"),
+                false
+            )
+            .is_err()
+        );
+        e.check_identity(
+            "did:webvh:QmNew:mediator.example.com",
+            Some("did:key:z6MkOther"),
+            true,
+        )
+        .unwrap();
     }
 }

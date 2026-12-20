@@ -13,11 +13,25 @@
   resetting `cors_allow_origin`, `mediator_acl_mode`, `global_acl_default`,
   `functions_file`, `did_privacy_mode` and every other operator setting.
 - The admin DID of an existing config is kept: the recipe default
-  `security.admin = "generate"` no longer mints a new did:key over it.
-  Only an explicit `security.admin = "import"` with a different DID, or
-  `security.admin = "vta"`, changes it (and says so).
+  `security.admin = "generate"` no longer mints a new did:key over it. An
+  explicit `security.admin = "skip"` is refused while the config names an
+  admin (a re-provision never removes one; edit the file to revoke it).
+- A re-provision that would replace a `mediator_did` or `[server].admin_did`
+  the config already sets with a different DID (a different bundle, or an
+  explicit `import` / `vta` admin) is refused before anything is stored,
+  unless the run is started with the new `--allow-identity-change` flag.
+  Filling an empty field is not a change.
 - A re-provision no longer regenerates self-signed TLS certificates, Docker
   files or an existing `atm-functions.lua`. An existing config that cannot
   be parsed stops the run before any secret is stored.
 - A plain recipe run (no `--bundle`) and the interactive wizard still write
   the whole configuration, as before.
+
+### Security — mediator-setup refuses an unknown network mode
+
+- An unrecognised `network_mode` reaching the config writer is now an error.
+  It used to fall back to an open ACL (`global_acl_default = "ALLOW_ALL"`);
+  the recipe loader already refused one, so only a code path bypassing it
+  could reach this.
+- The re-provision change log redacts `[server].did_web_self_hosted`, as it
+  does the secrets backend URL.

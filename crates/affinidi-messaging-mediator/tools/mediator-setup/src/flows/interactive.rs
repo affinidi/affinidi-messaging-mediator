@@ -77,6 +77,7 @@ pub(crate) async fn run_tui(args: &Args) -> anyhow::Result<()> {
         file_passphrase: app.file_passphrase.clone(),
         // The wizard asks for every setting: its answers are the config.
         preserve_existing_config: false,
+        allow_identity_change: false,
     };
     match generate_and_write_with(&app.config, app.vta_session.as_ref(), &options).await {
         Ok(completed) => {

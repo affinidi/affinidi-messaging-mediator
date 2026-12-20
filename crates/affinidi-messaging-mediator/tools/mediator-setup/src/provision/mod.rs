@@ -80,6 +80,11 @@ pub(crate) struct GenerateOptions {
     /// the VTA handoff flows, which are also how a running mediator is
     /// recovered after a VTA key rotation.
     pub preserve_existing_config: bool,
+    /// Re-provision mode only: let the run replace a `mediator_did` or
+    /// `server.admin_did` the existing config already sets with a different
+    /// DID (`--allow-identity-change`). Without it such a run is refused
+    /// before anything is stored.
+    pub allow_identity_change: bool,
 }
 
 impl GenerateOptions {
@@ -92,6 +97,7 @@ impl GenerateOptions {
             show_admin_key: false,
             file_passphrase: None,
             preserve_existing_config: false,
+            allow_identity_change: false,
         }
     }
 }
@@ -175,7 +181,7 @@ pub(crate) async fn generate_and_write_with(
                  fields change; every other setting is kept.",
                 existing.path.display()
             );
-            let (adjusted, notes) = existing.resolve_admin(config);
+            let (adjusted, notes) = existing.resolve_admin(config)?;
             for note in notes {
                 out!("  \x1b[2m{note}\x1b[0m");
                 tracing::info!("{note}");
@@ -187,8 +193,23 @@ pub(crate) async fn generate_and_write_with(
     };
     let store = open_guarded_backend(config, vta_session, options).await?;
     let artefacts = mint_artefacts(config, vta_session).await?;
+    // Before anything is stored: a re-provision that would answer as a
+    // different mediator, or hand it a different admin, stops here.
+    if let Some(existing) = &existing {
+        existing.check_identity(
+            &artefacts.mediator_did,
+            artefacts.admin_did.as_deref(),
+            options.allow_identity_change,
+        )?;
+    }
     provision_secret_backend(&store, config, &artefacts, vta_session).await?;
-    write_config_artefacts(config, &artefacts, options.save_recipe, existing.is_some())?;
+    write_config_artefacts(
+        config,
+        &artefacts,
+        options.save_recipe,
+        existing.is_some(),
+        options.allow_identity_change,
+    )?;
     print_completion_summary(config, &artefacts, vta_session, options.show_admin_key);
     Ok(Completed {
         publish_failure: publish_minted(config, &artefacts).await,
@@ -992,8 +1013,23 @@ did_privacy_mode = "off"
         std::fs::write(&live, &original).unwrap();
 
         let session = admin_only_session();
+        // This run mints a new mediator DID, so without the flag it is
+        // refused before anything is stored, and the config is untouched.
+        let refused = GenerateOptions {
+            preserve_existing_config: true,
+            allow_identity_change: false,
+            ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+        };
+        let err = match generate_and_write_with(&config, Some(&session), &refused).await {
+            Err(e) => e,
+            Ok(_) => panic!("a different mediator DID must be refused without the flag"),
+        };
+        assert!(err.to_string().contains("--allow-identity-change"), "{err}");
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), original);
+
         let options = GenerateOptions {
             preserve_existing_config: true,
+            allow_identity_change: true,
             ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
         };
         generate_and_write_with(&config, Some(&session), &options)
@@ -1057,6 +1093,7 @@ did_privacy_mode = "off"
         config.vta_mode = Some(VtaMode::SealedExport);
         let options = GenerateOptions {
             preserve_existing_config: true,
+            allow_identity_change: false,
             ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
         };
         generate_and_write_with(&config, Some(&admin_only_session()), &options)
@@ -1087,6 +1124,7 @@ did_privacy_mode = "off"
         std::fs::write(&config.config_path, "[server\n").unwrap();
         let options = GenerateOptions {
             preserve_existing_config: true,
+            allow_identity_change: false,
             ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
         };
         assert!(

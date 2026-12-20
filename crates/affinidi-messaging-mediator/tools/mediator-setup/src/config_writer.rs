@@ -178,6 +178,7 @@ pub struct ConfigChange {
 
 /// An existing `mediator.toml` with only the identity fields of a
 /// re-provision applied.
+#[derive(Debug)]
 pub struct ConfigUpdate {
     /// The updated document, the operator's comments and layout kept.
     pub content: String,
@@ -208,6 +209,7 @@ pub fn update_existing_toml(
     existing: &str,
     config: &WizardConfig,
     generated: &GeneratedValues,
+    allow_identity_change: bool,
 ) -> anyhow::Result<ConfigUpdate> {
     use affinidi_messaging_mediator_common::redact::redact_url;
 
@@ -230,6 +232,12 @@ pub fn update_existing_toml(
             generated.mediator_did
         )),
         _ => {
+            refuse_identity_change(
+                "mediator_did",
+                current.as_deref(),
+                &new_did,
+                allow_identity_change,
+            )?;
             set_string(doc.as_table_mut(), "mediator_did", &new_did)?;
             changes.push(ConfigChange {
                 key: "mediator_did",
@@ -267,6 +275,12 @@ pub fn update_existing_toml(
             .map(|c| c.strip_prefix("did://").unwrap_or(c));
         if bare != Some(admin) {
             let new = format!("did://{admin}");
+            refuse_identity_change(
+                "server.admin_did",
+                current.as_deref(),
+                &new,
+                allow_identity_change,
+            )?;
             set_string(server, "admin_did", &new)?;
             changes.push(ConfigChange {
                 key: "server.admin_did",
@@ -284,8 +298,8 @@ pub fn update_existing_toml(
             set_string(server, "did_web_self_hosted", &self_hosted)?;
             changes.push(ConfigChange {
                 key: "server.did_web_self_hosted",
-                old: current,
-                new: self_hosted,
+                old: current.as_deref().map(redact_url),
+                new: redact_url(&self_hosted),
             });
         }
     }
@@ -295,6 +309,36 @@ pub fn update_existing_toml(
         changes,
         notes,
     })
+}
+
+/// Refuse a re-provision that would replace an identity field the
+/// operator's config already sets (`mediator_did`, `server.admin_did`)
+/// with a different DID, unless the run was started with
+/// `--allow-identity-change`. Filling an empty field is not a change.
+/// A re-provision normally keeps both: the VTA re-keys the same DID, and
+/// the operator's admin stays theirs. A different one means a different
+/// bundle or recipe than intended, and the mediator would silently answer
+/// as, or be administered by, someone else.
+pub fn refuse_identity_change(
+    field: &str,
+    current: Option<&str>,
+    new: &str,
+    allow_identity_change: bool,
+) -> anyhow::Result<()> {
+    let bare = |d: &str| d.strip_prefix("did://").unwrap_or(d).trim().to_string();
+    let Some(current) = current.map(bare).filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    if current == bare(new) || allow_identity_change {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "the existing configuration sets {field} = {current}, and this re-provision would \
+         replace it with {}. Nothing was written. If that change is intended, re-run with \
+         --allow-identity-change; otherwise check the bundle and recipe are the ones for \
+         this mediator.",
+        bare(new)
+    )
 }
 
 /// The `[name]` table of `doc`, created when absent. Refuses a key of that
@@ -494,15 +538,18 @@ fn generate_toml(config: &WizardConfig, generated: &GeneratedValues) -> anyhow::
                     toml_edit::value("DENY_ALL,LOCAL,SEND_MESSAGES,RECEIVE_MESSAGES");
                 sec["local_direct_delivery_allowed"] = toml_edit::value("true");
             }
-            // Open is the default — applied for `NETWORK_MODE_OPEN`
-            // and any unrecognised value (defensive: a typo'd recipe
-            // value falls back to the new default rather than the
-            // historical posture).
-            _ => {
+            crate::consts::NETWORK_MODE_OPEN => {
                 sec["mediator_acl_mode"] = toml_edit::value("explicit_deny");
                 sec["global_acl_default"] = toml_edit::value("ALLOW_ALL");
                 sec["local_direct_delivery_allowed"] = toml_edit::value("true");
             }
+            // Never guess an access policy: an unrecognised mode (the recipe
+            // loader already refuses one) must not fall back to an open ACL.
+            other => anyhow::bail!(
+                "Unknown network mode '{other}': expected '{}' or '{}'",
+                crate::consts::NETWORK_MODE_OPEN,
+                crate::consts::NETWORK_MODE_CLOSED
+            ),
         }
 
         // CORS policy. `none` (default) leaves `cors_allow_origin` unset
@@ -1126,7 +1173,13 @@ did_privacy_mode = "off"
             admin_did: None,
             ..test_generated()
         };
-        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated).unwrap();
+        // A different mediator DID is refused unless the run allows it, and
+        // nothing is produced to write.
+        let err = update_existing_toml(OPERATOR_CONFIG, &config, &generated, false).unwrap_err();
+        assert!(err.to_string().contains("--allow-identity-change"), "{err}");
+        assert!(err.to_string().contains("mediator_did"), "{err}");
+
+        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated, true).unwrap();
         assert_eq!(
             update.changes,
             vec![ConfigChange {
@@ -1147,7 +1200,7 @@ did_privacy_mode = "off"
             admin_did: Some("did:webvh:QmAdmin:admin.example.com".into()),
             ..test_generated()
         };
-        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated).unwrap();
+        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated, false).unwrap();
         assert!(update.changes.is_empty(), "{:?}", update.changes);
         assert_eq!(update.content, OPERATOR_CONFIG);
     }
@@ -1155,13 +1208,17 @@ did_privacy_mode = "off"
     #[test]
     fn update_existing_toml_reports_an_explicit_admin_and_backend_change() {
         let mut config = reprovision_config();
-        config.secret_aws_namespace = "prod/mediator-v2/".into();
+        config.secret_aws_namespace = "mediator-v2/".into();
         let generated = GeneratedValues {
             mediator_did: "did:webvh:QmOld:mediator.example.com".into(),
             admin_did: Some("did:key:z6MkVtaCredential".into()),
             ..test_generated()
         };
-        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated).unwrap();
+        // Replacing the operator's admin is refused unless the run allows it.
+        let err = update_existing_toml(OPERATOR_CONFIG, &config, &generated, false).unwrap_err();
+        assert!(err.to_string().contains("server.admin_did"), "{err}");
+
+        let update = update_existing_toml(OPERATOR_CONFIG, &config, &generated, true).unwrap();
         let keys: Vec<_> = update.changes.iter().map(|c| c.key).collect();
         assert_eq!(keys, vec!["secrets.backend", "server.admin_did"]);
         let doc: toml::Value = toml::from_str(&update.content).unwrap();
@@ -1171,7 +1228,7 @@ did_privacy_mode = "off"
         );
         assert_eq!(
             doc["secrets"]["backend"].as_str(),
-            Some("aws_secrets://us-east-1/prod/mediator-v2/")
+            Some("aws_secrets://us-east-1/mediator-v2/")
         );
         assert_eq!(
             doc["security"]["global_acl_default"].as_str(),
@@ -1196,11 +1253,26 @@ did_privacy_mode = "off"
             admin_did: None,
             ..test_generated()
         };
-        let update = update_existing_toml(&existing, &reprovision_config(), &generated).unwrap();
+        let update =
+            update_existing_toml(&existing, &reprovision_config(), &generated, false).unwrap();
         assert!(update.changes.is_empty());
         assert_eq!(update.content, existing);
         assert_eq!(update.notes.len(), 1);
         assert!(update.notes[0].contains("did:webvh:QmNew"));
+    }
+
+    #[test]
+    fn refuse_identity_change_allows_filling_an_empty_field() {
+        assert!(refuse_identity_change("mediator_did", None, "did://did:a", false).is_ok());
+        assert!(refuse_identity_change("mediator_did", Some(""), "did://did:a", false).is_ok());
+        assert!(
+            refuse_identity_change("mediator_did", Some("did://did:a"), "did://did:a", false)
+                .is_ok()
+        );
+        assert!(
+            refuse_identity_change("mediator_did", Some("did:a"), "did://did:b", false).is_err()
+        );
+        assert!(refuse_identity_change("mediator_did", Some("did:a"), "did://did:b", true).is_ok());
     }
 
     fn test_generated() -> GeneratedValues {
@@ -1264,16 +1336,14 @@ did_privacy_mode = "off"
     }
 
     #[test]
-    fn unknown_network_mode_falls_back_to_open() {
-        // Defensive: a typo'd recipe value must land on the new default
-        // rather than silently keeping the historical posture.
+    fn unknown_network_mode_is_refused_not_opened() {
+        // An unrecognised mode must never fall back to an open ACL.
         let config = WizardConfig {
             network_mode: "totally-not-a-real-mode".into(),
             ..WizardConfig::default()
         };
-        let toml = generate_toml(&config, &test_generated()).unwrap();
-        assert!(toml.contains("mediator_acl_mode = \"explicit_deny\""));
-        assert!(toml.contains("global_acl_default = \"ALLOW_ALL\""));
+        let err = generate_toml(&config, &test_generated()).unwrap_err();
+        assert!(err.to_string().contains("Unknown network mode"), "{err}");
     }
 
     #[test]

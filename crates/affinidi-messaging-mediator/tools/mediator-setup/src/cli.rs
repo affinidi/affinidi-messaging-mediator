@@ -219,6 +219,14 @@ pub struct Args {
     #[arg(long)]
     pub force_reprovision: bool,
 
+    /// Re-provision only (`--bundle`, `--setup-key-file`): let the run
+    /// replace the `mediator_did` or `[server].admin_did` an existing
+    /// `mediator.toml` already sets with a different DID. Without it such a
+    /// run is refused before anything is stored: a re-provision normally
+    /// re-keys the same mediator and keeps the operator's admin.
+    #[arg(long)]
+    pub allow_identity_change: bool,
+
     /// Print the generated admin private key at the end of the run. Only
     /// honoured when stdout is a terminal; the key is always stored in the
     /// secret backend or `admin-monitor.json`.
