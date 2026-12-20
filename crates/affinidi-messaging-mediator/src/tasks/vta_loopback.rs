@@ -74,6 +74,18 @@ pub(crate) enum LoopbackTransport {
     Tsp,
 }
 
+impl LoopbackTransport {
+    /// The `via` of the refresh's `event="vta.refresh"` line.
+    pub(crate) fn log_label(self) -> &'static str {
+        match self {
+            #[cfg(feature = "didcomm")]
+            Self::DidComm => "didcomm",
+            #[cfg(feature = "tsp")]
+            Self::Tsp => "tsp",
+        }
+    }
+}
+
 /// Why a loopback refresh did not produce a bundle.
 #[derive(Debug)]
 pub(crate) enum LoopbackError {
@@ -389,6 +401,31 @@ impl<M: Mailbox> Loopback<'_, M> {
         }
 
         let secrets = credential_secrets(credential).await?;
+        let outcome = self
+            .exchange_context_secrets(credential, context_id, transport, &secrets)
+            .await;
+        // Stop the resolver's task before the resolver goes: dropped
+        // without it, the task finds its channel closed and warns
+        // ("Secrets Task channel closed unexpectedly") after every refresh.
+        secrets.stop().await;
+        outcome
+    }
+
+    /// The request and reply of [`Self::fetch_context_secrets`], signed and
+    /// opened with the credential's `secrets`.
+    async fn exchange_context_secrets(
+        &self,
+        credential: &CredentialBundle,
+        context_id: &str,
+        transport: LoopbackTransport,
+        #[cfg_attr(
+            not(any(feature = "didcomm", feature = "tsp")),
+            allow(unused_variables)
+        )]
+        secrets: &ThreadedSecretsResolver,
+    ) -> Result<DidSecretsBundle, LoopbackError> {
+        let client_did = credential.did.as_str();
+        let vta_did = credential.vta_did.as_str();
         let tasks = DetachedTrustTasks::new(ClientIdentity::did_key(
             client_did,
             credential.private_key_multibase.clone(),
@@ -402,12 +439,12 @@ impl<M: Mailbox> Loopback<'_, M> {
         let reply = match transport {
             #[cfg(feature = "didcomm")]
             LoopbackTransport::DidComm => {
-                self.didcomm_exchange(client_did, vta_did, &secrets, &request)
+                self.didcomm_exchange(client_did, vta_did, secrets, &request)
                     .await?
             }
             #[cfg(feature = "tsp")]
             LoopbackTransport::Tsp => {
-                self.tsp_exchange(client_did, vta_did, &secrets, &request)
+                self.tsp_exchange(client_did, vta_did, secrets, &request)
                     .await?
             }
         };
@@ -473,20 +510,21 @@ impl<M: Mailbox> Loopback<'_, M> {
     /// VTA's post-quantum key is never tried: first in line (DIDComm named in
     /// `[secrets] vta_loopback_transport`, or the only transport routed here)
     /// that fails the refresh with the reason; as a fallback it ends the
-    /// attempt with the earlier failure.
+    /// attempt with the earlier failure. Gives the bundle and the transport
+    /// that fetched it.
     pub(crate) async fn fetch_over(
         &self,
         credential: &CredentialBundle,
         context_id: &str,
         transports: &[LoopbackTransport],
-    ) -> Result<DidSecretsBundle, LoopbackError> {
+    ) -> Result<(DidSecretsBundle, LoopbackTransport), LoopbackError> {
         let mut last: Option<LoopbackError> = None;
         for (i, transport) in transports.iter().enumerate() {
             match self
                 .fetch_context_secrets(credential, context_id, *transport)
                 .await
             {
-                Ok(bundle) => return Ok(bundle),
+                Ok(bundle) => return Ok((bundle, *transport)),
                 Err(e @ LoopbackError::Unavailable(_)) => return Err(e),
                 #[cfg(feature = "didcomm")]
                 Err(LoopbackError::WouldDowngrade(why)) => {
@@ -1139,6 +1177,18 @@ mod tests {
         .unwrap()
     }
 
+    /// Stops a mock party's resolver when the (aborted) mock drops it, so its
+    /// task does not warn of a closed channel: a test can then tell the
+    /// loopback's own resolver from the mock's.
+    struct StopOnDrop(ThreadedSecretsResolver);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            let resolver = self.0.clone();
+            tokio::spawn(async move { resolver.stop().await });
+        }
+    }
+
     /// Answer every request in the VTA's queue once, as `answer` says.
     async fn mock_vta(
         mailbox: Arc<MemMailbox>,
@@ -1155,6 +1205,10 @@ mod tests {
         };
         let signer_secrets = secrets_of(sender).await;
         let vta_secrets = secrets_of(&vta).await;
+        let _stop = (
+            StopOnDrop(signer_secrets.clone()),
+            StopOnDrop(vta_secrets.clone()),
+        );
         let mut done: HashSet<String> = HashSet::new();
         loop {
             for (id, body) in mailbox.arrivals(&vta.did, 0).await.unwrap() {
@@ -1290,8 +1344,8 @@ mod tests {
     }
 
     struct Run {
-        /// The last fetch's outcome.
-        result: Result<DidSecretsBundle, LoopbackError>,
+        /// The last fetch's outcome, and the transport that fetched it.
+        result: Result<(DidSecretsBundle, LoopbackTransport), LoopbackError>,
         /// The store the run used.
         #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
         store: Arc<dyn MediatorStore>,
@@ -1362,8 +1416,12 @@ mod tests {
         }
     }
 
-    fn assert_fetched(run: &Run) {
-        let bundle = run.result.as_ref().expect("the loopback fetch succeeds");
+    fn assert_fetched(run: &Run, via: LoopbackTransport) {
+        let (bundle, fetched_via) = run.result.as_ref().expect("the loopback fetch succeeds");
+        assert_eq!(
+            *fetched_via, via,
+            "the transport that fetched it is reported"
+        );
         assert_eq!(bundle.did, "did:example:operating");
         assert_eq!(bundle.secrets.len(), 1);
         // The reply was taken; the unrelated message was not.
@@ -1380,7 +1438,7 @@ mod tests {
             Duration::from_secs(10),
         )
         .await;
-        assert_fetched(&run);
+        assert_fetched(&run, LoopbackTransport::DidComm);
         assert_eq!(run.vta_queue.len(), 1, "one authcrypt request");
         assert!(
             !run.vta_queue[0].1.contains("contexts/secrets"),
@@ -1397,7 +1455,7 @@ mod tests {
             Duration::from_secs(10),
         )
         .await;
-        assert_fetched(&run);
+        assert_fetched(&run, LoopbackTransport::Tsp);
         assert_eq!(
             run.vta_queue.len(),
             2,
@@ -1413,6 +1471,51 @@ mod tests {
             .unwrap()
             .expect("the relationship is recorded");
         assert_eq!(record.invite_digest.len(), 64);
+    }
+
+    /// The credential's secrets resolver is stopped when the fetch is done,
+    /// not dropped: dropped, its task warned "Secrets Task channel closed
+    /// unexpectedly" after every refresh.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn the_credential_resolver_is_stopped_without_a_warning() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        // A current-thread runtime: the resolver's task logs on this thread.
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let run = run(
+            LoopbackTransport::Tsp,
+            Answer::Faithfully,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_fetched(&run, LoopbackTransport::Tsp);
+        // Let the resolver's task see its channel go.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("Secrets Task channel closed unexpectedly"),
+            "{logs}"
+        );
     }
 
     #[cfg(feature = "tsp")]
@@ -1452,7 +1555,7 @@ mod tests {
             2,
         )
         .await;
-        assert_fetched(&run);
+        assert_fetched(&run, LoopbackTransport::Tsp);
         assert_eq!(
             run.vta_queue.len(),
             3,
@@ -1588,7 +1691,7 @@ mod tests {
         .await;
         mock.abort();
 
-        let bundle = result.expect("the refresh succeeds once the account exists");
+        let (bundle, _) = result.expect("the refresh succeeds once the account exists");
         assert_eq!(bundle.did, "did:example:operating");
         assert_eq!(
             store
@@ -1678,7 +1781,7 @@ mod tests {
             1,
         )
         .await;
-        assert_fetched(&run);
+        assert_fetched(&run, LoopbackTransport::DidComm);
     }
 
     /// A VTA that opts in to hybrid post-quantum DIDComm: X25519 plus
@@ -1717,7 +1820,7 @@ mod tests {
     async fn against_a_post_quantum_vta(
         transports: &[LoopbackTransport],
     ) -> (
-        Result<DidSecretsBundle, LoopbackError>,
+        Result<(DidSecretsBundle, LoopbackTransport), LoopbackError>,
         Vec<(String, String)>,
     ) {
         let client = party();

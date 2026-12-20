@@ -11,8 +11,8 @@
 //!   repeated in the event. This is the mediator's only access log.
 //!
 //! **Level:** a routine success on a high-volume route (`QUIET_ROUTES`:
-//! sending and deleting messages, the WebSocket upgrade, the token refresh)
-//! is DEBUG; so is a 503 carrying `Retry-After`, a pacing refusal its gate
+//! sending and deleting messages, the WebSocket upgrade, the login challenge,
+//! the DIDComm login and the token refresh) is DEBUG; so is a 503 carrying `Retry-After`, a pacing refusal its gate
 //! already logs (rate-limited) itself. Everything else, and any request
 //! slower than `SLOW_REQUEST`, is INFO.
 //!
@@ -48,7 +48,28 @@ use super::metrics::names;
 ///   line repeated it.
 /// - `/authenticate/refresh`: every session refreshes its token on a timer
 ///   (about every 12 minutes with the default lifetimes).
-pub(crate) const QUIET_ROUTES: &[&str] = &["/inbound", "/delete", "/ws", "/authenticate/refresh"];
+/// - `/authenticate/challenge`: every login and every reconnect starts with
+///   one; it was the largest INFO line of a staging log.
+/// - `/authenticate`: the DIDComm login, recorded at INFO by its own
+///   `Authentication successful` line. The TSP login (`/tsp/authenticate`,
+///   see [`LOUD_ROUTES`]) has no such line, so its access line stays INFO.
+pub(crate) const QUIET_ROUTES: &[&str] = &[
+    "/inbound",
+    "/delete",
+    "/ws",
+    "/authenticate/refresh",
+    "/authenticate/challenge",
+    "/authenticate",
+];
+
+/// Routes a [`QUIET_ROUTES`] suffix would match that stay INFO.
+const LOUD_ROUTES: &[&str] = &["/tsp/authenticate"];
+
+/// Whether a route's successful requests are logged at DEBUG.
+fn quiet_route(route: &str) -> bool {
+    QUIET_ROUTES.iter().any(|r| route.ends_with(r))
+        && !LOUD_ROUTES.iter().any(|r| route.ends_with(r))
+}
 
 /// A request at least this slow is logged at INFO whatever its route.
 pub(crate) const SLOW_REQUEST: Duration = Duration::from_millis(1000);
@@ -63,7 +84,7 @@ pub(crate) fn access_at_info(route: &str, outcome: &str, paced: bool, latency: D
     }
     // `101 Switching Protocols` is how a WebSocket upgrade succeeds.
     let success = outcome.len() == 3 && (outcome.starts_with('2') || outcome == "101");
-    !(success && QUIET_ROUTES.iter().any(|r| route.ends_with(r)))
+    !(success && quiet_route(route))
 }
 
 /// Label value used when a request matches no route (e.g. a 404).
@@ -198,12 +219,7 @@ mod tests {
         assert!(!access_at_info("/mediator/v1/delete", "204", false, fast));
         // A failure, another route, or a slow request stays at INFO.
         assert!(access_at_info("/mediator/v1/inbound", "400", false, fast));
-        assert!(access_at_info(
-            "/mediator/v1/authenticate",
-            "200",
-            false,
-            fast
-        ));
+        assert!(access_at_info("/mediator/v1/oob", "200", false, fast));
         assert!(access_at_info(
             "/mediator/v1/inbound",
             "200",
@@ -246,9 +262,29 @@ mod tests {
             false,
             SLOW_REQUEST
         ));
-        // The login itself and the challenge stay at INFO.
-        assert!(access_at_info(
+    }
+
+    /// The login challenge and the DIDComm login are DEBUG when they succeed
+    /// (`Authentication successful` records the login); a failure or a slow
+    /// one stays INFO, and so does the TSP login, which has no line of its
+    /// own.
+    #[test]
+    fn login_challenges_and_didcomm_logins_are_quiet() {
+        let fast = Duration::from_millis(3);
+        for route in [
             "/mediator/v1/authenticate/challenge",
+            "/authenticate/challenge",
+            "/mediator/v1/authenticate",
+            "/authenticate",
+        ] {
+            assert!(!access_at_info(route, "200", false, fast), "{route}");
+            for refused in ["400", "401", "403", "429", "500"] {
+                assert!(access_at_info(route, refused, false, fast), "{route}");
+            }
+            assert!(access_at_info(route, "200", false, SLOW_REQUEST), "{route}");
+        }
+        assert!(access_at_info(
+            "/mediator/v1/tsp/authenticate",
             "200",
             false,
             fast
