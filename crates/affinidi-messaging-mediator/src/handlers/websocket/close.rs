@@ -22,7 +22,10 @@ pub(super) mod close_code {
 /// The close for a socket whose next frame could not be read. A frame over
 /// `limits.ws_size` is refused by the WebSocket layer itself, as a capacity
 /// error: that is 1009, so the client knows the message, not the connection,
-/// was the problem. Anything else is the stream failing (1001).
+/// was the problem. A client that vanished (its connection reset without a
+/// closing handshake) is `client disconnected`, as when the stream ends, so
+/// `ws.closed` says `initiator="client_gone"`. Anything else is the stream
+/// failing (1001).
 ///
 /// The error is matched by its text: the WebSocket library behind axum is not
 /// a direct dependency, so its error type cannot be named here.
@@ -33,9 +36,33 @@ pub(super) fn read_error_close(error: &axum::Error) -> (u16, &'static str) {
         if text.contains("Space limit exceeded") || text.contains("Message too long") {
             return (close_code::MESSAGE_TOO_BIG, "message too big");
         }
+        if text.contains("Connection reset without closing handshake")
+            || e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                )
+            })
+        {
+            return (close_code::GOING_AWAY, CLIENT_GONE_REASON);
+        }
         source = e.source();
     }
     (close_code::GOING_AWAY, "connection error")
+}
+
+/// The close reason of a socket whose client went away without closing it.
+pub(super) const CLIENT_GONE_REASON: &str = "client disconnected";
+
+/// The level of a read failure's log line: DEBUG for a client that vanished,
+/// which `ws.closed initiator="client_gone"` already records at INFO; WARN
+/// for anything else (an oversized or malformed frame, a protocol error).
+pub(super) fn read_error_level(close: (u16, &'static str)) -> tracing::Level {
+    if close.1 == CLIENT_GONE_REASON {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::WARN
+    }
 }
 
 /// The close a raw-TSP socket sends when the mediator refuses a message on it.
@@ -146,8 +173,9 @@ mod close_reason_tests {
 /// why.
 #[cfg(test)]
 mod read_error_tests {
-    use super::read_error_close;
-    use tokio_tungstenite::tungstenite::error::{CapacityError, Error as WsError};
+    use super::{read_error_close, read_error_level};
+    use tokio_tungstenite::tungstenite::error::{CapacityError, Error as WsError, ProtocolError};
+    use tracing::Level;
 
     #[test]
     fn an_oversized_frame_closes_with_1009() {
@@ -161,6 +189,37 @@ mod read_error_tests {
     #[test]
     fn any_other_read_error_closes_as_going_away() {
         let e = axum::Error::new(WsError::ConnectionClosed);
-        assert_eq!(read_error_close(&e).0, 1001);
+        assert_eq!(read_error_close(&e), (1001, "connection error"));
+        assert_eq!(read_error_level(read_error_close(&e)), Level::WARN);
+        let e = axum::Error::new(WsError::Protocol(ProtocolError::UnmaskedFrameFromClient));
+        assert_eq!(read_error_close(&e), (1001, "connection error"));
+        assert_eq!(read_error_level(read_error_close(&e)), Level::WARN);
+        let too_big = axum::Error::new(WsError::Capacity(CapacityError::MessageTooLong {
+            size: 2,
+            max_size: 1,
+        }));
+        assert_eq!(read_error_level(read_error_close(&too_big)), Level::WARN);
+    }
+
+    /// A client that vanished without a closing handshake is the client
+    /// going away: `ws.closed` records it as `client_gone`, and the read
+    /// failure itself is DEBUG, not WARN.
+    #[test]
+    fn a_client_that_vanished_is_client_gone_at_debug() {
+        let reset = axum::Error::new(WsError::Protocol(
+            ProtocolError::ResetWithoutClosingHandshake,
+        ));
+        let io_reset = axum::Error::new(WsError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        for e in [reset, io_reset] {
+            let close = read_error_close(&e);
+            assert_eq!(close, (1001, "client disconnected"), "{e}");
+            assert_eq!(read_error_level(close), Level::DEBUG, "{e}");
+            assert_eq!(
+                super::super::connection::close_initiator(close, false),
+                "client_gone"
+            );
+        }
     }
 }
