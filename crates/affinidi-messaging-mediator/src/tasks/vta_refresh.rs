@@ -23,7 +23,7 @@
 //! - On failure: log a warning, wait the next interval. No exponential
 //!   backoff — the cadence is already conservative.
 
-use crate::common::config::vta_cache::MediatorSecretCache;
+use crate::common::config::{OperatingSecret, vta_cache::MediatorSecretCache};
 use crate::common::metrics::names;
 use affinidi_messaging_mediator_common::MediatorSecrets;
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver, secrets::Secret};
@@ -52,6 +52,17 @@ const MIN_INTERVAL_SECS: u64 = 5 * 60;
 /// VTA's current view.
 const MAX_INTERVAL_SECS: u64 = 3600;
 
+/// After a boot from the cached bundle, how long the refresh task waits
+/// before its first fetch: long enough for the listener to be up (a
+/// self-mediated VTA is reached through it), short enough that keys the VTA
+/// published since the cache was written (a posture change, a rotation) are
+/// installed within seconds rather than a full interval later.
+const CACHED_BOOT_FIRST_TICK: Duration = Duration::from_secs(15);
+
+/// While the mediator still runs on the cached bundle it booted from, the
+/// longest wait between fetches.
+const CACHED_BOOT_RETRY: Duration = Duration::from_secs(MIN_INTERVAL_SECS);
+
 /// Compute the refresh interval from the configured cache TTL.
 /// `cache_ttl_secs == 0` means no expiry; use [`DEFAULT_INTERVAL_SECS`].
 pub(crate) fn interval_for_ttl(cache_ttl_secs: u64) -> Duration {
@@ -60,6 +71,17 @@ pub(crate) fn interval_for_ttl(cache_ttl_secs: u64) -> Duration {
     }
     let raw = cache_ttl_secs / 4;
     Duration::from_secs(raw.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS))
+}
+
+/// How long to wait before the next refresh: `interval` once fresh keys are
+/// installed; sooner while the mediator runs on the cached bundle it booted
+/// from (see [`VtaRefresher::booted_from_cache`]).
+fn next_wait(interval: Duration, first: bool, fresh: bool) -> Duration {
+    match (fresh, first) {
+        (true, _) => interval,
+        (false, true) => CACHED_BOOT_FIRST_TICK.min(interval),
+        (false, false) => CACHED_BOOT_RETRY.min(interval),
+    }
 }
 
 /// Inputs the refresh task needs. Built at config-load time and held
@@ -83,6 +105,10 @@ pub struct VtaRefresher {
     /// vta_loopback_transport`). TSP by default: it seals to the VTA's
     /// published key, the hybrid ML-KEM one when there is one.
     pub loopback_prefers_tsp: bool,
+    /// Whether the mediator booted from the cached bundle rather than a
+    /// fresh fetch: if so the first refresh runs 15 seconds after start, and
+    /// until one installs fresh keys at most 5 minutes apart.
+    pub booted_from_cache: bool,
 }
 
 impl VtaRefresher {
@@ -105,7 +131,15 @@ impl VtaRefresher {
             // this stays a non-breaking addition.
             mediator_did: String::new(),
             loopback_prefers_tsp: true,
+            booted_from_cache: false,
         }
+    }
+
+    /// Record that the mediator booted from the cached bundle (see
+    /// [`Self::booted_from_cache`]).
+    pub fn with_booted_from_cache(mut self, booted_from_cache: bool) -> Self {
+        self.booted_from_cache = booted_from_cache;
+        self
     }
 
     /// Whether the loopback refresh prefers TSP (the default) when the VTA
@@ -236,14 +270,20 @@ impl VtaRefresher {
         );
 
         let cache = MediatorSecretCache::new(self.secrets.clone(), self.cache_ttl_secs);
+        // Whether fresh keys from the VTA are installed: not yet after a boot
+        // from the cache.
+        let mut fresh = !self.booted_from_cache;
+        let mut first = true;
 
         loop {
+            let wait = next_wait(self.interval, first, fresh);
+            first = false;
             tokio::select! {
                 _ = shutdown_token.cancelled() => {
                     info!("VTA refresh task shutting down");
                     return;
                 }
-                _ = tokio::time::sleep(self.interval) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
 
             let started = Instant::now();
@@ -252,7 +292,7 @@ impl VtaRefresher {
             {
                 metrics::histogram!(names::VTA_REFRESH_DURATION_SECONDS)
                     .record(started.elapsed().as_secs_f64());
-                self.finish_loopback(&cache, outcome).await;
+                fresh |= self.finish_loopback(&cache, outcome).await;
                 continue;
             }
             let tick_config = self.tick_config().await;
@@ -272,7 +312,7 @@ impl VtaRefresher {
                             .client
                             .as_ref()
                             .map_or("http", |c| via_label(c.trust_task_transport()));
-                        self.install(&result.bundle.secrets, via).await;
+                        fresh |= self.install(&result.bundle.secrets, via).await;
                     }
                     SecretSource::Cache => {
                         // Refresh fell back to cache. The cache write didn't
@@ -323,13 +363,24 @@ impl VtaRefresher {
     /// Install a freshly fetched bundle's secrets into the runtime resolver,
     /// and log the refresh's one INFO line (or, if they cannot be installed,
     /// its failure).
-    async fn install(&self, entries: &[vta_sdk::did_secrets::SecretEntry], via: &'static str) {
+    /// Returns whether the secrets were installed.
+    async fn install(
+        &self,
+        entries: &[vta_sdk::did_secrets::SecretEntry],
+        via: &'static str,
+    ) -> bool {
         match install_secrets(entries, &self.secrets_resolver).await {
-            Ok(()) => log_refresh_ok(&self.service_config.context.id, via, entries.len()),
-            Err(err) => log_refresh_failed(
-                &self.service_config.context.id,
-                &format!("failed to install secrets: {err}"),
-            ),
+            Ok(()) => {
+                log_refresh_ok(&self.service_config.context.id, via, entries.len());
+                true
+            }
+            Err(err) => {
+                log_refresh_failed(
+                    &self.service_config.context.id,
+                    &format!("failed to install secrets: {err}"),
+                );
+                false
+            }
         }
     }
 }
@@ -342,7 +393,7 @@ impl VtaRefresher {
         &self,
         cache: &MediatorSecretCache,
         outcome: Result<(vta_sdk::did_secrets::DidSecretsBundle, &'static str), String>,
-    ) {
+    ) -> bool {
         use vta_sdk::integration::SecretCache;
         match outcome {
             Ok((bundle, via)) => {
@@ -354,11 +405,12 @@ impl VtaRefresher {
                 if let Err(err) = cache.store(&bundle).await {
                     warn!("VTA refresh (loopback): could not write the cache: {err}");
                 }
-                self.install(&bundle.secrets, via).await;
+                self.install(&bundle.secrets, via).await
             }
             Err(err) => {
                 metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
                 log_refresh_failed(&self.service_config.context.id, &err);
+                false
             }
         }
     }
@@ -413,17 +465,29 @@ fn warn_loopback_unavailable(context: &str, why: &str) {
     );
 }
 
-/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s
-/// and install them into the runtime resolver. Mirrors the boot path
-/// in `common::config::security::SecurityConfigRaw::convert`.
+/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s and
+/// install them into the runtime resolver.
 async fn install_secrets(
     entries: &[vta_sdk::did_secrets::SecretEntry],
     secrets_resolver: &Arc<ThreadedSecretsResolver>,
 ) -> Result<(), String> {
+    let converted = convert_secrets(entries)?;
+    secrets_resolver.insert_vec(&converted).await;
+    Ok(())
+}
+
+/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s, the
+/// way boot does: through [`OperatingSecret`], so the TSP MLKEM768-X25519
+/// key is loaded from its seed by its key type rather than decoded as a
+/// multicodec key it is not. A build without `post-quantum` skips that key,
+/// as boot does, rather than failing the whole refresh.
+fn convert_secrets(entries: &[vta_sdk::did_secrets::SecretEntry]) -> Result<Vec<Secret>, String> {
     let mut converted = Vec::with_capacity(entries.len());
     for entry in entries {
-        match Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id)) {
-            Ok(secret) => converted.push(secret),
+        let decoded = OperatingSecret::from_vta_entry(entry).and_then(|op| op.to_secret());
+        match decoded {
+            Ok(Some(secret)) => converted.push(secret),
+            Ok(None) => {}
             Err(e) => {
                 return Err(format!(
                     "could not decode VTA operating secret '{}': {e}",
@@ -432,13 +496,58 @@ async fn install_secrets(
             }
         }
     }
-    secrets_resolver.insert_vec(&converted).await;
-    Ok(())
+    Ok(converted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refresh loads a bundle carrying the TSP MLKEM768-X25519 key, as
+    /// boot does. It used to decode every entry by its multibase prefix, so a
+    /// DID raised to `hybrid` broke every refresh ("could not decode VTA
+    /// operating secret"), and the mediator kept its old keys while peers
+    /// sealed TSP to the new one ("authentication tag mismatch").
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn a_refresh_loads_the_tsp_hybrid_key_from_its_seed() {
+        use vta_sdk::{did_secrets::SecretEntry, keys::KeyType};
+        let ed25519 = Secret::generate_ed25519(Some("did:example:m#key-0"), Some(&[7; 32]));
+        let entries = [
+            SecretEntry {
+                key_id: "did:example:m#key-0".into(),
+                key_type: KeyType::Ed25519,
+                private_key_multibase: ed25519.get_private_keymultibase().unwrap(),
+            },
+            SecretEntry {
+                key_id: "did:example:m#tsp".into(),
+                key_type: KeyType::MlKem768X25519,
+                private_key_multibase: format!(
+                    "u{}",
+                    base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        [3u8; 32]
+                    )
+                ),
+            },
+        ];
+        let converted = convert_secrets(&entries).expect("a hybrid bundle loads on refresh");
+        assert_eq!(converted.len(), 2);
+        let tsp = converted
+            .iter()
+            .find(|s| s.id == "did:example:m#tsp")
+            .unwrap();
+        let expected =
+            Secret::from_mlkem768_x25519_seed(Some("did:example:m#tsp"), &[3; 32]).unwrap();
+        assert_eq!(tsp.get_key_type(), expected.get_key_type());
+        assert_eq!(tsp.get_public_bytes(), expected.get_public_bytes());
+
+        // A seed that is not base64url over 32 bytes is still refused, naming the key.
+        let mut bad = entries[1].clone();
+        bad.private_key_multibase = "u".into();
+        let err = convert_secrets(&[bad]).unwrap_err();
+        assert!(err.contains("did:example:m#tsp"), "{err}");
+    }
 
     /// A self-mediated VTA the loopback cannot serve is reported at WARN with
     /// the reason and its fix, not only at DEBUG.
@@ -538,6 +647,21 @@ mod tests {
         assert_eq!(via_label(SurfaceTransport::Tsp), "tsp");
         assert_eq!(via_label(SurfaceTransport::Didcomm), "didcomm");
         assert_eq!(via_label(SurfaceTransport::Rest), "http");
+    }
+
+    #[test]
+    fn a_cached_boot_refreshes_soon_then_retries_until_fresh() {
+        let hour = Duration::from_secs(MAX_INTERVAL_SECS);
+        // Booted from the cache: first fetch within seconds, not an hour.
+        assert_eq!(next_wait(hour, true, false), CACHED_BOOT_FIRST_TICK);
+        // Still on cached keys: retry every few minutes.
+        assert_eq!(next_wait(hour, false, false), CACHED_BOOT_RETRY);
+        // Fresh keys installed (or a fresh boot): the ordinary interval.
+        assert_eq!(next_wait(hour, true, true), hour);
+        assert_eq!(next_wait(hour, false, true), hour);
+        // Never longer than the interval itself.
+        let short = Duration::from_secs(5);
+        assert_eq!(next_wait(short, false, false), short);
     }
 
     #[test]

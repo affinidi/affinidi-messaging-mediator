@@ -1070,7 +1070,10 @@ impl ValidatedConfig {
             // Our own DID, so each refresh tick can tell whether the VTA routes
             // back through us and pick REST if it does.
             .with_mediator_did(result.did.clone())
-            .with_loopback_prefers_tsp(self.vta_loopback_prefers_tsp);
+            .with_loopback_prefers_tsp(self.vta_loopback_prefers_tsp)
+            // Booted from the cache (always, for a self-mediated VTA): fetch
+            // soon, so keys the VTA published since are installed promptly.
+            .with_booted_from_cache(matches!(result.source, SecretSource::Cache));
 
             Some((result, refresher))
         } else {
@@ -1097,23 +1100,12 @@ impl ValidatedConfig {
                     .secrets
                     .iter()
                     .map(|entry| {
-                        // The TSP MLKEM768-X25519 key is a raw seed, chosen by
-                        // its key type (vta-sdk 0.112). The SDK returns it by
-                        // value: it goes straight into a `Zeroizing`, and the
-                        // array it was returned in is wiped.
-                        let mut returned = entry.mlkem768_x25519_seed().map_err(|e| {
+                        OperatingSecret::from_vta_entry(entry).map_err(|e| {
                             MediatorError::ConfigError(
                                 error_codes::CONFIG_ERROR,
                                 "NA".into(),
                                 format!("Could not decode VTA operating secret: {e}"),
                             )
-                        })?;
-                        let seed = returned.as_ref().map(|s| zeroize::Zeroizing::new(*s));
-                        zeroize::Zeroize::zeroize(&mut returned);
-                        Ok(OperatingSecret {
-                            key_id: entry.key_id.clone(),
-                            private_key_multibase: entry.private_key_multibase.clone(),
-                            mlkem768_x25519_seed: seed,
                         })
                     })
                     .collect::<Result<Vec<_>, MediatorError>>()
