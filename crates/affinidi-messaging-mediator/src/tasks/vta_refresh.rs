@@ -421,6 +421,12 @@ impl VtaRefresher {
             return false;
         }
         self.secrets_resolver.insert_vec(&converted).await;
+        // The TSP (and DIDComm v1) identities hold copies of the keys they
+        // were derived from: derive them again, so a key this bundle added is
+        // used for the next message rather than only after a restart.
+        if let Some(state) = state {
+            state.reload_own_identities().await;
+        }
         log_refresh_ok(context, via, converted.len());
         true
     }
