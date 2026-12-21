@@ -1072,7 +1072,10 @@ impl ValidatedConfig {
             // Our own DID, so each refresh tick can tell whether the VTA routes
             // back through us and pick REST if it does.
             .with_mediator_did(result.did.clone())
-            .with_loopback_prefers_tsp(self.vta_loopback_prefers_tsp);
+            .with_loopback_prefers_tsp(self.vta_loopback_prefers_tsp)
+            // Booted from the cache (always, for a self-mediated VTA): fetch
+            // soon, so keys the VTA published since are installed promptly.
+            .with_booted_from_cache(matches!(result.source, SecretSource::Cache));
 
             Some((result, refresher))
         } else {
