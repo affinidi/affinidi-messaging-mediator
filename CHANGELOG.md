@@ -6,6 +6,11 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
+## 0.70.2 (2026-12-21)
+
+- fix(mediator): derive the TSP identity again after a VTA refresh installs keys (#472)
+- fix(mediator): VTA refresh fetches soon after a cached boot and loads the TSP hybrid key (#469)
+
 ## 0.70.1 (2026-12-21)
 
 - fix(mediator): make forced DID re-resolution opt-in and gate it on the DID it fetches (#465)
