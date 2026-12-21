@@ -428,9 +428,9 @@ pub async fn serve_internal(
         monitor,
         activity: Default::default(),
         #[cfg(feature = "tsp")]
-        tsp_identity: Arc::new(tokio::sync::OnceCell::new()),
+        tsp_identity: Arc::default(),
         #[cfg(feature = "didcomm-v1")]
-        didcomm_v1_identity: Arc::new(tokio::sync::OnceCell::new()),
+        didcomm_v1_identity: Arc::default(),
         wake: Default::default(),
     };
 

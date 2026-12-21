@@ -248,18 +248,19 @@ pub struct SharedData {
     /// advance it to exercise expiry instantly.
     pub clock: Arc<dyn affinidi_messaging_mediator_common::types::clock::Clock>,
     /// The mediator's own TSP identity (Ed25519 signing + X25519 decryption keys),
-    /// derived lazily on first use from the configured DID + operating secrets.
-    /// Only needed when the mediator acts as a routed TSP relay hop; Direct
-    /// delivery is a blind store-and-forward and never touches it.
+    /// derived lazily on first use from the configured DID + operating secrets,
+    /// and derived again after a VTA refresh installs new keys
+    /// ([`Self::reload_own_identities`]). Only needed when the mediator acts as
+    /// a routed TSP relay hop; Direct delivery is a blind store-and-forward and
+    /// never touches it.
     #[cfg(feature = "tsp")]
-    pub tsp_identity: Arc<tokio::sync::OnceCell<tsp_identity::MediatorTspIdentity>>,
+    pub tsp_identity: Arc<OwnIdentity<tsp_identity::MediatorTspIdentity>>,
     /// The mediator's own DIDComm v1 identity, derived lazily on first use from
     /// the same Ed25519 authentication key its v2 identity uses. Needed to open
     /// the anoncrypt `routing/1.0/forward` a v1 client addresses to the
     /// mediator's routing verkey.
     #[cfg(feature = "didcomm-v1")]
-    pub didcomm_v1_identity:
-        Arc<tokio::sync::OnceCell<didcomm_v1_identity::MediatorDidCommV1Identity>>,
+    pub didcomm_v1_identity: Arc<OwnIdentity<didcomm_v1_identity::MediatorDidCommV1Identity>>,
     /// This instance's `messaging/wake/*` state: rate limits, armed requests
     /// and rings awaiting a gateway's answer (see [`wake`]).
     pub wake: Arc<wake::WakeService>,
@@ -277,11 +278,11 @@ impl SharedData {
     pub async fn tsp_identity(
         &self,
     ) -> Result<
-        &tsp_identity::MediatorTspIdentity,
+        Arc<tsp_identity::MediatorTspIdentity>,
         affinidi_messaging_mediator_common::errors::MediatorError,
     > {
         self.tsp_identity
-            .get_or_try_init(|| {
+            .get_or_derive(|| {
                 tsp_identity::MediatorTspIdentity::derive(
                     &self.config.mediator_did,
                     &self.did_resolver,
@@ -296,11 +297,11 @@ impl SharedData {
     pub async fn didcomm_v1_identity(
         &self,
     ) -> Result<
-        &didcomm_v1_identity::MediatorDidCommV1Identity,
+        Arc<didcomm_v1_identity::MediatorDidCommV1Identity>,
         affinidi_messaging_mediator_common::errors::MediatorError,
     > {
         self.didcomm_v1_identity
-            .get_or_try_init(|| {
+            .get_or_derive(|| {
                 didcomm_v1_identity::MediatorDidCommV1Identity::derive(
                     &self.config.mediator_did,
                     &self.did_resolver,
@@ -310,12 +311,70 @@ impl SharedData {
             .await
     }
 
+    /// Drop the mediator's derived TSP and DIDComm v1 identities, and its own
+    /// cached DID document, so the next use derives them again from the keys
+    /// now in the secrets resolver. Called after a VTA refresh installs keys:
+    /// those identities hold copies of key material taken when they were
+    /// derived, so without this a key added since (a posture change, a
+    /// rotation) is in the DID document and the resolver but never used, and
+    /// a message sealed to it fails to open.
+    pub async fn reload_own_identities(&self) {
+        // A self-hosted document is the one served, read at boot: never stale.
+        if self.config.mediator_did_document.is_none() {
+            self.did_resolver.remove(&self.config.mediator_did).await;
+        }
+        #[cfg(feature = "tsp")]
+        self.tsp_identity.reset().await;
+        #[cfg(feature = "didcomm-v1")]
+        self.didcomm_v1_identity.reset().await;
+    }
+
     /// Bound for request-path storage calls made during admission/validation
     /// (see [`common::storage_timeout`]). Sourced from the existing
     /// `[database] database_timeout` (the same knob that caps Redis
     /// commands), so it is operator-configurable and backend-agnostic.
     pub fn storage_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.config.database.database_timeout as u64)
+    }
+}
+
+/// One of the mediator's own identities, derived from its DID document and
+/// operating secrets on first use, and again after [`Self::reset`].
+pub struct OwnIdentity<T> {
+    slot: tokio::sync::RwLock<Option<Arc<T>>>,
+}
+
+impl<T> Default for OwnIdentity<T> {
+    fn default() -> Self {
+        Self {
+            slot: tokio::sync::RwLock::new(None),
+        }
+    }
+}
+
+impl<T> OwnIdentity<T> {
+    /// The identity, derived with `derive` if there is none.
+    pub async fn get_or_derive<F, Fut, E>(&self, derive: F) -> Result<Arc<T>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        if let Some(identity) = self.slot.read().await.as_ref() {
+            return Ok(identity.clone());
+        }
+        let mut slot = self.slot.write().await;
+        if let Some(identity) = slot.as_ref() {
+            return Ok(identity.clone());
+        }
+        let identity = Arc::new(derive().await?);
+        *slot = Some(identity.clone());
+        Ok(identity)
+    }
+
+    /// Forget the identity, so the next use derives it again. A caller
+    /// already holding it keeps its copy until done.
+    pub async fn reset(&self) {
+        *self.slot.write().await = None;
     }
 }
 
@@ -340,5 +399,39 @@ where
 
     async fn from_request_parts(_parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         Ok(Self::from_ref(state))
+    }
+}
+
+#[cfg(test)]
+mod own_identity_tests {
+    use super::OwnIdentity;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Derived once and reused; after a reset (a VTA refresh installed new
+    /// keys) derived again, so the new keys are used.
+    #[tokio::test]
+    async fn derived_once_then_again_after_a_reset() {
+        let identity = OwnIdentity::<usize>::default();
+        let derived = AtomicUsize::new(0);
+        let derive = || async { Ok::<_, ()>(derived.fetch_add(1, Ordering::SeqCst)) };
+
+        assert_eq!(*identity.get_or_derive(derive).await.unwrap(), 0);
+        assert_eq!(*identity.get_or_derive(derive).await.unwrap(), 0);
+        let held = identity.get_or_derive(derive).await.unwrap();
+
+        identity.reset().await;
+        assert_eq!(*identity.get_or_derive(derive).await.unwrap(), 1);
+        assert_eq!(*held, 0, "a caller already holding it keeps its copy");
+        assert_eq!(derived.load(Ordering::SeqCst), 2);
+
+        // A failed derivation leaves nothing cached; the next use tries again.
+        identity.reset().await;
+        assert!(
+            identity
+                .get_or_derive(|| async { Err::<usize, _>(()) })
+                .await
+                .is_err()
+        );
+        assert_eq!(*identity.get_or_derive(derive).await.unwrap(), 2);
     }
 }

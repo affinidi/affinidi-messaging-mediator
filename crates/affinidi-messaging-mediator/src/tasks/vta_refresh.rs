@@ -292,7 +292,12 @@ impl VtaRefresher {
             {
                 metrics::histogram!(names::VTA_REFRESH_DURATION_SECONDS)
                     .record(started.elapsed().as_secs_f64());
-                fresh |= self.finish_loopback(&cache, outcome).await;
+                if self.finish_loopback(&cache, outcome).await {
+                    // The TSP (and DIDComm v1) identities hold copies of the
+                    // keys they were derived from: derive them again.
+                    state.reload_own_identities().await;
+                    fresh = true;
+                }
                 continue;
             }
             let tick_config = self.tick_config().await;
@@ -312,7 +317,12 @@ impl VtaRefresher {
                             .client
                             .as_ref()
                             .map_or("http", |c| via_label(c.trust_task_transport()));
-                        fresh |= self.install(&result.bundle.secrets, via).await;
+                        if self.install(&result.bundle.secrets, via).await {
+                            if let Some(state) = &state {
+                                state.reload_own_identities().await;
+                            }
+                            fresh = true;
+                        }
                     }
                     SecretSource::Cache => {
                         // Refresh fell back to cache. The cache write didn't
