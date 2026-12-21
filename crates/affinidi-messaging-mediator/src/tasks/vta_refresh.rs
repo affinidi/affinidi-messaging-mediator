@@ -340,21 +340,36 @@ impl VtaRefresher {
                 return false;
             }
         };
-        let document = match state {
-            Some(state) => state
-                .did_resolver
-                .resolve(&self.mediator_did)
-                .await
-                .map(|resolved| resolved.doc)
-                .map_err(|e| e.to_string()),
-            None => Err("no DID resolver is available to this refresh".to_string()),
+        let check = |document: Result<&affinidi_did_common::Document, String>| {
+            key_binding::verify_bundle_on_refresh(
+                &self.mediator_did,
+                &bundle.did,
+                document,
+                &converted,
+            )
         };
-        if let Err(why) = key_binding::verify_bundle_on_refresh(
-            &self.mediator_did,
-            &bundle.did,
-            document.as_ref().map_err(Clone::clone),
-            &converted,
-        ) {
+        let verdict = match state {
+            Some(state) => {
+                let resolved = state.did_resolver.resolve(&self.mediator_did).await;
+                let cache_hit = resolved.as_ref().is_ok_and(|r| r.cache_hit);
+                let verdict = check(resolved.as_ref().map(|r| &r.doc).map_err(|e| e.to_string()));
+                // A cached copy of our own document can predate the key change
+                // that this bundle carries (a key replaced under the same id):
+                // check once more against a fresh copy before refusing. A
+                // self-hosted document is the one served, so never stale.
+                if verdict.is_err() && cache_hit && state.config.mediator_did_document.is_none() {
+                    state.did_resolver.remove(&self.mediator_did).await;
+                    let fresh = state.did_resolver.resolve(&self.mediator_did).await;
+                    check(fresh.as_ref().map(|r| &r.doc).map_err(|e| e.to_string()))
+                } else {
+                    verdict
+                }
+            }
+            None => check(Err(
+                "no DID resolver is available to this refresh".to_string()
+            )),
+        };
+        if let Err(why) = verdict {
             metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "rejected").increment(1);
             error!(
                 event = "vta.refresh",

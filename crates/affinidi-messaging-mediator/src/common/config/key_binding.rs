@@ -8,8 +8,15 @@
 //!
 //! 1. the bundle's DID is the DID it is configured to run as (`mediator_did`
 //!    in `mediator.toml`, when it is set), and
-//! 2. every key in it derives the public key its DID document publishes under
-//!    the same id.
+//! 2. every key in it whose id the DID document publishes derives the public
+//!    key published under that id, and at least one key is published.
+//!
+//! A key whose id the document does not publish is installed, and named in
+//! the log: a key change is make-before-break, so the VTA delivers a new key
+//! before the document publishes it, and a key the document has dropped can
+//! stay until messages sealed to it have drained. Such a key cannot take
+//! over the mediator's identity, since no one resolving its DID finds it;
+//! a key under a published id that does not match is refused.
 //!
 //! When the DID document cannot be resolved at boot, the bundle is accepted
 //! only if this exact bundle (DID and public keys) passed the check before:
@@ -38,8 +45,8 @@ pub(crate) enum KeyBindingError {
     DidMismatch { expected: String, bundle: String },
     /// The bundle has no keys this mediator can install.
     NoKeys,
-    /// The DID document has no verification method with this key's id.
-    UnknownKey { key_id: String },
+    /// None of the bundle's keys is published in the DID document.
+    NonePublished,
     /// The DID document publishes another public key under this key's id.
     KeyMismatch { key_id: String },
     /// This key's public key, or the one the DID document publishes for it,
@@ -55,9 +62,10 @@ impl fmt::Display for KeyBindingError {
                 "the VTA bundle is for DID {bundle}, but this mediator is configured as {expected}"
             ),
             Self::NoKeys => write!(f, "the VTA bundle has no operating keys"),
-            Self::UnknownKey { key_id } => write!(
+            Self::NonePublished => write!(
                 f,
-                "key '{key_id}' is not a verification method of the mediator's DID document"
+                "none of the VTA bundle's keys is a verification method of the mediator's \
+                 DID document"
             ),
             Self::KeyMismatch { key_id } => write!(
                 f,
@@ -95,20 +103,22 @@ pub(crate) fn check_bundle_did(expected: &str, bundle_did: &str) -> Result<(), K
     }
 }
 
-/// Step 2: every key derives the public key `doc` publishes under its id.
+/// Step 2: every key whose id `doc` publishes derives the public key
+/// published under that id, and at least one is published. Returns the ids
+/// of the keys `doc` does not publish (see the module notes).
 pub(crate) fn check_keys_match_document(
     doc: &Document,
     secrets: &[Secret],
-) -> Result<(), KeyBindingError> {
+) -> Result<Vec<String>, KeyBindingError> {
     if secrets.is_empty() {
         return Err(KeyBindingError::NoKeys);
     }
+    let mut unpublished = Vec::new();
     for secret in secrets {
-        let vm = find_verification_method(doc, &secret.id).ok_or_else(|| {
-            KeyBindingError::UnknownKey {
-                key_id: secret.id.clone(),
-            }
-        })?;
+        let Some(vm) = find_verification_method(doc, &secret.id) else {
+            unpublished.push(secret.id.clone());
+            continue;
+        };
         let unreadable = |reason: String| KeyBindingError::Unreadable {
             key_id: secret.id.clone(),
             reason,
@@ -128,7 +138,21 @@ pub(crate) fn check_keys_match_document(
             });
         }
     }
-    Ok(())
+    if unpublished.len() == secrets.len() {
+        return Err(KeyBindingError::NonePublished);
+    }
+    Ok(unpublished)
+}
+
+/// Log the keys a bundle carries that the DID document does not publish.
+fn note_unpublished(unpublished: &[String]) {
+    if !unpublished.is_empty() {
+        info!(
+            keys = ?unpublished,
+            "VTA operating keys not (or not yet) in the mediator's DID document; installed \
+             for a key change in progress"
+        );
+    }
 }
 
 /// The boot check, run before the bundle's keys are installed.
@@ -163,7 +187,9 @@ pub(crate) async fn verify_bundle_at_boot(
 
     match binding.document {
         Ok(doc) => {
-            check_keys_match_document(doc, secrets).map_err(|e| refuse(e.to_string()))?;
+            let unpublished =
+                check_keys_match_document(doc, secrets).map_err(|e| refuse(e.to_string()))?;
+            note_unpublished(&unpublished);
             remember_verified(binding.backend, &fingerprint).await;
             info!(
                 keys = secrets.len(),
@@ -211,7 +237,9 @@ pub(crate) fn verify_bundle_on_refresh(
             "the mediator's own DID document could not be resolved ({e}), so it was not checked"
         )
     })?;
-    check_keys_match_document(doc, secrets).map_err(|e| e.to_string())
+    let unpublished = check_keys_match_document(doc, secrets).map_err(|e| e.to_string())?;
+    note_unpublished(&unpublished);
+    Ok(())
 }
 
 /// SHA-256 over the bundle's DID and its keys' ids and public keys, sorted
@@ -334,7 +362,7 @@ mod tests {
         let k0 = secret(&format!("{DID}#key-0"));
         let k1 = secret(&format!("{DID}#key-1"));
         let doc = document(&[(&k0.id, &k0), (&k1.id, &k1)]);
-        assert_eq!(check_keys_match_document(&doc, &[k0, k1]), Ok(()));
+        assert_eq!(check_keys_match_document(&doc, &[k0, k1]), Ok(vec![]));
     }
 
     #[test]
@@ -347,15 +375,26 @@ mod tests {
     }
 
     #[test]
-    fn a_key_the_document_does_not_publish_is_refused() {
+    fn a_key_not_yet_published_is_reported_not_refused() {
+        // Make-before-break: the VTA delivers a new key before the document
+        // publishes it.
         let k0 = secret(&format!("{DID}#key-0"));
-        let extra = secret(&format!("{DID}#key-9"));
+        let next = secret(&format!("{DID}#key-9"));
         let doc = document(&[(&k0.id, &k0)]);
         assert_eq!(
-            check_keys_match_document(&doc, &[k0, extra]),
-            Err(KeyBindingError::UnknownKey {
-                key_id: format!("{DID}#key-9")
-            })
+            check_keys_match_document(&doc, &[k0, next]),
+            Ok(vec![format!("{DID}#key-9")])
+        );
+    }
+
+    #[test]
+    fn a_bundle_with_no_published_key_is_refused() {
+        let k0 = secret(&format!("{DID}#key-0"));
+        let other = secret(&format!("{DID}#key-9"));
+        let doc = document(&[(&k0.id, &k0)]);
+        assert_eq!(
+            check_keys_match_document(&doc, &[other]),
+            Err(KeyBindingError::NonePublished)
         );
     }
 
@@ -392,7 +431,7 @@ mod tests {
         let doc = document(&[(&published.id, &published)]);
         let mut relative = published.clone();
         relative.id = "#key-0".into();
-        assert_eq!(check_keys_match_document(&doc, &[relative]), Ok(()));
+        assert_eq!(check_keys_match_document(&doc, &[relative]), Ok(vec![]));
     }
 
     /// The TSP hybrid key arrives as a raw seed; its published Multikey must
@@ -404,7 +443,7 @@ mod tests {
         let published = Secret::from_mlkem768_x25519_seed(Some(&id), &[3u8; 32]).unwrap();
         let doc = document(&[(&id, &published)]);
         let same = Secret::from_mlkem768_x25519_seed(Some(&id), &[3u8; 32]).unwrap();
-        assert_eq!(check_keys_match_document(&doc, &[same]), Ok(()));
+        assert_eq!(check_keys_match_document(&doc, &[same]), Ok(vec![]));
         let other = Secret::from_mlkem768_x25519_seed(Some(&id), &[4u8; 32]).unwrap();
         assert_eq!(
             check_keys_match_document(&doc, &[other]),
