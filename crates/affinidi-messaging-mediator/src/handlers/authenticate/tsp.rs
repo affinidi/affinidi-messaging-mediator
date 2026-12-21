@@ -344,7 +344,7 @@ pub async fn tsp_authentication_response(
 
         // Resolve the VID → its Ed25519 signing key from the DID document.
         let resolver = DidVidResolver::new(state.did_resolver.clone());
-        let resolved = resolver.resolve_did(&body.vid).await.map_err(|e| {
+        let mut resolved = resolver.resolve_did(&body.vid).await.map_err(|e| {
             MediatorError::problem(
                 error_codes::AUTH_TSP_STATEMENT_INVALID,
                 &body.session_id,
@@ -377,6 +377,15 @@ pub async fn tsp_authentication_response(
             ),
             Form::Unbound => session.challenge.as_bytes().to_vec(),
         };
+        // A signature that does not verify under the cached key may be a key
+        // rotation the cache has not seen: re-resolve the VID once (bounded,
+        // see `crate::did_refresh`) and, if its document changed, verify again.
+        if signing::verify(&signed, &signature, &resolved.signing_key).is_err()
+            && crate::did_refresh::refresh_if_stale(&state.did_resolver, &body.vid).await
+            && let Ok(fresh) = resolver.resolve_did(&body.vid).await
+        {
+            resolved = fresh;
+        }
         signing::verify(&signed, &signature, &resolved.signing_key).map_err(|_| {
             MediatorError::problem(
                 error_codes::MESSAGE_UNPACK_FAILED,

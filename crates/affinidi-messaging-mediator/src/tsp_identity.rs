@@ -209,7 +209,29 @@ mod tsp_paths {
         /// Otherwise: the scheme the signature names, the sender's key of that
         /// scheme, then every active key hybrid-first, and under `pq` neither an
         /// Ed25519 signature nor a classical or unencrypted message.
+        ///
+        /// A signature that does not verify under the sender's cached keys may
+        /// be a key rotation the cache has not seen: the sender's DID is
+        /// re-resolved once (bounded, see `crate::did_refresh`) and, if its
+        /// document changed, the message opened again.
         pub async fn open(
+            &self,
+            did_resolver: &DIDCacheClient,
+            raw: &[u8],
+            sender_did: &str,
+        ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
+            match self.open_once(did_resolver, raw, sender_did).await {
+                Err(TspPathError::Crypto(TspError::Verification(e)))
+                    if crate::did_refresh::refresh_if_stale(did_resolver, sender_did).await =>
+                {
+                    tracing::debug!("TSP sender signature did not verify ({e}); retrying");
+                    self.open_once(did_resolver, raw, sender_did).await
+                }
+                other => other,
+            }
+        }
+
+        async fn open_once(
             &self,
             did_resolver: &DIDCacheClient,
             raw: &[u8],
