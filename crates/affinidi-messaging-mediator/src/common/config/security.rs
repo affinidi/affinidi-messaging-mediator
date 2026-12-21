@@ -45,9 +45,31 @@ pub(crate) struct OperatingSecret {
 }
 
 impl OperatingSecret {
+    /// One entry of a VTA `DidSecretsBundle`. Boot and the periodic refresh
+    /// both go through this, so a key the boot path loads is one the refresh
+    /// loads too.
+    ///
+    /// The TSP MLKEM768-X25519 key is a raw seed, chosen by its key type
+    /// (vta-sdk 0.112): it carries no multicodec, so it cannot go through
+    /// `Secret::from_multibase`. The SDK returns it by value; it goes straight
+    /// into a `Zeroizing`, and the array it was returned in is wiped.
+    #[cfg(feature = "vta")]
+    pub(crate) fn from_vta_entry(
+        entry: &vta_sdk::did_secrets::SecretEntry,
+    ) -> Result<Self, String> {
+        let mut returned = entry.mlkem768_x25519_seed()?;
+        let seed = returned.as_ref().map(|s| zeroize::Zeroizing::new(*s));
+        zeroize::Zeroize::zeroize(&mut returned);
+        Ok(Self {
+            key_id: entry.key_id.clone(),
+            private_key_multibase: entry.private_key_multibase.clone(),
+            mlkem768_x25519_seed: seed,
+        })
+    }
+
     /// The resolver secret for this key. `Ok(None)` for a TSP hybrid key in a
     /// build without `post-quantum`, which cannot use it.
-    fn to_secret(&self) -> Result<Option<Secret>, String> {
+    pub(crate) fn to_secret(&self) -> Result<Option<Secret>, String> {
         if let Some(seed) = &self.mlkem768_x25519_seed {
             #[cfg(feature = "post-quantum")]
             return Secret::from_mlkem768_x25519_seed(Some(&self.key_id), seed.as_slice())
