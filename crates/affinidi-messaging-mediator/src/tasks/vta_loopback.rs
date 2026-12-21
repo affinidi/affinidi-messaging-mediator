@@ -621,8 +621,13 @@ impl<M: Mailbox> Loopback<'_, M> {
             if !fresh {
                 return Pick::NotOurs;
             }
-            let Ok((msg, meta)) =
-                crate::didcomm_compat::unpack(&body, self.did_resolver, secrets).await
+            // The VTA is trusted: a key of its own that the cached document
+            // lacks is re-resolved. No other sender's DID is.
+            let Ok((msg, meta)) = crate::did_refresh::with_refresh(
+                vta_did,
+                crate::didcomm_compat::unpack(&body, self.did_resolver, secrets),
+            )
+            .await
             else {
                 return Pick::NotOurs;
             };

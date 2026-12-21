@@ -1856,9 +1856,21 @@ mod tests {
         assert_eq!(pack_meta.from_kid.as_deref(), Some(new_kid.as_str()));
         let sender_calls = web.calls() - calls_before;
 
-        let (out, meta) = unpack(&packed, &mediator_resolver, &med_secrets)
-            .await
-            .expect("the first unpack after a rotation must succeed");
+        // Outside a scope that opts in for the sender, nothing is re-resolved
+        // (fail closed): the cached document lacks the new key.
+        assert!(
+            unpack(&packed, &mediator_resolver, &med_secrets)
+                .await
+                .is_err()
+        );
+        assert_eq!(web.calls() - calls_before - sender_calls, 0);
+
+        let (out, meta) = crate::did_refresh::with_refresh(
+            sender,
+            unpack(&packed, &mediator_resolver, &med_secrets),
+        )
+        .await
+        .expect("the first unpack after a rotation must succeed");
         assert!(meta.authenticated);
         assert_eq!(meta.encrypted_from_kid.as_deref(), Some(new_kid.as_str()));
         assert_eq!(out.from.as_deref(), Some(sender));
@@ -1909,9 +1921,12 @@ mod tests {
 
         let before = web.calls();
         assert!(
-            unpack(&tampered, &mediator_resolver, &med_secrets)
-                .await
-                .is_err(),
+            crate::did_refresh::with_refresh(
+                sender,
+                unpack(&tampered, &mediator_resolver, &med_secrets),
+            )
+            .await
+            .is_err(),
             "a corrupted tag must not decrypt"
         );
         assert_eq!(
