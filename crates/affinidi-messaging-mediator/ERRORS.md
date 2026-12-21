@@ -67,7 +67,7 @@ returned; they are kept so a number is never reused.
 | 29 | 400 | `e.p.authentication.response.from`<br>`e.p.authentication.challenge.invalid_did`<br>`e.p.authentication.tsp.invalid_vid` | No | The DID (or TSP VID) to authenticate is missing or not a valid DID |
 | 30 | 400 | `e.p.message.type.incorrect` | No | DIDComm message type is missing or incorrect |
 | 31 | 400 | `e.p.message.expired` | No | DIDComm message has expired |
-| 32 | 403 | `e.p.message.unpack`<br>`e.p.authentication.tsp.signature.invalid` | No | The message couldn't be unpacked or its signature didn't verify (TSP authentication: 401) |
+| 32 | 403 | `e.p.message.unpack`<br>`e.p.authentication.tsp.signature.invalid` | No | The message couldn't be unpacked or its signature didn't verify (TSP authentication: 401, also when the VID can't be resolved) |
 | 33 | 400 | `e.p.authentication.session.mismatch` | No | DIDs do not match throughout the authentication process (401 on TSP authentication) |
 | 34 | 400 | `e.p.authentication.session.invalid`<br>`e.p.authentication.session.state` | No | Authentication session is invalid or in the wrong state (restart authentication; 401 where the session is unknown) |
 | 35 | 500 | `e.p.authentication.session.access_token` | No | Couldn't create a JWT access token |
@@ -138,7 +138,7 @@ returned; they are kept so a number is never reused.
 | 100 | 413 | `e.m.message.size.exceeded` | No | The message is larger than the mediator accepts (was 37) |
 | 101 | 400 | `e.p.protocol.unsupported`<br>`e.p.message.tsp.unsupported`<br>`e.m.message.didcomm_v1.unsupported` | No | The message's protocol or type is not one the mediator serves (was 37) |
 | 102 | 400 | `e.m.message.didcomm_v1.malformed`<br>`e.m.message.didcomm_v1.unpack`<br>`e.m.message.didcomm_v1.payload`<br>`e.m.message.didcomm_v1.unexpected`<br>`e.m.message.didcomm_v1.not_forward`<br>`e.m.message.didcomm_v1.destination`<br>`e.m.message.didcomm_v1.keylist`<br>`e.m.message.didcomm_v1.messages_received`<br>`e.m.message.didcomm_v1.anonymous_request` | No | A DIDComm v1 message the mediator can't act on: unreadable, not a forward where one is required, or a malformed coordinate-mediation or pickup request (was 37) |
-| 103 | 400 | `e.p.authentication.tsp.resolve`<br>`e.p.authentication.tsp.signature.encoding`<br>`e.p.authentication.tsp.signature.length` | No | TSP authentication: the VID couldn't be resolved, or the signature is not valid base64url Ed25519 (was 28) |
+| 103 | 400 | `e.p.authentication.tsp.signature.encoding`<br>`e.p.authentication.tsp.signature.length` | No | TSP authentication: the signature is not valid base64url Ed25519 (was 28). A VID that can't be resolved is refused as `e.p.authentication.tsp.signature.invalid` (32, 401) |
 | 104 | 400 | `e.p.authentication.session.refresh_token.expired` | No | The JWT refresh token has expired; authenticate again (was 38) |
 | 105 | 401 | `e.p.authentication.session.refresh_token.reuse` | No | A refresh token was used twice; the session is revoked (was 38) |
 | 106 | 401 | `e.p.authorization.authentication_required` | No | An anonymous session may send nothing but a DIDComm v1 forward (was 44) |

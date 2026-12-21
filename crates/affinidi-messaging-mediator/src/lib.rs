@@ -117,6 +117,8 @@ pub mod common;
 /// `security.did_privacy_mode`: hashes or DIDs, and changing between them.
 #[doc(hidden)]
 pub mod did_privacy;
+/// Re-resolving a sender DID whose cached document lacks the key it names.
+pub(crate) mod did_refresh;
 #[cfg(feature = "didcomm")]
 #[doc(hidden)]
 pub mod didcomm_compat;
