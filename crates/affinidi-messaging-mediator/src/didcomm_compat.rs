@@ -870,13 +870,24 @@ async fn resolve_authentication_vm(
     prefer_kid: Option<&str>,
     did_resolver: &DIDCacheClient,
 ) -> Option<VerificationMethod> {
-    let doc = did_resolver.resolve(did).await.ok()?;
-    let auth = doc.doc.find_authentication(None);
+    // A signer key the cached document lacks may be a rotation the cache has
+    // not seen yet: `resolve_for_kid` re-resolves once (bounded) before the
+    // fallback below picks another key.
+    let doc = match prefer_kid {
+        Some(kid) => {
+            crate::did_refresh::resolve_for_kid(did_resolver, did, kid, |doc| {
+                doc.find_authentication(None).contains(&kid)
+            })
+            .await?
+        }
+        None => did_resolver.resolve(did).await.ok()?.doc,
+    };
+    let auth = doc.find_authentication(None);
     let kid = prefer_kid
         .filter(|k| auth.iter().any(|a| a == k))
         .map(|k| k.to_string())
         .or_else(|| auth.first().map(|k| k.to_string()))?;
-    doc.doc.get_verification_method(&kid).cloned()
+    doc.get_verification_method(&kid).cloned()
 }
 
 /// A verification method's Ed25519 public key as raw 32 bytes.
@@ -973,8 +984,27 @@ async fn resolve_did_key_agreement_by_skid(
     if did.is_empty() || fragment.is_empty() {
         return None;
     }
-    let doc = did_resolver.resolve(did).await.ok()?;
-    resolve_public_key(&doc.doc, skid)
+    // A rotated key-agreement key the cached document lacks is re-resolved
+    // once (bounded), not refused until the cache entry expires.
+    let doc = crate::did_refresh::resolve_for_kid(did_resolver, did, skid, |doc| {
+        lists_key_agreement(doc, skid)
+    })
+    .await?;
+    resolve_public_key(&doc, skid)
+}
+
+/// Whether `kid` (absolute, or as a `#fragment` relative to the document)
+/// names one of the document's `keyAgreement` entries.
+fn lists_key_agreement(doc: &affinidi_did_common::Document, kid: &str) -> bool {
+    let relative = kid.find('#').map(|pos| &kid[pos..]);
+    doc.key_agreement.iter().any(|ka| {
+        let id = match ka {
+            VerificationRelationship::VerificationMethod(vm) => vm.id.as_str(),
+            VerificationRelationship::Reference(id) => id.as_str(),
+            _ => return false,
+        };
+        id == kid || Some(id) == relative
+    })
 }
 
 /// The public key of the `keyAgreement` entry `kid` names, embedded or by
@@ -1757,6 +1787,137 @@ mod tests {
         assert!(
             err.contains("no secret held"),
             "error must explain why the advertised key was unusable: {err}"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Regression: a sender that rotated its key-agreement key after the
+    // mediator cached its DID document was refused ("authcrypt requires the
+    // public key of sender ...") until `[did_resolver] cache_ttl` expired.
+    // ---------------------------------------------------------------------
+
+    /// A mediator and a sender, both `did:web` served by `web`, the sender
+    /// publishing its old key-agreement key. Returns the mediator's secrets,
+    /// the sender's old and new key-agreement secrets, and the new kid.
+    async fn rotated_sender_setup(
+        web: &crate::did_refresh::tests::SwappableWeb,
+        mediator: &str,
+        sender: &str,
+    ) -> (SimpleSecretsResolver, Secret, Secret, String) {
+        let med_kid = format!("{mediator}#key-x");
+        let med = Secret::generate_x25519(Some(&med_kid), None).unwrap();
+        web.set(json!({
+            "id": mediator,
+            "verificationMethod": [ka_vm(&med_kid, mediator, &med)],
+            "keyAgreement": [med_kid],
+        }));
+        let old_kid = format!("{sender}#key-old");
+        let old = Secret::generate_x25519(Some(&old_kid), None).unwrap();
+        web.set(json!({
+            "id": sender,
+            "verificationMethod": [ka_vm(&old_kid, sender, &old)],
+            "keyAgreement": [old_kid.clone()],
+        }));
+        let new_kid = format!("{sender}#key-new");
+        let new = Secret::generate_x25519(Some(&new_kid), None).unwrap();
+        (SimpleSecretsResolver::new(&[med]).await, old, new, new_kid)
+    }
+
+    #[tokio::test]
+    async fn unpack_authcrypt_from_sender_with_rotated_key_succeeds_first_time() {
+        let web = crate::did_refresh::tests::SwappableWeb::default();
+        let mediator = "did:web:mediator.rotation.example";
+        let sender = "did:web:sender.rotation.example";
+        let (med_secrets, _old, new, new_kid) = rotated_sender_setup(&web, mediator, sender).await;
+
+        // The mediator caches the sender's document before the rotation.
+        let mediator_resolver = web.client().await;
+        mediator_resolver.resolve(sender).await.unwrap();
+        let calls_before = web.calls();
+
+        // The sender rotates and authcrypts with the new key.
+        web.set(json!({
+            "id": sender,
+            "verificationMethod": [ka_vm(&new_kid, sender, &new)],
+            "keyAgreement": [new_kid.clone()],
+        }));
+        let sender_resolver = web.client().await;
+        let sender_secrets = SimpleSecretsResolver::new(&[new]).await;
+        let msg = status_message(sender, mediator, "rotated-sender");
+        let (packed, pack_meta) = pack_encrypted(
+            &msg,
+            mediator,
+            Some(sender),
+            &sender_resolver,
+            &sender_secrets,
+        )
+        .await
+        .expect("sender packs authcrypt with its new key");
+        assert_eq!(pack_meta.from_kid.as_deref(), Some(new_kid.as_str()));
+        let sender_calls = web.calls() - calls_before;
+
+        let (out, meta) = unpack(&packed, &mediator_resolver, &med_secrets)
+            .await
+            .expect("the first unpack after a rotation must succeed");
+        assert!(meta.authenticated);
+        assert_eq!(meta.encrypted_from_kid.as_deref(), Some(new_kid.as_str()));
+        assert_eq!(out.from.as_deref(), Some(sender));
+        assert_eq!(
+            web.calls() - calls_before - sender_calls,
+            1,
+            "the mediator re-resolves the sender exactly once"
+        );
+
+        // Now cached fresh: the next message needs no resolution.
+        let before = web.calls();
+        unpack(&packed, &mediator_resolver, &med_secrets)
+            .await
+            .expect("cached fresh document");
+        assert_eq!(web.calls(), before);
+    }
+
+    #[tokio::test]
+    async fn unpack_authcrypt_bad_tag_does_not_re_resolve() {
+        let web = crate::did_refresh::tests::SwappableWeb::default();
+        let mediator = "did:web:mediator.badtag.example";
+        let sender = "did:web:sender.badtag.example";
+        let (med_secrets, old, _new, _new_kid) = rotated_sender_setup(&web, mediator, sender).await;
+
+        // The mediator has the sender's (current) document cached.
+        let mediator_resolver = web.client().await;
+        mediator_resolver.resolve(sender).await.unwrap();
+
+        let sender_resolver = web.client().await;
+        let sender_secrets = SimpleSecretsResolver::new(&[old]).await;
+        let msg = status_message(sender, mediator, "bad-tag");
+        let (packed, _) = pack_encrypted(
+            &msg,
+            mediator,
+            Some(sender),
+            &sender_resolver,
+            &sender_secrets,
+        )
+        .await
+        .expect("sender packs authcrypt");
+
+        // Corrupt the tag: the key is present, the envelope is not authentic.
+        let mut jwe: serde_json::Value = serde_json::from_str(&packed).unwrap();
+        let tag = jwe["tag"].as_str().unwrap().to_string();
+        let first = if tag.starts_with('A') { "B" } else { "A" };
+        jwe["tag"] = json!(format!("{first}{}", &tag[1..]));
+        let tampered = jwe.to_string();
+
+        let before = web.calls();
+        assert!(
+            unpack(&tampered, &mediator_resolver, &med_secrets)
+                .await
+                .is_err(),
+            "a corrupted tag must not decrypt"
+        );
+        assert_eq!(
+            web.calls(),
+            before,
+            "a bad tag never triggers re-resolution"
         );
     }
 

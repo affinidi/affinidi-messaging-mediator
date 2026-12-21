@@ -504,10 +504,10 @@ pub const PROTOCOL_UNSUPPORTED: u16 = 101;
 /// `e.m.message.didcomm_v1.anonymous_request`.
 pub const DIDCOMM_V1_MALFORMED: u16 = 102;
 
-/// TSP authentication: the VID couldn't be resolved, or the signature is not
-/// valid base64url Ed25519 (was 28). Problem code
-/// `e.p.authentication.tsp.resolve`,
-/// `e.p.authentication.tsp.signature.encoding`,
+/// TSP authentication: the signature is not valid base64url Ed25519 (was
+/// 28). A VID that couldn't be resolved is refused as a bad signature
+/// ([`MESSAGE_UNPACK_FAILED`], `e.p.authentication.tsp.signature.invalid`).
+/// Problem code `e.p.authentication.tsp.signature.encoding`,
 /// `e.p.authentication.tsp.signature.length`.
 pub const AUTH_TSP_STATEMENT_INVALID: u16 = 103;
 
