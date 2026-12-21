@@ -160,7 +160,7 @@ pub(crate) async fn handle_inbound_tsp(
     // unchanged when it holds no post-quantum key, otherwise every active key
     // hybrid-first, and under `pq` nothing classical or unencrypted.
     let (unpacked, opened) = identity
-        .open(&state.did_resolver, raw, &meta.sender)
+        .open_from_client(&state.did_resolver, raw, &meta.sender, &*state.database)
         .await
         .map_err(|e| match e {
             crate::tsp_identity::TspPathError::Resolve(e) => {

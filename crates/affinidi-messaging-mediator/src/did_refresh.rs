@@ -12,8 +12,15 @@
 //! - only a document that came from the cache, of a mutable method, is
 //!   refreshed (a fresh or immutable document cannot be stale);
 //! - at most one forced re-resolution per DID per [`REFRESH_COOLDOWN`];
-//! - the set of DIDs in their cool-down is capped ([`MAX_TRACKED_DIDS`]); when
-//!   it is full of live entries, nothing more is refreshed until one expires.
+//! - at most [`REFRESH_BURST`] forced re-resolutions at once and
+//!   [`REFRESH_PER_SEC`] a second after that, across **all** DIDs: however
+//!   many DIDs a sender names, the extra outbound fetches stay bounded. When
+//!   that budget is spent, a message or login is handled exactly as if this
+//!   module did not exist (the cached document is used);
+//! - the DIDs held in their cool-down are capped ([`MAX_TRACKED_DIDS`]); past
+//!   it the oldest are forgotten, so a full set never refuses a new DID;
+//! - a caller may turn re-resolution off for work it runs
+//!   ([`without_refresh`]), as a login does for a DID with no account here.
 //!
 //! A DIDComm envelope names its sender key (`skid`, or the JWS `kid`), so its
 //! refresh runs only when that key id is missing from the document, never on a
@@ -21,7 +28,7 @@
 //! key; see [`refresh_if_stale`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -29,6 +36,7 @@ use std::{
 #[cfg(feature = "didcomm")]
 use affinidi_did_common::Document;
 use affinidi_did_resolver_cache_sdk::{DIDCacheClient, ResolveResponse};
+use affinidi_messaging_mediator_common::{log_pseudonym::redact_did_in, store::MediatorStore};
 use tracing::{debug, info};
 
 /// The least time between two forced re-resolutions of the same DID.
@@ -37,48 +45,171 @@ pub(crate) const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 /// The most DIDs held in their cool-down at once.
 const MAX_TRACKED_DIDS: usize = 10_000;
 
+/// Forced re-resolutions allowed a second, across all DIDs, once the burst
+/// is spent.
+pub(crate) const REFRESH_PER_SEC: u32 = 10;
+
+/// Forced re-resolutions allowed at once, across all DIDs.
+pub(crate) const REFRESH_BURST: u32 = 20;
+
+/// What [`RefreshGuard::try_claim`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// Re-resolve the DID now.
+    Granted,
+    /// The DID was re-resolved within its cool-down.
+    CoolingDown,
+    /// The global budget of forced re-resolutions is spent for now.
+    BudgetSpent,
+}
+
+/// The guard's state, under one lock.
+struct GuardState {
+    /// When each DID in its cool-down was last refreshed.
+    last: HashMap<String, Instant>,
+    /// The claims in the order they were granted (so oldest first), for
+    /// pruning and eviction without scanning the map. An entry whose time no
+    /// longer matches `last` was superseded and is skipped.
+    order: VecDeque<(String, Instant)>,
+    /// Tokens left in the global budget.
+    tokens: f64,
+    /// When `tokens` was last topped up.
+    refilled: Instant,
+}
+
 /// Which DIDs were refreshed recently, so each is refreshed at most once per
-/// cool-down.
+/// cool-down, and how much of the global re-resolution budget is left.
 pub(crate) struct RefreshGuard {
     cooldown: Duration,
     max_tracked: usize,
-    last: Mutex<HashMap<String, Instant>>,
+    per_sec: f64,
+    burst: f64,
+    state: Mutex<GuardState>,
 }
 
 impl RefreshGuard {
-    pub(crate) fn new(cooldown: Duration, max_tracked: usize) -> Self {
+    pub(crate) fn new(cooldown: Duration, max_tracked: usize, per_sec: u32, burst: u32) -> Self {
         Self {
             cooldown,
-            max_tracked,
-            last: Mutex::new(HashMap::new()),
+            max_tracked: max_tracked.max(1),
+            per_sec: f64::from(per_sec),
+            burst: f64::from(burst),
+            state: Mutex::new(GuardState {
+                last: HashMap::new(),
+                order: VecDeque::new(),
+                tokens: f64::from(burst),
+                refilled: Instant::now(),
+            }),
         }
     }
 
-    /// Claim the right to refresh `did` now: `true` at most once per
-    /// cool-down for a DID.
-    pub(crate) fn try_claim(&self, did: &str) -> bool {
-        let now = Instant::now();
+    /// Claim the right to refresh `did` now: granted at most once per
+    /// cool-down for a DID, and only while the global budget lasts.
+    pub(crate) fn try_claim(&self, did: &str) -> Claim {
+        self.try_claim_at(did, Instant::now())
+    }
+
+    fn try_claim_at(&self, did: &str, now: Instant) -> Claim {
         // A poisoned lock only means another thread panicked mid-update; the
-        // map is still a valid map of timestamps.
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = last.get(did)
-            && now.duration_since(*at) < self.cooldown
-        {
-            return false;
+        // state is still valid.
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *st;
+
+        // Forget expired claims, oldest first: each claim is pushed once and
+        // popped once, so this is amortised O(1) a call.
+        while let Some((front, at)) = st.order.front() {
+            if now.saturating_duration_since(*at) < self.cooldown {
+                break;
+            }
+            if st.last.get(front) == Some(at) {
+                st.last.remove(front);
+            }
+            st.order.pop_front();
         }
-        if last.len() >= self.max_tracked && !last.contains_key(did) {
-            last.retain(|_, at| now.duration_since(*at) < self.cooldown);
-            if last.len() >= self.max_tracked {
-                return false;
+
+        if let Some(at) = st.last.get(did)
+            && now.saturating_duration_since(*at) < self.cooldown
+        {
+            return Claim::CoolingDown;
+        }
+
+        let elapsed = now.saturating_duration_since(st.refilled).as_secs_f64();
+        st.tokens = (st.tokens + elapsed * self.per_sec).min(self.burst);
+        st.refilled = now;
+        if st.tokens < 1.0 {
+            return Claim::BudgetSpent;
+        }
+        st.tokens -= 1.0;
+
+        st.last.insert(did.to_string(), now);
+        st.order.push_back((did.to_string(), now));
+        // Full of live claims: forget the oldest rather than refuse this one.
+        // The global budget, not this set, bounds the fetches.
+        while st.order.len() > self.max_tracked {
+            if let Some((old, at)) = st.order.pop_front()
+                && st.last.get(&old) == Some(&at)
+            {
+                st.last.remove(&old);
             }
         }
-        last.insert(did.to_string(), now);
-        true
+        Claim::Granted
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.state.lock().unwrap().last.len()
     }
 }
 
-static GUARD: LazyLock<RefreshGuard> =
-    LazyLock::new(|| RefreshGuard::new(REFRESH_COOLDOWN, MAX_TRACKED_DIDS));
+static GUARD: LazyLock<RefreshGuard> = LazyLock::new(|| {
+    RefreshGuard::new(
+        REFRESH_COOLDOWN,
+        MAX_TRACKED_DIDS,
+        REFRESH_PER_SEC,
+        REFRESH_BURST,
+    )
+});
+
+tokio::task_local! {
+    /// Set (to `false`) while a caller's work must not force a re-resolution.
+    static REFRESH_ALLOWED: bool;
+}
+
+/// Run `work` with forced re-resolution turned off: every DID it resolves is
+/// read from the cache as before this module existed. A login uses this for
+/// a sender with no account here, so an unauthenticated caller cannot make
+/// the mediator fetch a DID of its choosing a second time.
+#[cfg(any(feature = "didcomm", test))]
+pub(crate) async fn without_refresh<F: std::future::Future>(work: F) -> F::Output {
+    REFRESH_ALLOWED.scope(false, work).await
+}
+
+/// Whether the current task may force a re-resolution.
+fn refresh_allowed() -> bool {
+    REFRESH_ALLOWED.try_with(|allowed| *allowed).unwrap_or(true)
+}
+
+/// Whether `did` has an account on this mediator: the gate for re-resolving
+/// on an unauthenticated path, so a caller naming a DID of its choosing
+/// cannot make the mediator fetch it twice. A lookup that fails counts as no
+/// account (re-resolution is an optimisation, never worth a fetch on doubt).
+pub(crate) async fn has_account(store: &dyn MediatorStore, did: &str) -> bool {
+    match store
+        .account_exists(&affinidi_messaging_mediator_common::did_identity::did_hash(
+            did,
+        ))
+        .await
+    {
+        Ok(exists) => exists,
+        Err(e) => {
+            debug!(
+                did = %crate::log_events::did_log(did),
+                "account lookup failed ({e}); not re-resolving the DID"
+            );
+            false
+        }
+    }
+}
 
 /// Whether `response` could be stale: it came from the cache and the method's
 /// documents can change.
@@ -86,20 +217,35 @@ fn may_be_stale(response: &ResolveResponse) -> bool {
     response.cache_hit && response.method.is_mutable()
 }
 
-/// Evict `did` from the cache and resolve it again, if its cool-down allows.
+/// Evict `did` from the cache and resolve it again, if its cool-down and the
+/// global budget allow.
 async fn force_refresh(
     resolver: &DIDCacheClient,
     did: &str,
     guard: &RefreshGuard,
     reason: &str,
 ) -> Option<ResolveResponse> {
-    if !guard.try_claim(did) {
-        debug!(
-            did = %crate::log_events::did_log(did),
-            "{reason}; not re-resolving: refreshed within the last {}s",
-            guard.cooldown.as_secs()
-        );
+    if !refresh_allowed() {
         return None;
+    }
+    match guard.try_claim(did) {
+        Claim::Granted => {}
+        Claim::CoolingDown => {
+            debug!(
+                did = %crate::log_events::did_log(did),
+                "{reason}; not re-resolving: refreshed within the last {}s",
+                guard.cooldown.as_secs()
+            );
+            return None;
+        }
+        Claim::BudgetSpent => {
+            debug!(
+                did = %crate::log_events::did_log(did),
+                "{reason}; not re-resolving: the budget of forced re-resolutions is spent \
+                 ({REFRESH_BURST} at once, {REFRESH_PER_SEC}/s)"
+            );
+            return None;
+        }
     }
     info!(
         did = %crate::log_events::did_log(did),
@@ -111,7 +257,8 @@ async fn force_refresh(
         Err(e) => {
             info!(
                 did = %crate::log_events::did_log(did),
-                "re-resolving the DID failed: {e}"
+                "re-resolving the DID failed: {}",
+                redact_did_in(&e.to_string(), did)
             );
             None
         }
@@ -167,6 +314,9 @@ pub(crate) async fn refresh_if_stale(resolver: &DIDCacheClient, did: &str) -> bo
 
 #[cfg(feature = "tsp")]
 async fn refresh_if_stale_with(resolver: &DIDCacheClient, did: &str, guard: &RefreshGuard) -> bool {
+    if !refresh_allowed() {
+        return false;
+    }
     let Ok(cached) = resolver.resolve(did).await else {
         return false;
     };
@@ -262,25 +412,113 @@ pub(crate) mod tests {
 
     #[test]
     fn guard_allows_one_refresh_per_did_per_cooldown() {
-        let guard = RefreshGuard::new(Duration::from_secs(60), 2);
-        assert!(guard.try_claim("did:web:a"));
-        assert!(
-            !guard.try_claim("did:web:a"),
+        let guard = RefreshGuard::new(Duration::from_secs(60), 16, 10, 20);
+        assert_eq!(guard.try_claim("did:web:a"), Claim::Granted);
+        assert_eq!(
+            guard.try_claim("did:web:a"),
+            Claim::CoolingDown,
             "second claim inside the window"
         );
-        assert!(guard.try_claim("did:web:b"), "other DIDs are independent");
-        assert!(
-            !guard.try_claim("did:web:c"),
-            "a full set of live entries refuses a new DID"
+        assert_eq!(
+            guard.try_claim("did:web:b"),
+            Claim::Granted,
+            "other DIDs are independent"
         );
 
-        let expired = RefreshGuard::new(Duration::ZERO, 1);
-        assert!(expired.try_claim("did:web:a"));
-        assert!(
+        let expired = RefreshGuard::new(Duration::ZERO, 1, 10, 20);
+        assert_eq!(expired.try_claim("did:web:a"), Claim::Granted);
+        assert_eq!(
             expired.try_claim("did:web:a"),
+            Claim::Granted,
             "claimable again once expired"
         );
-        assert!(expired.try_claim("did:web:b"), "expired entries are pruned");
+        assert_eq!(expired.try_claim("did:web:b"), Claim::Granted);
+        assert!(expired.tracked() <= 1, "expired entries are pruned");
+    }
+
+    #[test]
+    fn full_set_of_live_claims_does_not_block_a_new_did() {
+        let guard = RefreshGuard::new(Duration::from_secs(60), 2, 1000, 1000);
+        assert_eq!(guard.try_claim("did:web:a"), Claim::Granted);
+        assert_eq!(guard.try_claim("did:web:b"), Claim::Granted);
+        assert_eq!(
+            guard.try_claim("did:web:c"),
+            Claim::Granted,
+            "a full set of live entries never refuses a new DID"
+        );
+        assert_eq!(guard.tracked(), 2, "the oldest entry is forgotten");
+        assert_eq!(guard.try_claim("did:web:c"), Claim::CoolingDown);
+        assert_eq!(guard.try_claim("did:web:b"), Claim::CoolingDown);
+    }
+
+    #[test]
+    fn global_budget_caps_forced_re_resolutions() {
+        let guard = RefreshGuard::new(Duration::from_secs(60), 10_000, 10, 20);
+        let start = Instant::now();
+        let granted = (0..100)
+            .filter(|i| guard.try_claim_at(&format!("did:web:{i}"), start) == Claim::Granted)
+            .count();
+        assert_eq!(granted, 20, "the burst, however many DIDs are named");
+        assert_eq!(
+            guard.try_claim_at("did:web:another", start),
+            Claim::BudgetSpent
+        );
+        // A refused claim leaves the DID free to claim once the budget refills.
+        let later = start + Duration::from_millis(500);
+        let granted = (100..200)
+            .filter(|i| guard.try_claim_at(&format!("did:web:{i}"), later) == Claim::Granted)
+            .count();
+        assert_eq!(granted, 5, "refilled at 10 a second");
+        assert_eq!(
+            guard.try_claim_at("did:web:another", later + Duration::from_secs(1)),
+            Claim::Granted
+        );
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn spent_budget_falls_back_to_the_cached_document() {
+        let did = "did:web:budget.example";
+        let web = SwappableWeb::default();
+        web.set(doc_with(did, &["old"]));
+        let client = web.client().await;
+        let guard = RefreshGuard::new(Duration::from_secs(60), 16, 0, 0);
+
+        client.resolve(did).await.unwrap();
+        web.set(doc_with(did, &["new"]));
+        let new_kid = format!("{did}#new");
+        let doc = resolve_for_kid_with(&client, did, &new_kid, names(&new_kid), &guard)
+            .await
+            .unwrap();
+        assert!(
+            doc.get_verification_method(&new_kid).is_none(),
+            "the cached document, as before re-resolution existed"
+        );
+        assert_eq!(web.calls(), 1, "no forced re-resolution");
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn without_refresh_never_re_resolves() {
+        let did = "did:web:unknown-sender.example";
+        let web = SwappableWeb::default();
+        web.set(doc_with(did, &["old"]));
+        let client = web.client().await;
+        let guard = RefreshGuard::new(Duration::from_secs(60), 16, 10, 20);
+
+        client.resolve(did).await.unwrap();
+        let kid = format!("{did}#missing");
+        without_refresh(resolve_for_kid_with(
+            &client,
+            did,
+            &kid,
+            names(&kid),
+            &guard,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(web.calls(), 1);
+        assert_eq!(guard.tracked(), 0, "no claim taken");
     }
 
     #[cfg(feature = "didcomm")]
@@ -290,7 +528,7 @@ pub(crate) mod tests {
         let web = SwappableWeb::default();
         web.set(doc_with(did, &["old"]));
         let client = web.client().await;
-        let guard = RefreshGuard::new(Duration::from_secs(60), 16);
+        let guard = RefreshGuard::new(Duration::from_secs(60), 16, 10, 20);
 
         // Cache the old document, then rotate.
         client.resolve(did).await.unwrap();
@@ -319,7 +557,7 @@ pub(crate) mod tests {
         let web = SwappableWeb::default();
         web.set(doc_with(did, &["k"]));
         let client = web.client().await;
-        let guard = RefreshGuard::new(Duration::from_secs(60), 16);
+        let guard = RefreshGuard::new(Duration::from_secs(60), 16, 10, 20);
 
         client.resolve(did).await.unwrap();
         let kid = format!("{did}#k");
@@ -336,7 +574,7 @@ pub(crate) mod tests {
         let web = SwappableWeb::default();
         web.set(doc_with(did, &["k"]));
         let client = web.client().await;
-        let guard = RefreshGuard::new(Duration::from_secs(60), 16);
+        let guard = RefreshGuard::new(Duration::from_secs(60), 16, 10, 20);
 
         // Not cached yet: the first resolution is already fresh.
         let kid = format!("{did}#missing");
@@ -353,10 +591,15 @@ pub(crate) mod tests {
         let web = SwappableWeb::default();
         web.set(doc_with(did, &["old"]));
         let client = web.client().await;
-        let guard = RefreshGuard::new(Duration::from_secs(60), 16);
+        let guard = RefreshGuard::new(Duration::from_secs(60), 16, 10, 20);
 
         client.resolve(did).await.unwrap();
         web.set(doc_with(did, &["new"]));
+        assert!(
+            !without_refresh(refresh_if_stale_with(&client, did, &guard)).await,
+            "turned off for the caller: no re-resolution"
+        );
+        assert_eq!(web.calls(), 1);
         assert!(refresh_if_stale_with(&client, did, &guard).await);
         assert_eq!(web.calls(), 2);
         assert!(!refresh_if_stale_with(&client, did, &guard).await);
