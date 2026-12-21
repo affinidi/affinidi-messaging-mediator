@@ -6,6 +6,11 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
+## 0.70.1 (2026-12-21)
+
+- fix(mediator): make forced DID re-resolution opt-in and gate it on the DID it fetches (#465)
+- fix(mediator): re-resolve a sender DID whose cached document lacks the key it names (#462)
+
 ## 0.70.0 (2026-12-21)
 
 ### Changed — affinidi-messaging-sdk 0.59, affinidi-tsp 0.7.5, affinidi-tdk 0.61
