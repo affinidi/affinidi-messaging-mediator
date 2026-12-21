@@ -85,7 +85,6 @@ memory-backend = []
 ## together (`--features didcomm,tsp`), which is the dual-protocol deployment.
 didcomm = [
   "dep:affinidi-messaging-didcomm",
-  "dep:affinidi-encoding",
   "dep:affinidi-crypto",
   "dep:trust-tasks-rs",
   "dep:trust-tasks-proof",
@@ -199,8 +198,9 @@ affinidi-time.workspace = true
 affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
 ## Optional: Trust Spanning Protocol (activated by `tsp` feature)
 affinidi-tsp = { workspace = true, optional = true }
-## Multibase/multicodec encoding helpers (needed by didcomm for key encoding)
-affinidi-encoding = { version = "0.2.5", optional = true }
+## Multibase/multicodec encoding helpers: didcomm key encoding, and the check
+## that operating keys match the mediator's DID document (`key_binding`).
+affinidi-encoding = "0.2.5"
 ## Shared types: DatabaseHandler, errors, config structs, secret storage.
 ## Backend features are enabled below via the mediator's own cargo features
 ## so operators only compile the backends their deployment needs.

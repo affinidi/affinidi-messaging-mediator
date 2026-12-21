@@ -230,8 +230,9 @@ pub struct ConfigRaw {
     /// `"true"` writes logs as JSON.
     pub log_json: String,
     /// The mediator's own DID, as `did://<did>` or
-    /// `aws_parameter_store://<name>[?region=<region>]`. Ignored when VTA
-    /// integration supplies the DID.
+    /// `aws_parameter_store://<name>[?region=<region>]`. When VTA integration
+    /// supplies the DID, a non-empty value pins it: a VTA bundle for any
+    /// other DID is refused.
     pub mediator_did: String,
     /// `[server]`.
     pub server: ServerConfig,

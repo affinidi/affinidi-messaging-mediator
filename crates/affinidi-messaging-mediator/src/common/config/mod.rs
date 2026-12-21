@@ -1,4 +1,6 @@
 pub mod helpers;
+/// The check that operating keys from the VTA are this mediator's own keys.
+pub(crate) mod key_binding;
 /// The typed `[limits]` section, [`LimitsConfig`], and its `[limits.mux]`
 /// part, [`MuxConfig`].
 pub mod limits;
@@ -1130,6 +1132,64 @@ impl ValidatedConfig {
             read_did_config(&raw.mediator_did, &aws_config, "mediator_did").await?
         };
 
+        // Our own DID document, when we host it ourselves.
+        let self_hosted_did = match &raw.server.did_web_self_hosted {
+            Some(path) => Some(split_self_hosted_did_source(
+                read_document(path, &aws_config).await?,
+                &mediator_did,
+            )?),
+            None => None,
+        };
+
+        // The resolver for config validation. Our own self-hosted document is
+        // preloaded, so resolving our DID never goes over the network (a
+        // mediator that serves its own DID cannot fetch it before it listens).
+        let mut did_resolver = DIDCacheClient::new(self.did_resolver_config.clone())
+            .await
+            .map_err(|err| {
+                MediatorError::DIDError(
+                    error_codes::CONFIG_ERROR,
+                    "NA".into(),
+                    "NA".into(),
+                    format!("Couldn't start DID Resolver: {err}"),
+                )
+            })?;
+        if let Some((_, _, doc)) = &self_hosted_did {
+            preload_self_did(&mut did_resolver, &mediator_did, doc).await;
+        }
+
+        // ── What the VTA's keys are checked against ──────────────────────
+        //
+        // In VTA mode the mediator's DID comes from the bundle, so the bundle
+        // is pinned to `mediator_did` from mediator.toml when that is set, and
+        // its keys are checked against the DID document the mediator publishes.
+        let pinned_did = match &authority_did {
+            Some(_) if !raw.mediator_did.trim().is_empty() => {
+                Some(read_did_config(&raw.mediator_did, &aws_config, "mediator_did").await?)
+            }
+            _ => None,
+        };
+        let own_document: Option<Result<Document, String>> = match &authority_did {
+            Some(_) => Some(
+                did_resolver
+                    .resolve(&mediator_did)
+                    .await
+                    .map(|resolved| resolved.doc)
+                    .map_err(|e| e.to_string()),
+            ),
+            None => None,
+        };
+        let bundle_binding =
+            authority_did
+                .as_deref()
+                .zip(own_document.as_ref())
+                .map(|(bundle_did, document)| key_binding::BundleBinding {
+                    configured_did: pinned_did.as_deref(),
+                    bundle_did,
+                    document,
+                    backend: &mediator_secrets,
+                });
+
         let mut config = Config {
             log_level: self.log_level,
             log_json: self.log_json,
@@ -1166,7 +1226,7 @@ impl ValidatedConfig {
                     self.security,
                     secrets_resolver.clone(),
                     &mediator_secrets,
-                    operating_secrets.as_deref(),
+                    operating_secrets.as_deref().zip(bundle_binding.as_ref()),
                 )
                 .await?,
             processors: self.processors,
@@ -1207,20 +1267,14 @@ impl ValidatedConfig {
         config.mediator_did_hash =
             affinidi_messaging_mediator_common::did_identity::did_hash(&config.mediator_did);
 
-        // Initialise a mutable did document for later use on validation and resolver loading
-        let mut did_document: Option<Document> = None;
-
-        // Are we self-hosting our own did:web Document?
-        if let Some(path) = raw.server.did_web_self_hosted {
-            let document_json = read_document(&path, &aws_config).await?;
-
-            let (did_json, did_jsonl, parsed_document) =
-                split_self_hosted_did_source(document_json, &config.mediator_did)?;
+        // Are we self-hosting our own did:web Document? It was read and
+        // preloaded into the resolver above; stash the typed document on the
+        // config so the request-time server resolver can preload the same
+        // document without parsing it a second time.
+        if let Some((did_json, did_jsonl, parsed_document)) = self_hosted_did {
             config.mediator_did_doc = Some(did_json);
             config.mediator_did_log = did_jsonl;
-
-            // Store the parsed Document for later use
-            did_document = Some(parsed_document);
+            config.mediator_did_document = Some(parsed_document);
         }
 
         // Cross-field config invariants (incl. JWT access < refresh) are
@@ -1230,29 +1284,6 @@ impl ValidatedConfig {
         // Get Subscriber unique hostname
         if config.streaming_enabled {
             config.streaming_uuid = get_hostname(&raw.streaming.uuid)?;
-        }
-
-        // Fill out the forwarding protection for DIDs and associated service endpoints
-        // This protects against the mediator forwarding messages to itself.
-        let mut did_resolver = DIDCacheClient::new(config.did_resolver_config.clone())
-            .await
-            .map_err(|err| {
-                MediatorError::DIDError(
-                    error_codes::CONFIG_ERROR,
-                    "NA".into(),
-                    "NA".into(),
-                    format!("Couldn't start DID Resolver: {err}"),
-                )
-            })?;
-
-        // Load the Local DID Document if self hosted. Preload it into this
-        // (config-validation) resolver so forwarding-loop detection can
-        // resolve our own DID, and stash the typed document on the config so
-        // the request-time server resolver can preload the same document
-        // without parsing it a second time.
-        if let Some(mediator_doc) = did_document {
-            preload_self_did(&mut did_resolver, &config.mediator_did, &mediator_doc).await;
-            config.mediator_did_document = Some(mediator_doc);
         }
 
         // ── Guard: operating secrets must be able to decrypt our own traffic ──
