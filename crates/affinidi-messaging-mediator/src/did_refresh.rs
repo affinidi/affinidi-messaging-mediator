@@ -54,10 +54,11 @@
 //! The DID is evicted from the cache and resolved again (the cache client has
 //! no resolve that bypasses its cache). If that resolution fails, the document
 //! that was cached is put back, so the DID's current keys keep working rather
-//! than every later message paying for a fetch that fails. Putting it back
-//! restarts its cache lifetime, so it is done at most once per DID per
-//! [`RESTORE_WINDOW`]: a DID whose host keeps failing is not kept on a stale
-//! document indefinitely, it expires as it would have without this module.
+//! than every later message paying for a fetch that fails. It is put back for
+//! [`RESTORE_TTL`] only, not a fresh cache lifetime, and at most once per DID
+//! per [`RESTORE_WINDOW`]: a failed re-resolution never extends how long a
+//! possibly stale document is trusted by more than [`RESTORE_TTL`], and a DID
+//! whose host keeps failing is not kept on a stale document.
 //!
 //! A DIDComm envelope names its sender key (`skid`, or the JWS `kid`), so its
 //! refresh runs only when that key id is missing from the document, never on a
@@ -84,6 +85,11 @@ pub(crate) const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 /// The least time between two restores of the same DID's cached document
 /// after a failed re-resolution (see the module notes).
 pub(crate) const RESTORE_WINDOW: Duration = Duration::from_secs(3600);
+
+/// How long a document put back after a failed re-resolution stays cached
+/// (see the module notes). After this it is evicted and the DID resolved as
+/// usual.
+pub(crate) const RESTORE_TTL: Duration = Duration::from_secs(300);
 
 /// The most DIDs held in their cool-down (or restore window) at once.
 const MAX_TRACKED_DIDS: usize = 10_000;
@@ -170,6 +176,7 @@ struct GuardState {
 pub(crate) struct RefreshGuard {
     cooldown: Duration,
     restore_window: Duration,
+    restore_ttl: Duration,
     max_tracked: usize,
     per_sec: f64,
     burst: f64,
@@ -181,6 +188,7 @@ impl RefreshGuard {
         Self {
             cooldown,
             restore_window: RESTORE_WINDOW,
+            restore_ttl: RESTORE_TTL,
             max_tracked: max_tracked.max(1),
             per_sec: f64::from(per_sec),
             burst: f64::from(burst),
@@ -420,7 +428,7 @@ async fn force_refresh(
                 redact_did_in(&e.to_string(), did)
             );
             if let Some(doc) = restore {
-                restore_cached(resolver, did, doc).await;
+                restore_cached(resolver, did, doc, guard.restore_ttl).await;
             }
             None
         }
@@ -428,13 +436,26 @@ async fn force_refresh(
 }
 
 /// Put `doc` back in `resolver`'s cache as `did`'s document, under the key
-/// the cache client uses (the DID with any did:scid `src` locator removed).
-/// `add_did_document` would do this but takes the client mutably.
-async fn restore_cached(resolver: &DIDCacheClient, did: &str, doc: affinidi_did_common::Document) {
-    resolver
-        .get_cache()
-        .insert(DIDCacheClient::hash_did(&account_did(did)), doc)
-        .await;
+/// the cache client uses (the DID with any did:scid `src` locator removed),
+/// for `ttl` only. `add_did_document` would insert it but takes the client
+/// mutably, and either way the cache gives the entry a full cache lifetime:
+/// so it is evicted after `ttl`, unless the cache by then holds another
+/// document for the DID.
+async fn restore_cached(
+    resolver: &DIDCacheClient,
+    did: &str,
+    doc: affinidi_did_common::Document,
+    ttl: Duration,
+) {
+    let cache = resolver.get_cache();
+    let key = DIDCacheClient::hash_did(&account_did(did));
+    cache.insert(key, doc.clone()).await;
+    tokio::spawn(async move {
+        tokio::time::sleep(ttl).await;
+        if cache.get(&key).await.as_ref() == Some(&doc) {
+            cache.invalidate(&key).await;
+        }
+    });
 }
 
 /// Resolve `did` for the key `kid`, which `has_kid` looks for in a document.
@@ -791,7 +812,8 @@ pub(crate) mod tests {
         let web = SwappableWeb::default();
         web.set(doc_with(did, &["old"]));
         let client = web.client().await;
-        let guard = RefreshGuard::new(Duration::ZERO, 16, 10, 20);
+        let mut guard = RefreshGuard::new(Duration::ZERO, 16, 10, 20);
+        guard.restore_ttl = Duration::from_millis(200);
 
         client.resolve(did).await.unwrap();
         // The host stops answering.
@@ -815,6 +837,18 @@ pub(crate) mod tests {
         assert!(cached.doc.get_verification_method(&old).is_some());
         assert_eq!(web.calls(), 2);
 
+        // Put back for the restore lifetime only, not a fresh cache lifetime.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            client.resolve(did).await.is_err(),
+            "evicted once its restore lifetime is over"
+        );
+        assert_eq!(web.calls(), 3);
+        web.set(doc_with(did, &["old"]));
+        client.resolve(did).await.unwrap();
+        web.docs.lock().unwrap().clear();
+        assert_eq!(web.calls(), 4);
+
         // Restored at most once a window: a second failure leaves it evicted,
         // so a host that keeps failing does not keep a stale document alive.
         with_refresh(
@@ -823,7 +857,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(web.calls(), 3);
+        assert_eq!(web.calls(), 5);
         assert!(client.resolve(did).await.is_err(), "not restored twice");
     }
 

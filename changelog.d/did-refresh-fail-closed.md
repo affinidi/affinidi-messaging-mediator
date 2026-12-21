@@ -13,9 +13,14 @@
   inside the message (a nested signer, say) is not re-resolved. The VTA
   loopback re-resolves the VTA's DID only.
 - A re-resolution that fails no longer leaves the DID uncached: the document
-  that was cached is put back, so its current keys keep working, at most once
-  per DID an hour, so a DID whose host keeps failing still expires as it did
-  before re-resolution existed.
+  that was cached is put back for 5 minutes, not a fresh cache lifetime, so
+  its current keys keep working while a failed fetch never extends how long a
+  possibly stale document is trusted by more than that. It is put back at most
+  once per DID an hour, so a DID whose host keeps failing is not kept on a
+  stale document.
+- A DIDComm login whose message cannot be unpacked gets a generic "Failed to
+  unpack message" problem report; the reason (which could name a resolver or
+  key failure, so tell a caller whether a DID resolves) is logged only.
 - A sender naming an account that exists here, with a key id its DID does not
   publish, can still cause one re-resolution of that DID every 30 seconds,
   inside the global budget (20 at once, 10 a second).

@@ -59,8 +59,11 @@ pub(crate) async fn unpack_auth_message(
                 ProblemReportSorter::Error,
                 ProblemReportScope::Protocol,
                 "message.unpack",
-                "Failed to unpack message. Reason: {1}",
-                vec![e.to_string()],
+                // The reason stays in the server log: it can name a resolver
+                // or key failure, which would tell an unauthenticated caller
+                // whether a DID of its choosing resolves.
+                "Failed to unpack message",
+                vec![],
                 StatusCode::FORBIDDEN,
                 format!("Failed to unpack message. Reason: {e}"),
             ));

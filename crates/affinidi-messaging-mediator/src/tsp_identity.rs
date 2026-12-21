@@ -180,6 +180,17 @@ mod tsp_paths {
         }
     }
 
+    /// When [`MediatorTspIdentity::open_gated`] may re-resolve the sender's
+    /// DID. Named variants rather than an optional store, so no caller skips
+    /// the account check by leaving an argument out.
+    #[derive(Clone, Copy)]
+    enum RefreshGate<'a> {
+        /// A sender the caller already trusts (the mediator's own VTA).
+        TrustedSender,
+        /// Only a sender with an account in this store.
+        Account(&'a dyn MediatorStore),
+    }
+
     impl MediatorTspIdentity {
         /// The mediator's active decryption keys, in the order §10.3 tries
         /// them: the hybrid first, then X25519.
@@ -223,7 +234,8 @@ mod tsp_paths {
             raw: &[u8],
             sender_did: &str,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
-            self.open_gated(did_resolver, raw, sender_did, None).await
+            self.open_gated(did_resolver, raw, sender_did, RefreshGate::TrustedSender)
+                .await
         }
 
         /// [`Self::open`] for a message from a client: the sender's DID is
@@ -236,8 +248,13 @@ mod tsp_paths {
             sender_did: &str,
             accounts: &dyn MediatorStore,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
-            self.open_gated(did_resolver, raw, sender_did, Some(accounts))
-                .await
+            self.open_gated(
+                did_resolver,
+                raw,
+                sender_did,
+                RefreshGate::Account(accounts),
+            )
+            .await
         }
 
         async fn open_gated(
@@ -245,15 +262,17 @@ mod tsp_paths {
             did_resolver: &DIDCacheClient,
             raw: &[u8],
             sender_did: &str,
-            accounts: Option<&dyn MediatorStore>,
+            gate: RefreshGate<'_>,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
             match self.open_once(did_resolver, raw, sender_did).await {
                 Err(TspPathError::Crypto(TspError::Verification(e))) => {
                     // The gate is checked on the DID that is re-resolved, and
                     // the scope opened for that DID alone.
-                    let known = match accounts {
-                        Some(store) => crate::did_refresh::has_account(store, sender_did).await,
-                        None => true,
+                    let known = match gate {
+                        RefreshGate::TrustedSender => true,
+                        RefreshGate::Account(store) => {
+                            crate::did_refresh::has_account(store, sender_did).await
+                        }
                     };
                     if known
                         && crate::did_refresh::with_refresh(
