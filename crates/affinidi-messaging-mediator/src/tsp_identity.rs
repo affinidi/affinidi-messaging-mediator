@@ -180,6 +180,17 @@ mod tsp_paths {
         }
     }
 
+    /// When [`MediatorTspIdentity::open_gated`] may re-resolve the sender's
+    /// DID. Named variants rather than an optional store, so no caller skips
+    /// the account check by leaving an argument out.
+    #[derive(Clone, Copy)]
+    enum RefreshGate<'a> {
+        /// A sender the caller already trusts (the mediator's own VTA).
+        TrustedSender,
+        /// Only a sender with an account in this store.
+        Account(&'a dyn MediatorStore),
+    }
+
     impl MediatorTspIdentity {
         /// The mediator's active decryption keys, in the order §10.3 tries
         /// them: the hybrid first, then X25519.
@@ -223,7 +234,8 @@ mod tsp_paths {
             raw: &[u8],
             sender_did: &str,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
-            self.open_gated(did_resolver, raw, sender_did, None).await
+            self.open_gated(did_resolver, raw, sender_did, RefreshGate::TrustedSender)
+                .await
         }
 
         /// [`Self::open`] for a message from a client: the sender's DID is
@@ -236,8 +248,13 @@ mod tsp_paths {
             sender_did: &str,
             accounts: &dyn MediatorStore,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
-            self.open_gated(did_resolver, raw, sender_did, Some(accounts))
-                .await
+            self.open_gated(
+                did_resolver,
+                raw,
+                sender_did,
+                RefreshGate::Account(accounts),
+            )
+            .await
         }
 
         async fn open_gated(
@@ -245,15 +262,24 @@ mod tsp_paths {
             did_resolver: &DIDCacheClient,
             raw: &[u8],
             sender_did: &str,
-            accounts: Option<&dyn MediatorStore>,
+            gate: RefreshGate<'_>,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
             match self.open_once(did_resolver, raw, sender_did).await {
                 Err(TspPathError::Crypto(TspError::Verification(e))) => {
-                    let known = match accounts {
-                        Some(store) => crate::did_refresh::has_account(store, sender_did).await,
-                        None => true,
+                    // The gate is checked on the DID that is re-resolved, and
+                    // the scope opened for that DID alone.
+                    let known = match gate {
+                        RefreshGate::TrustedSender => true,
+                        RefreshGate::Account(store) => {
+                            crate::did_refresh::has_account(store, sender_did).await
+                        }
                     };
-                    if known && crate::did_refresh::refresh_if_stale(did_resolver, sender_did).await
+                    if known
+                        && crate::did_refresh::with_refresh(
+                            sender_did,
+                            crate::did_refresh::refresh_if_stale(did_resolver, sender_did),
+                        )
+                        .await
                     {
                         tracing::debug!("TSP sender signature did not verify ({e}); retrying");
                         self.open_once(did_resolver, raw, sender_did).await
@@ -738,6 +764,65 @@ mod pq_tests {
         .expect("the peer opens it with its hybrid key");
         assert_eq!(msg.payload, b"hi");
         assert_eq!(opened, OpenedWith::MlKem768X25519 { index: 0 });
+    }
+
+    /// Inbound TSP from a client: a sender whose key rotated after the
+    /// mediator cached its document is re-resolved only when that sender (the
+    /// DID re-resolved) has an account here.
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn a_client_s_rotated_key_is_re_resolved_only_for_an_account() {
+        use crate::did_refresh::tests::SwappableWeb;
+        use affinidi_messaging_mediator_common::did_identity::did_hash;
+        use affinidi_messaging_mediator_common::store::MediatorStoreExt;
+        use affinidi_messaging_sdk::protocols::mediator::acls::MediatorACLSet;
+
+        let m = Party::new("did:web:mediator.inbound-refresh.example", 10, false);
+        let peer = "did:web:client.inbound-refresh.example";
+        let (old, new) = (Party::new(peer, 40, false), Party::new(peer, 60, false));
+        let web = SwappableWeb::default();
+        web.set(serde_json::to_value(old.doc(None)).unwrap());
+        let client = web.client().await;
+        client.resolve(peer).await.unwrap();
+        web.set(serde_json::to_value(new.doc(None)).unwrap());
+        let packed = new
+            .identity(None)
+            .seal_to(&m.keys(None), b"hi", MessageType::Direct, false)
+            .unwrap();
+        let mediator = m.identity(None);
+
+        let store = crate::store::MemoryStore::new();
+        store
+            .account_add(
+                &did_hash("did:web:someone-else.example"),
+                &MediatorACLSet::from_string_ruleset("ALLOW_ALL").unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let calls = web.calls();
+        assert!(
+            mediator
+                .open_from_client(&client, &packed.bytes, peer, &store)
+                .await
+                .is_err()
+        );
+        assert_eq!(web.calls(), calls, "no account for the sender: no fetch");
+
+        store
+            .account_add(
+                &did_hash(peer),
+                &MediatorACLSet::from_string_ruleset("ALLOW_ALL").unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (msg, _) = mediator
+            .open_from_client(&client, &packed.bytes, peer, &store)
+            .await
+            .expect("an account's rotated key opens first time");
+        assert_eq!(msg.payload, b"hi");
+        assert_eq!(web.calls(), calls + 1, "one forced re-resolution");
     }
 
     #[test]
