@@ -2752,6 +2752,118 @@ mod tests {
                 Some(alice.x_kid.as_str())
             );
         }
+
+        /// A post-quantum client identity as pnm mints one: a `did:peer:2`
+        /// with an Ed25519 `V` key, an X25519 `E` key, an ML-KEM-1024 `E` key
+        /// and a DIDComm service accepting `didcomm/v2;env=pq-hybrid`. It
+        /// resolves through the mediator's own resolver config on default
+        /// `[did_resolver]` settings (affinidi-did-common 0.6.7 carries the
+        /// KEM key; affinidi-did-resolver-cache-sdk 0.11.4 leaves it out of
+        /// the 1000-byte DID size guard), its resolved service keeps the
+        /// pq-hybrid accept, and the mediator packs it hybrid authcrypt that
+        /// the client opens.
+        #[tokio::test]
+        async fn an_ml_kem_1024_did_peer_2_client_resolves_on_defaults_and_gets_hybrid() {
+            use crate::common::config::did_resolver_cache_config;
+            use affinidi_did_common::{
+                DID, PeerCreateKey, PeerKeyPurpose, PeerService, PeerServiceEndpoint,
+                PeerServiceEndpointShort, key_negotiation::PQ_HYBRID_PROFILE,
+                one_or_many::OneOrMany,
+            };
+            use affinidi_messaging_mediator_config::settings::DidResolverSettings;
+
+            let ed = Secret::generate_ed25519(None, Some(&[0x11; 32]));
+            let mut x = Secret::generate_x25519(None, Some(&[0x22; 32])).unwrap();
+            let mut kem = Secret::generate_ml_kem_1024(None, Some(&[0x33; 64]));
+            let kem_multikey = affinidi_encoding::encode_multikey(
+                affinidi_encoding::ML_KEM_1024_PUB,
+                kem.get_public_bytes(),
+            );
+            let service = PeerService {
+                type_: "dm".into(),
+                endpoint: PeerServiceEndpoint::Short(OneOrMany::One(PeerServiceEndpointShort {
+                    uri: "https://example.com/didcomm".into(),
+                    a: vec![PQ_HYBRID_PROFILE.into(), "didcomm/v2".into()],
+                    r: vec![],
+                })),
+                id: None,
+            };
+            let (did, _) = DID::generate_peer(
+                &[
+                    PeerCreateKey::from_multibase(
+                        PeerKeyPurpose::Verification,
+                        ed.get_public_keymultibase().unwrap(),
+                    ),
+                    PeerCreateKey::from_multibase(
+                        PeerKeyPurpose::Encryption,
+                        x.get_public_keymultibase().unwrap(),
+                    ),
+                    PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, kem_multikey),
+                ],
+                Some(&[service]),
+            )
+            .unwrap();
+            let did = did.to_string();
+            assert!(did.len() > 1000, "{}", did.len());
+            x.id = format!("{did}#key-2");
+            kem.id = format!("{did}#key-3");
+
+            let mediator = pq_party_1024("mediator", false);
+            let mut resolver =
+                DIDCacheClient::new(did_resolver_cache_config(&DidResolverSettings::default()))
+                    .await
+                    .expect("the mediator's default resolver");
+            resolver
+                .add_example_did(&mediator.doc.to_string())
+                .expect("register example DID");
+
+            // Resolves on defaults; the ML-KEM-1024 key is in keyAgreement.
+            let resolved = resolver
+                .resolve(&did)
+                .await
+                .unwrap_or_else(|e| panic!("the did:peer:2 resolves: {e}"));
+            let ka: Vec<&str> = resolved.doc.find_key_agreement(None);
+            assert_eq!(ka, [x.id.as_str(), kem.id.as_str()]);
+
+            // The resolved service keeps the pq-hybrid accept profile.
+            let service = serde_json::to_value(&resolved.doc.service).unwrap();
+            assert_eq!(service[0]["type"], json!(["DIDCommMessaging"]));
+            assert!(
+                service[0]["serviceEndpoint"]["accept"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!(PQ_HYBRID_PROFILE))),
+                "{service}"
+            );
+
+            // So the mediator sees the opt-in and packs hybrid.
+            assert_eq!(
+                authcrypt_hybrid_plan(&did, &mediator.did, &resolver)
+                    .await
+                    .unwrap(),
+                AuthcryptHybridPlan {
+                    recipient_opts_in: true,
+                    hybrid: true
+                }
+            );
+            let med_secrets = SimpleSecretsResolver::new(&mediator.secrets()).await;
+            let msg = status_message(&mediator.did, &did, "pq-did-peer");
+            let (packed, metadata) =
+                pack_encrypted(&msg, &did, Some(&mediator.did), &resolver, &med_secrets)
+                    .await
+                    .unwrap();
+            assert_eq!(alg(&packed), "ECDH-1PU+MLKEM1024+A256KW");
+            assert_eq!(metadata.to_kids, vec![x.id.clone()]);
+
+            let cli_secrets = SimpleSecretsResolver::new(&[x.clone(), kem.clone()]).await;
+            let (received, meta) = unpack(&packed, &resolver, &cli_secrets).await.unwrap();
+            assert_eq!(received.id, "pq-did-peer");
+            assert!(meta.authenticated);
+            assert!(meta.post_quantum);
+
+            // Without its ML-KEM-1024 secret the client cannot open it.
+            let x_only = SimpleSecretsResolver::new(std::slice::from_ref(&x)).await;
+            assert!(unpack(&packed, &resolver, &x_only).await.is_err());
+        }
     }
 
     // ---------------------------------------------------------------------
