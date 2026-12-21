@@ -52,6 +52,17 @@ const MIN_INTERVAL_SECS: u64 = 5 * 60;
 /// VTA's current view.
 const MAX_INTERVAL_SECS: u64 = 3600;
 
+/// After a boot from the cached bundle, how long the refresh task waits
+/// before its first fetch: long enough for the listener to be up (a
+/// self-mediated VTA is reached through it), short enough that keys the VTA
+/// published since the cache was written (a posture change, a rotation) are
+/// installed within seconds rather than a full interval later.
+const CACHED_BOOT_FIRST_TICK: Duration = Duration::from_secs(15);
+
+/// While the mediator still runs on the cached bundle it booted from, the
+/// longest wait between fetches.
+const CACHED_BOOT_RETRY: Duration = Duration::from_secs(MIN_INTERVAL_SECS);
+
 /// Compute the refresh interval from the configured cache TTL.
 /// `cache_ttl_secs == 0` means no expiry; use [`DEFAULT_INTERVAL_SECS`].
 pub(crate) fn interval_for_ttl(cache_ttl_secs: u64) -> Duration {
@@ -60,6 +71,17 @@ pub(crate) fn interval_for_ttl(cache_ttl_secs: u64) -> Duration {
     }
     let raw = cache_ttl_secs / 4;
     Duration::from_secs(raw.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS))
+}
+
+/// How long to wait before the next refresh: `interval` once fresh keys are
+/// installed; sooner while the mediator runs on the cached bundle it booted
+/// from (see [`VtaRefresher::booted_from_cache`]).
+fn next_wait(interval: Duration, first: bool, fresh: bool) -> Duration {
+    match (fresh, first) {
+        (true, _) => interval,
+        (false, true) => CACHED_BOOT_FIRST_TICK.min(interval),
+        (false, false) => CACHED_BOOT_RETRY.min(interval),
+    }
 }
 
 /// Inputs the refresh task needs. Built at config-load time and held
@@ -83,6 +105,10 @@ pub struct VtaRefresher {
     /// vta_loopback_transport`). TSP by default: it seals to the VTA's
     /// published key, the hybrid ML-KEM one when there is one.
     pub loopback_prefers_tsp: bool,
+    /// Whether the mediator booted from the cached bundle rather than a
+    /// fresh fetch: if so the first refresh runs 15 seconds after start, and
+    /// until one installs fresh keys at most 5 minutes apart.
+    pub booted_from_cache: bool,
 }
 
 impl VtaRefresher {
@@ -105,7 +131,15 @@ impl VtaRefresher {
             // this stays a non-breaking addition.
             mediator_did: String::new(),
             loopback_prefers_tsp: true,
+            booted_from_cache: false,
         }
+    }
+
+    /// Record that the mediator booted from the cached bundle (see
+    /// [`Self::booted_from_cache`]).
+    pub fn with_booted_from_cache(mut self, booted_from_cache: bool) -> Self {
+        self.booted_from_cache = booted_from_cache;
+        self
     }
 
     /// Whether the loopback refresh prefers TSP (the default) when the VTA
@@ -236,14 +270,20 @@ impl VtaRefresher {
         );
 
         let cache = MediatorSecretCache::new(self.secrets.clone(), self.cache_ttl_secs);
+        // Whether fresh keys from the VTA are installed: not yet after a boot
+        // from the cache.
+        let mut fresh = !self.booted_from_cache;
+        let mut first = true;
 
         loop {
+            let wait = next_wait(self.interval, first, fresh);
+            first = false;
             tokio::select! {
                 _ = shutdown_token.cancelled() => {
                     info!("VTA refresh task shutting down");
                     return;
                 }
-                _ = tokio::time::sleep(self.interval) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
 
             let started = Instant::now();
@@ -252,7 +292,7 @@ impl VtaRefresher {
             {
                 metrics::histogram!(names::VTA_REFRESH_DURATION_SECONDS)
                     .record(started.elapsed().as_secs_f64());
-                self.finish_loopback(&cache, outcome).await;
+                fresh |= self.finish_loopback(&cache, outcome).await;
                 continue;
             }
             let tick_config = self.tick_config().await;
@@ -272,7 +312,7 @@ impl VtaRefresher {
                             .client
                             .as_ref()
                             .map_or("http", |c| via_label(c.trust_task_transport()));
-                        self.install(&result.bundle.secrets, via).await;
+                        fresh |= self.install(&result.bundle.secrets, via).await;
                     }
                     SecretSource::Cache => {
                         // Refresh fell back to cache. The cache write didn't
@@ -323,13 +363,24 @@ impl VtaRefresher {
     /// Install a freshly fetched bundle's secrets into the runtime resolver,
     /// and log the refresh's one INFO line (or, if they cannot be installed,
     /// its failure).
-    async fn install(&self, entries: &[vta_sdk::did_secrets::SecretEntry], via: &'static str) {
+    /// Returns whether the secrets were installed.
+    async fn install(
+        &self,
+        entries: &[vta_sdk::did_secrets::SecretEntry],
+        via: &'static str,
+    ) -> bool {
         match install_secrets(entries, &self.secrets_resolver).await {
-            Ok(()) => log_refresh_ok(&self.service_config.context.id, via, entries.len()),
-            Err(err) => log_refresh_failed(
-                &self.service_config.context.id,
-                &format!("failed to install secrets: {err}"),
-            ),
+            Ok(()) => {
+                log_refresh_ok(&self.service_config.context.id, via, entries.len());
+                true
+            }
+            Err(err) => {
+                log_refresh_failed(
+                    &self.service_config.context.id,
+                    &format!("failed to install secrets: {err}"),
+                );
+                false
+            }
         }
     }
 }
@@ -342,7 +393,7 @@ impl VtaRefresher {
         &self,
         cache: &MediatorSecretCache,
         outcome: Result<(vta_sdk::did_secrets::DidSecretsBundle, &'static str), String>,
-    ) {
+    ) -> bool {
         use vta_sdk::integration::SecretCache;
         match outcome {
             Ok((bundle, via)) => {
@@ -354,11 +405,12 @@ impl VtaRefresher {
                 if let Err(err) = cache.store(&bundle).await {
                     warn!("VTA refresh (loopback): could not write the cache: {err}");
                 }
-                self.install(&bundle.secrets, via).await;
+                self.install(&bundle.secrets, via).await
             }
             Err(err) => {
                 metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
                 log_refresh_failed(&self.service_config.context.id, &err);
+                false
             }
         }
     }
@@ -538,6 +590,21 @@ mod tests {
         assert_eq!(via_label(SurfaceTransport::Tsp), "tsp");
         assert_eq!(via_label(SurfaceTransport::Didcomm), "didcomm");
         assert_eq!(via_label(SurfaceTransport::Rest), "http");
+    }
+
+    #[test]
+    fn a_cached_boot_refreshes_soon_then_retries_until_fresh() {
+        let hour = Duration::from_secs(MAX_INTERVAL_SECS);
+        // Booted from the cache: first fetch within seconds, not an hour.
+        assert_eq!(next_wait(hour, true, false), CACHED_BOOT_FIRST_TICK);
+        // Still on cached keys: retry every few minutes.
+        assert_eq!(next_wait(hour, false, false), CACHED_BOOT_RETRY);
+        // Fresh keys installed (or a fresh boot): the ordinary interval.
+        assert_eq!(next_wait(hour, true, true), hour);
+        assert_eq!(next_wait(hour, false, true), hour);
+        // Never longer than the interval itself.
+        let short = Duration::from_secs(5);
+        assert_eq!(next_wait(short, false, false), short);
     }
 
     #[test]
