@@ -250,7 +250,7 @@ pub struct SharedData {
     /// The mediator's own TSP identity (Ed25519 signing + X25519 decryption keys),
     /// derived lazily on first use from the configured DID + operating secrets,
     /// and derived again after a VTA refresh installs new keys
-    /// ([`Self::reload_own_identities`]). Only needed when the mediator acts as
+    /// (`reload_own_identities`). Only needed when the mediator acts as
     /// a routed TSP relay hop; Direct delivery is a blind store-and-forward and
     /// never touches it.
     #[cfg(feature = "tsp")]
@@ -318,7 +318,8 @@ impl SharedData {
     /// derived, so without this a key added since (a posture change, a
     /// rotation) is in the DID document and the resolver but never used, and
     /// a message sealed to it fails to open.
-    pub async fn reload_own_identities(&self) {
+    #[cfg(feature = "vta")]
+    pub(crate) async fn reload_own_identities(&self) {
         // A self-hosted document is the one served, read at boot: never stale.
         if self.config.mediator_did_document.is_none() {
             self.did_resolver.remove(&self.config.mediator_did).await;
@@ -339,42 +340,64 @@ impl SharedData {
 }
 
 /// One of the mediator's own identities, derived from its DID document and
-/// operating secrets on first use, and again after [`Self::reset`].
+/// operating secrets on first use, and again after it is reset.
 pub struct OwnIdentity<T> {
-    slot: tokio::sync::RwLock<Option<Arc<T>>>,
+    slot: tokio::sync::RwLock<Slot<T>>,
+}
+
+/// The identity, if derived, and how many resets there have been: a
+/// derivation that started before a reset is not stored after it.
+struct Slot<T> {
+    identity: Option<Arc<T>>,
+    generation: u64,
 }
 
 impl<T> Default for OwnIdentity<T> {
     fn default() -> Self {
         Self {
-            slot: tokio::sync::RwLock::new(None),
+            slot: tokio::sync::RwLock::new(Slot {
+                identity: None,
+                generation: 0,
+            }),
         }
     }
 }
 
 impl<T> OwnIdentity<T> {
     /// The identity, derived with `derive` if there is none.
+    ///
+    /// `derive` runs with no lock held (it resolves the mediator's DID, which
+    /// can be slow), so neither other callers nor [`Self::reset`] wait on it.
+    /// Callers that find no identity at the same time each derive one, from
+    /// the same document and keys; the first stored is kept. One that started
+    /// before a reset is returned to its caller but not stored.
     pub async fn get_or_derive<F, Fut, E>(&self, derive: F) -> Result<Arc<T>, E>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<T, E>>,
     {
-        if let Some(identity) = self.slot.read().await.as_ref() {
-            return Ok(identity.clone());
-        }
+        let generation = {
+            let slot = self.slot.read().await;
+            if let Some(identity) = &slot.identity {
+                return Ok(identity.clone());
+            }
+            slot.generation
+        };
+        let derived = Arc::new(derive().await?);
         let mut slot = self.slot.write().await;
-        if let Some(identity) = slot.as_ref() {
-            return Ok(identity.clone());
+        if slot.generation != generation {
+            return Ok(derived);
         }
-        let identity = Arc::new(derive().await?);
-        *slot = Some(identity.clone());
-        Ok(identity)
+        Ok(slot.identity.get_or_insert(derived).clone())
     }
 
     /// Forget the identity, so the next use derives it again. A caller
-    /// already holding it keeps its copy until done.
+    /// already holding it keeps its copy until done; its key material is
+    /// wiped when the last copy is dropped (see the identity types' `Drop`).
     pub async fn reset(&self) {
-        *self.slot.write().await = None;
+        let mut slot = self.slot.write().await;
+        slot.identity = None;
+        slot.generation += 1;
     }
 }
 
@@ -424,6 +447,22 @@ mod own_identity_tests {
         assert_eq!(*held, 0, "a caller already holding it keeps its copy");
         assert_eq!(derived.load(Ordering::SeqCst), 2);
 
+        // A derivation that started before a reset is not stored after it.
+        identity.reset().await;
+        let raced = identity
+            .get_or_derive(|| async {
+                identity.reset().await;
+                Ok::<_, ()>(100)
+            })
+            .await
+            .unwrap();
+        assert_eq!(*raced, 100, "its caller still gets it");
+        assert_eq!(
+            *identity.get_or_derive(derive).await.unwrap(),
+            2,
+            "but it was not kept"
+        );
+
         // A failed derivation leaves nothing cached; the next use tries again.
         identity.reset().await;
         assert!(
@@ -432,6 +471,6 @@ mod own_identity_tests {
                 .await
                 .is_err()
         );
-        assert_eq!(*identity.get_or_derive(derive).await.unwrap(), 2);
+        assert_eq!(*identity.get_or_derive(derive).await.unwrap(), 3);
     }
 }
