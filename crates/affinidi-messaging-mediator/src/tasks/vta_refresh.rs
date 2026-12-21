@@ -106,9 +106,8 @@ pub struct VtaRefresher {
     /// published key, the hybrid ML-KEM one when there is one.
     pub loopback_prefers_tsp: bool,
     /// Whether the mediator booted from the cached bundle rather than a
-    /// fresh fetch: if so the first refresh runs [`CACHED_BOOT_FIRST_TICK`]
-    /// after start, and until one installs fresh keys at most
-    /// [`CACHED_BOOT_RETRY`] apart.
+    /// fresh fetch: if so the first refresh runs 15 seconds after start, and
+    /// until one installs fresh keys at most 5 minutes apart.
     pub booted_from_cache: bool,
 }
 
