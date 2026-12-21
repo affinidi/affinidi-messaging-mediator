@@ -23,7 +23,7 @@
 //! - On failure: log a warning, wait the next interval. No exponential
 //!   backoff — the cadence is already conservative.
 
-use crate::common::config::vta_cache::MediatorSecretCache;
+use crate::common::config::{OperatingSecret, vta_cache::MediatorSecretCache};
 use crate::common::metrics::names;
 use affinidi_messaging_mediator_common::MediatorSecrets;
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver, secrets::Secret};
@@ -465,17 +465,29 @@ fn warn_loopback_unavailable(context: &str, why: &str) {
     );
 }
 
-/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s
-/// and install them into the runtime resolver. Mirrors the boot path
-/// in `common::config::security::SecurityConfigRaw::convert`.
+/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s and
+/// install them into the runtime resolver.
 async fn install_secrets(
     entries: &[vta_sdk::did_secrets::SecretEntry],
     secrets_resolver: &Arc<ThreadedSecretsResolver>,
 ) -> Result<(), String> {
+    let converted = convert_secrets(entries)?;
+    secrets_resolver.insert_vec(&converted).await;
+    Ok(())
+}
+
+/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s, the
+/// way boot does: through [`OperatingSecret`], so the TSP MLKEM768-X25519
+/// key is loaded from its seed by its key type rather than decoded as a
+/// multicodec key it is not. A build without `post-quantum` skips that key,
+/// as boot does, rather than failing the whole refresh.
+fn convert_secrets(entries: &[vta_sdk::did_secrets::SecretEntry]) -> Result<Vec<Secret>, String> {
     let mut converted = Vec::with_capacity(entries.len());
     for entry in entries {
-        match Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id)) {
-            Ok(secret) => converted.push(secret),
+        let decoded = OperatingSecret::from_vta_entry(entry).and_then(|op| op.to_secret());
+        match decoded {
+            Ok(Some(secret)) => converted.push(secret),
+            Ok(None) => {}
             Err(e) => {
                 return Err(format!(
                     "could not decode VTA operating secret '{}': {e}",
@@ -484,13 +496,58 @@ async fn install_secrets(
             }
         }
     }
-    secrets_resolver.insert_vec(&converted).await;
-    Ok(())
+    Ok(converted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refresh loads a bundle carrying the TSP MLKEM768-X25519 key, as
+    /// boot does. It used to decode every entry by its multibase prefix, so a
+    /// DID raised to `hybrid` broke every refresh ("could not decode VTA
+    /// operating secret"), and the mediator kept its old keys while peers
+    /// sealed TSP to the new one ("authentication tag mismatch").
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn a_refresh_loads_the_tsp_hybrid_key_from_its_seed() {
+        use vta_sdk::{did_secrets::SecretEntry, keys::KeyType};
+        let ed25519 = Secret::generate_ed25519(Some("did:example:m#key-0"), Some(&[7; 32]));
+        let entries = [
+            SecretEntry {
+                key_id: "did:example:m#key-0".into(),
+                key_type: KeyType::Ed25519,
+                private_key_multibase: ed25519.get_private_keymultibase().unwrap(),
+            },
+            SecretEntry {
+                key_id: "did:example:m#tsp".into(),
+                key_type: KeyType::MlKem768X25519,
+                private_key_multibase: format!(
+                    "u{}",
+                    base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        [3u8; 32]
+                    )
+                ),
+            },
+        ];
+        let converted = convert_secrets(&entries).expect("a hybrid bundle loads on refresh");
+        assert_eq!(converted.len(), 2);
+        let tsp = converted
+            .iter()
+            .find(|s| s.id == "did:example:m#tsp")
+            .unwrap();
+        let expected =
+            Secret::from_mlkem768_x25519_seed(Some("did:example:m#tsp"), &[3; 32]).unwrap();
+        assert_eq!(tsp.get_key_type(), expected.get_key_type());
+        assert_eq!(tsp.get_public_bytes(), expected.get_public_bytes());
+
+        // A seed that is not base64url over 32 bytes is still refused, naming the key.
+        let mut bad = entries[1].clone();
+        bad.private_key_multibase = "u".into();
+        let err = convert_secrets(&[bad]).unwrap_err();
+        assert!(err.contains("did:example:m#tsp"), "{err}");
+    }
 
     /// A self-mediated VTA the loopback cannot serve is reported at WARN with
     /// the reason and its fix, not only at DEBUG.
