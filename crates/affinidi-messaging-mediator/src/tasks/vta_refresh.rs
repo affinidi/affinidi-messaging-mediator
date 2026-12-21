@@ -188,7 +188,7 @@ impl VtaRefresher {
     async fn loopback_tick(
         &self,
         state: &crate::SharedData,
-    ) -> Option<Result<vta_sdk::did_secrets::DidSecretsBundle, String>> {
+    ) -> Option<Result<(vta_sdk::did_secrets::DidSecretsBundle, &'static str), String>> {
         use crate::tasks::vta_loopback::{
             Loopback, LoopbackError, REPLY_TIMEOUT, StoreMailbox, choose_transports,
         };
@@ -218,7 +218,7 @@ impl VtaRefresher {
             .fetch_over(credential, &self.service_config.context.id, &transports)
             .await
         {
-            Ok(bundle) => Some(Ok(bundle)),
+            Ok((bundle, via)) => Some(Ok((bundle, via.log_label()))),
             Err(LoopbackError::Unavailable(why)) => {
                 warn_loopback_unavailable(&self.service_config.context.id, &why);
                 None
@@ -268,15 +268,11 @@ impl VtaRefresher {
                             metrics::gauge!(names::VTA_LAST_SUCCESS_TIMESTAMP_SECONDS)
                                 .set(since_epoch.as_secs_f64());
                         }
-                        debug!(
-                            secrets = result.bundle.secrets.len(),
-                            "VTA refresh OK — refreshed cache and runtime secrets"
-                        );
-                        if let Err(err) =
-                            install_secrets(&result.bundle.secrets, &self.secrets_resolver).await
-                        {
-                            warn!("VTA refresh: failed to install secrets: {err}");
-                        }
+                        let via = result
+                            .client
+                            .as_ref()
+                            .map_or("http", |c| via_label(c.trust_task_transport()));
+                        self.install(&result.bundle.secrets, via).await;
                     }
                     SecretSource::Cache => {
                         // Refresh fell back to cache. The cache write didn't
@@ -295,6 +291,8 @@ impl VtaRefresher {
                                 // problem (e.g. an expired ACL entry for the
                                 // mediator's operating DID), not a stale token.
                                 warn!(
+                                    event = "vta.refresh",
+                                    outcome = "failed",
                                     context = %self.service_config.context.id,
                                     "VTA refused the mediator's credential (401/403); \
                                      running on cached secrets. Runtime keys are unchanged, \
@@ -316,13 +314,22 @@ impl VtaRefresher {
                 },
                 Err(err) => {
                     metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
-                    warn!(
-                        context = %self.service_config.context.id,
-                        error = %err,
-                        "VTA refresh failed; will retry on next interval"
-                    );
+                    log_refresh_failed(&self.service_config.context.id, &err);
                 }
             }
+        }
+    }
+
+    /// Install a freshly fetched bundle's secrets into the runtime resolver,
+    /// and log the refresh's one INFO line (or, if they cannot be installed,
+    /// its failure).
+    async fn install(&self, entries: &[vta_sdk::did_secrets::SecretEntry], via: &'static str) {
+        match install_secrets(entries, &self.secrets_resolver).await {
+            Ok(()) => log_refresh_ok(&self.service_config.context.id, via, entries.len()),
+            Err(err) => log_refresh_failed(
+                &self.service_config.context.id,
+                &format!("failed to install secrets: {err}"),
+            ),
         }
     }
 }
@@ -334,11 +341,11 @@ impl VtaRefresher {
     async fn finish_loopback(
         &self,
         cache: &MediatorSecretCache,
-        outcome: Result<vta_sdk::did_secrets::DidSecretsBundle, String>,
+        outcome: Result<(vta_sdk::did_secrets::DidSecretsBundle, &'static str), String>,
     ) {
         use vta_sdk::integration::SecretCache;
         match outcome {
-            Ok(bundle) => {
+            Ok((bundle, via)) => {
                 metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "vta").increment(1);
                 if let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
                     metrics::gauge!(names::VTA_LAST_SUCCESS_TIMESTAMP_SECONDS)
@@ -347,24 +354,48 @@ impl VtaRefresher {
                 if let Err(err) = cache.store(&bundle).await {
                     warn!("VTA refresh (loopback): could not write the cache: {err}");
                 }
-                debug!(
-                    secrets = bundle.secrets.len(),
-                    "VTA refresh OK over the loopback — refreshed cache and runtime secrets"
-                );
-                if let Err(err) = install_secrets(&bundle.secrets, &self.secrets_resolver).await {
-                    warn!("VTA refresh: failed to install secrets: {err}");
-                }
+                self.install(&bundle.secrets, via).await;
             }
             Err(err) => {
                 metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
-                warn!(
-                    context = %self.service_config.context.id,
-                    error = %err,
-                    "VTA refresh failed; will retry on next interval"
-                );
+                log_refresh_failed(&self.service_config.context.id, &err);
             }
         }
     }
+}
+
+/// The `via` of a refresh over the ordinary path.
+fn via_label(transport: vta_sdk::client::SurfaceTransport) -> &'static str {
+    use vta_sdk::client::SurfaceTransport;
+    match transport {
+        SurfaceTransport::Tsp => "tsp",
+        SurfaceTransport::Didcomm => "didcomm",
+        _ => "http",
+    }
+}
+
+/// The one INFO line of a completed refresh: the transport it came over and
+/// how many secrets it installed. Names no DID, key id or secret.
+fn log_refresh_ok(context: &str, via: &'static str, secrets: usize) {
+    info!(
+        event = "vta.refresh",
+        outcome = "ok",
+        via,
+        secrets,
+        %context,
+        "VTA refresh completed; runtime secrets updated"
+    );
+}
+
+/// A refresh that failed; the mediator keeps running on the secrets it has.
+fn log_refresh_failed(context: &str, error: &dyn std::fmt::Display) {
+    warn!(
+        event = "vta.refresh",
+        outcome = "failed",
+        %context,
+        %error,
+        "VTA refresh failed; will retry on next interval"
+    );
 }
 
 /// Say why the loopback refresh did not apply to a VTA that routes through
@@ -447,6 +478,66 @@ mod tests {
             logs.contains(why),
             "the reason and its fix are logged: {logs}"
         );
+    }
+
+    /// Everything logged at INFO and above while `f` runs.
+    fn captured(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(capture.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// A completed refresh logs one INFO line saying how it came and how
+    /// many secrets it installed; a failed one carries the same event on its
+    /// WARN.
+    #[test]
+    fn a_refresh_logs_its_outcome() {
+        let ok = captured(|| log_refresh_ok("mediator", "tsp", 3));
+        assert_eq!(ok.lines().count(), 1, "{ok}");
+        assert!(ok.contains(" INFO "), "{ok}");
+        for field in [
+            r#"event="vta.refresh""#,
+            r#"outcome="ok""#,
+            r#"via="tsp""#,
+            "secrets=3",
+        ] {
+            assert!(ok.contains(field), "{field} in {ok}");
+        }
+        assert!(!ok.contains("did:"), "no DID: {ok}");
+
+        let failed = captured(|| log_refresh_failed("mediator", &"VTA loopback failed: timeout"));
+        assert!(failed.contains(" WARN "), "{failed}");
+        for field in [r#"event="vta.refresh""#, r#"outcome="failed""#, "timeout"] {
+            assert!(failed.contains(field), "{field} in {failed}");
+        }
+    }
+
+    #[test]
+    fn the_ordinary_path_names_its_transport() {
+        use vta_sdk::client::SurfaceTransport;
+        assert_eq!(via_label(SurfaceTransport::Tsp), "tsp");
+        assert_eq!(via_label(SurfaceTransport::Didcomm), "didcomm");
+        assert_eq!(via_label(SurfaceTransport::Rest), "http");
     }
 
     #[test]
