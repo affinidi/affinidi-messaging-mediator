@@ -48,6 +48,26 @@ pub struct MediatorTspIdentity {
     pub hybrid_decryption_key: Option<[u8; 32]>,
 }
 
+/// The private keys are wiped when the identity is dropped: after a VTA
+/// refresh it is derived again (`OwnIdentity::reset`), and the superseded
+/// copy should not outlive its last user.
+impl Drop for MediatorTspIdentity {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.signing_key.zeroize();
+        self.decryption_key.zeroize();
+        #[cfg(all(feature = "tsp", feature = "post-quantum"))]
+        {
+            if let Some(seed) = &mut self.ml_dsa_65_seed {
+                seed.zeroize();
+            }
+            if let Some(key) = &mut self.hybrid_decryption_key {
+                key.zeroize();
+            }
+        }
+    }
+}
+
 impl MediatorTspIdentity {
     /// Derive the mediator's TSP identity from its DID document and operating
     /// secrets. Fails with a config error if the DID can't be resolved or its
