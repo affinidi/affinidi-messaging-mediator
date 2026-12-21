@@ -395,6 +395,23 @@ mod tests {
         assert_eq!(check_keys_match_document(&doc, &[relative]), Ok(()));
     }
 
+    /// The TSP hybrid key arrives as a raw seed; its published Multikey must
+    /// match what the seed derives, and another seed under its id must not.
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn a_hybrid_tsp_key_is_checked_like_any_other() {
+        let id = format!("{DID}#key-2");
+        let published = Secret::from_mlkem768_x25519_seed(Some(&id), &[3u8; 32]).unwrap();
+        let doc = document(&[(&id, &published)]);
+        let same = Secret::from_mlkem768_x25519_seed(Some(&id), &[3u8; 32]).unwrap();
+        assert_eq!(check_keys_match_document(&doc, &[same]), Ok(()));
+        let other = Secret::from_mlkem768_x25519_seed(Some(&id), &[4u8; 32]).unwrap();
+        assert_eq!(
+            check_keys_match_document(&doc, &[other]),
+            Err(KeyBindingError::KeyMismatch { key_id: id })
+        );
+    }
+
     #[test]
     fn a_jwk_published_ec_key_matches_its_multibase_form() {
         let k = Secret::generate_p256(Some(&format!("{DID}#key-0")), None).unwrap();
