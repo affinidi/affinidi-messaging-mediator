@@ -92,7 +92,7 @@ pub(crate) fn config_error_msg(msg: String) -> MediatorError {
 /// Build the runtime [`DIDCacheConfig`] from the typed `[did_resolver]`
 /// settings (read by [`settings::did_resolver`]; this conversion stays here
 /// because it pulls the DID-resolver SDK, which the config crate avoids).
-fn did_resolver_cache_config(settings: &DidResolverSettings) -> DIDCacheConfig {
+pub(crate) fn did_resolver_cache_config(settings: &DidResolverSettings) -> DIDCacheConfig {
     let mut config = DIDCacheConfigBuilder::default()
         .with_cache_capacity(settings.cache_capacity)
         .with_cache_ttl(settings.cache_ttl)
