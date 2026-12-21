@@ -163,7 +163,7 @@ const PEER_REASON_LOG_MAX: usize = 64;
 pub(super) fn close_initiator(reason: CloseFrameReason, peer_closed: bool) -> &'static str {
     if peer_closed {
         "client"
-    } else if matches!(reason.1, "client disconnected" | "peer disconnected") {
+    } else if matches!(reason.1, CLIENT_GONE_REASON | "peer disconnected") {
         "client_gone"
     } else {
         "server"
@@ -909,13 +909,18 @@ impl Connection {
                 // the client knows to send less), or malformed. Either way the
                 // socket cannot go on, and the reason is logged and told
                 // rather than read as the client leaving.
+                // A client that vanished is DEBUG: `ws.closed` records it.
                 let reason = read_error_close(&e);
-                warn!(code = reason.0, "WebSocket read failed; closing: {e}");
+                if read_error_level(reason) == tracing::Level::DEBUG {
+                    debug!(code = reason.0, "WebSocket read failed; closing: {e}");
+                } else {
+                    warn!(code = reason.0, "WebSocket read failed; closing: {e}");
+                }
                 return Step::Close(reason);
             }
             None => {
                 debug!("Received None, closing connection");
-                return Step::Close((close_code::GOING_AWAY, "client disconnected"));
+                return Step::Close((close_code::GOING_AWAY, CLIENT_GONE_REASON));
             }
         };
         match msg {
@@ -1172,7 +1177,7 @@ impl Connection {
         {
             if let Err(e) = self.socket.send(frame.into()).await {
                 warn!("Failed to send mux refused event: {e}");
-                return Step::Close((close_code::GOING_AWAY, "client disconnected"));
+                return Step::Close((close_code::GOING_AWAY, CLIENT_GONE_REASON));
             }
             return Step::Skip;
         }
@@ -1287,7 +1292,7 @@ impl Connection {
                     .await
                     {
                         ControlFlow::Break(()) => {
-                            return Step::Close((close_code::GOING_AWAY, "client disconnected"));
+                            return Step::Close((close_code::GOING_AWAY, CLIENT_GONE_REASON));
                         }
                         ControlFlow::Continue(true) => {
                             if let Some(r) = report {
