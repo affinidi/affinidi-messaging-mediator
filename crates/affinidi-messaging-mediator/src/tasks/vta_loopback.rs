@@ -1115,7 +1115,7 @@ mod tests {
     }
 
     /// How the mock VTA answers.
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum Answer {
         /// As the VTA does.
         Faithfully,
@@ -1124,6 +1124,11 @@ mod tests {
         AsStranger,
         /// On another thread.
         OffThread,
+        /// Sent by the VTA and signed by it, but its payload changed after it
+        /// was signed.
+        Tampered,
+        /// Sent by the VTA, but the Trust Task inside is signed by another DID.
+        SignedByAnother,
         /// Refuse the request as unreadable, as the VTA refuses a TSP frame
         /// that is not a binding envelope.
         #[cfg(feature = "tsp")]
@@ -1151,6 +1156,7 @@ mod tests {
         if answer == Answer::OffThread {
             resp.thread_id = Some("urn:uuid:some-other-request".into());
         }
+        let tampered = answer == Answer::Tampered;
         let key = vta_sdk::trust_task_sign::HolderKey::new(
             format!(
                 "{}#{}",
@@ -1163,7 +1169,13 @@ mod tests {
         vta_sdk::trust_task_sign::sign_in_place_with(&mut resp, &key)
             .await
             .unwrap();
-        serde_json::to_value(&resp).unwrap()
+        let mut doc = serde_json::to_value(&resp).unwrap();
+        if tampered {
+            // Someone on the path swaps in a key of their own.
+            doc["payload"]["secrets"][0]["privateKeyMultibase"] =
+                json!(vta_sdk::did_key::generate_did_key().unwrap().1);
+        }
+        doc
     }
 
     async fn secrets_of(p: &Party) -> ThreadedSecretsResolver {
@@ -1193,7 +1205,7 @@ mod tests {
     async fn mock_vta(
         mailbox: Arc<MemMailbox>,
         vta: Party,
-        #[cfg_attr(not(feature = "didcomm"), allow(unused_variables))] stranger: Party,
+        stranger: Party,
         client_did: String,
         answer: Answer,
     ) {
@@ -1201,6 +1213,7 @@ mod tests {
         let (signer, sender) = match answer {
             #[cfg(feature = "didcomm")]
             Answer::AsStranger => (&stranger, &stranger),
+            Answer::SignedByAnother => (&stranger, &vta),
             _ => (&vta, &vta),
         };
         let signer_secrets = secrets_of(sender).await;
@@ -1574,6 +1587,63 @@ mod tests {
         .await;
         assert!(matches!(run.result, Err(LoopbackError::Failed(_))));
         assert_eq!(run.left.len(), 2, "neither message was taken");
+    }
+
+    /// A `contexts/secrets` reply changed after the VTA signed it,
+    /// or signed by a DID other than the VTA's, is refused and no bundle comes
+    /// out of it, over every transport the loopback uses.
+    async fn assert_reply_refused(transport: LoopbackTransport, answer: Answer, says: &str) {
+        let run = run(transport, answer, Duration::from_secs(10)).await;
+        match &run.result {
+            Err(LoopbackError::Failed(why)) => {
+                assert!(why.contains(says), "{transport:?} {answer:?}: {why}")
+            }
+            other => panic!(
+                "{transport:?} {answer:?}: the reply must be refused, got {:?}",
+                other
+                    .as_ref()
+                    .map(|(bundle, via)| (bundle.did.clone(), *via))
+            ),
+        }
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_tampered_didcomm_secrets_reply_is_refused() {
+        assert_reply_refused(
+            LoopbackTransport::DidComm,
+            Answer::Tampered,
+            "does not verify",
+        )
+        .await;
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_didcomm_secrets_reply_signed_by_another_did_is_refused() {
+        assert_reply_refused(
+            LoopbackTransport::DidComm,
+            Answer::SignedByAnother,
+            "is signed by",
+        )
+        .await;
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn a_tampered_tsp_secrets_reply_is_refused() {
+        assert_reply_refused(LoopbackTransport::Tsp, Answer::Tampered, "does not verify").await;
+    }
+
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn a_tsp_secrets_reply_signed_by_another_did_is_refused() {
+        assert_reply_refused(
+            LoopbackTransport::Tsp,
+            Answer::SignedByAnother,
+            "is signed by",
+        )
+        .await;
     }
 
     #[cfg(feature = "didcomm")]

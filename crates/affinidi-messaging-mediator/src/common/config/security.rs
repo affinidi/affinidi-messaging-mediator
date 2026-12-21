@@ -4,6 +4,7 @@ use affinidi_messaging_mediator_common::{MediatorSecrets, errors::MediatorError}
 // conversion to the runtime `SecurityConfig` stays here as an extension trait
 // (inherent impls must live in the type's crate, but this conversion loads
 // secrets and builds runtime objects the schema crate avoids).
+use super::key_binding::BundleBinding;
 use affinidi_messaging_mediator_config::{SecurityConfigRaw, values};
 use affinidi_messaging_sdk::protocols::mediator::acls::{AccessListModeType, MediatorACLSet};
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver, secrets::Secret};
@@ -735,7 +736,7 @@ pub(crate) trait SecurityConfigRawExt {
         values: SecurityValues,
         secrets_resolver: Arc<ThreadedSecretsResolver>,
         secrets: &MediatorSecrets,
-        vta_bundle: Option<&[OperatingSecret]>,
+        vta_bundle: Option<(&[OperatingSecret], &BundleBinding<'_>)>,
     ) -> Result<SecurityConfig, MediatorError>;
 }
 
@@ -987,8 +988,9 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
     /// unified secret backend:
     /// - **VTA mode** (admin credential present in the backend):
     ///   `vta_bundle` is the freshly-fetched [`DidSecretsBundle`] (or the
-    ///   cached copy if the VTA was unreachable). Secrets are inserted
-    ///   into the resolver directly.
+    ///   cached copy if the VTA was unreachable). Its keys are inserted
+    ///   into the resolver once they pass the check in
+    ///   [`key_binding`](super::key_binding) against the mediator's DID.
     /// - **Self-hosted mode** (no admin credential, no VTA bundle):
     ///   operating secrets come from the well-known
     ///   [`OPERATING_SECRETS`](affinidi_messaging_mediator_common::OPERATING_SECRETS)
@@ -1004,7 +1006,7 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
         values: SecurityValues,
         secrets_resolver: Arc<ThreadedSecretsResolver>,
         secrets: &MediatorSecrets,
-        vta_bundle: Option<&[OperatingSecret]>,
+        vta_bundle: Option<(&[OperatingSecret], &BundleBinding<'_>)>,
     ) -> Result<SecurityConfig, MediatorError> {
         let mut config = SecurityConfig {
             mediator_acl_mode: values.mediator_acl_mode,
@@ -1053,7 +1055,7 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
         }
 
         // ── Populate the DIDComm secrets resolver ────────────────────────
-        if let Some(bundle) = vta_bundle {
+        if let Some((bundle, binding)) = vta_bundle {
             // VTA mode: operating keys arrived via integration::startup.
             tracing::info!(
                 "Loading {} operating secret(s) from VTA DidSecretsBundle",
@@ -1076,6 +1078,8 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
                 .filter_map(Result::transpose)
                 .collect::<Result<Vec<_>, _>>()?;
             super::validate::refuse_sample_operating_keys(&converted)?;
+            // The keys must be this mediator's own before any is installed.
+            super::key_binding::verify_bundle_at_boot(binding, &converted).await?;
             config.mediator_secrets.insert_vec(&converted).await;
         } else {
             // Self-hosted mode: operating keys come from the well-known

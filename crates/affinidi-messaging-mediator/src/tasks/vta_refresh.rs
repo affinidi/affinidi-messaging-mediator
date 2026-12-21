@@ -23,7 +23,7 @@
 //! - On failure: log a warning, wait the next interval. No exponential
 //!   backoff — the cadence is already conservative.
 
-use crate::common::config::vta_cache::MediatorSecretCache;
+use crate::common::config::{key_binding, vta_cache::MediatorSecretCache};
 use crate::common::metrics::names;
 use affinidi_messaging_mediator_common::MediatorSecrets;
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver, secrets::Secret};
@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use vta_sdk::integration::{
     self, FallbackReason, SecretSource, TransportPreference, VtaServiceConfig,
 };
@@ -252,7 +252,7 @@ impl VtaRefresher {
             {
                 metrics::histogram!(names::VTA_REFRESH_DURATION_SECONDS)
                     .record(started.elapsed().as_secs_f64());
-                self.finish_loopback(&cache, outcome).await;
+                self.finish_loopback(&cache, outcome, state).await;
                 continue;
             }
             let tick_config = self.tick_config().await;
@@ -272,7 +272,7 @@ impl VtaRefresher {
                             .client
                             .as_ref()
                             .map_or("http", |c| via_label(c.trust_task_transport()));
-                        self.install(&result.bundle.secrets, via).await;
+                        self.install(&result.bundle, via, state.as_ref()).await;
                     }
                     SecretSource::Cache => {
                         // Refresh fell back to cache. The cache write didn't
@@ -322,15 +322,52 @@ impl VtaRefresher {
 
     /// Install a freshly fetched bundle's secrets into the runtime resolver,
     /// and log the refresh's one INFO line (or, if they cannot be installed,
-    /// its failure).
-    async fn install(&self, entries: &[vta_sdk::did_secrets::SecretEntry], via: &'static str) {
-        match install_secrets(entries, &self.secrets_resolver).await {
-            Ok(()) => log_refresh_ok(&self.service_config.context.id, via, entries.len()),
-            Err(err) => log_refresh_failed(
-                &self.service_config.context.id,
-                &format!("failed to install secrets: {err}"),
-            ),
+    /// its failure). The keys must first match this mediator's DID document
+    /// (`key_binding`); keys that do not, or that cannot be checked, are not
+    /// installed and the mediator keeps the keys it has. Returns whether the
+    /// keys were installed.
+    async fn install(
+        &self,
+        bundle: &vta_sdk::did_secrets::DidSecretsBundle,
+        via: &'static str,
+        state: Option<&crate::SharedData>,
+    ) -> bool {
+        let context = &self.service_config.context.id;
+        let converted = match convert_secrets(&bundle.secrets) {
+            Ok(converted) => converted,
+            Err(err) => {
+                log_refresh_failed(context, &format!("failed to install secrets: {err}"));
+                return false;
+            }
+        };
+        let document = match state {
+            Some(state) => state
+                .did_resolver
+                .resolve(&self.mediator_did)
+                .await
+                .map(|resolved| resolved.doc)
+                .map_err(|e| e.to_string()),
+            None => Err("no DID resolver is available to this refresh".to_string()),
+        };
+        if let Err(why) = key_binding::verify_bundle_on_refresh(
+            &self.mediator_did,
+            &bundle.did,
+            document.as_ref().map_err(Clone::clone),
+            &converted,
+        ) {
+            metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "rejected").increment(1);
+            error!(
+                event = "vta.refresh",
+                outcome = "rejected",
+                %context,
+                reason = %why,
+                "VTA refresh: the fetched keys were not installed; runtime secrets unchanged"
+            );
+            return false;
         }
+        self.secrets_resolver.insert_vec(&converted).await;
+        log_refresh_ok(context, via, converted.len());
+        true
     }
 }
 
@@ -342,6 +379,7 @@ impl VtaRefresher {
         &self,
         cache: &MediatorSecretCache,
         outcome: Result<(vta_sdk::did_secrets::DidSecretsBundle, &'static str), String>,
+        state: &crate::SharedData,
     ) {
         use vta_sdk::integration::SecretCache;
         match outcome {
@@ -351,10 +389,12 @@ impl VtaRefresher {
                     metrics::gauge!(names::VTA_LAST_SUCCESS_TIMESTAMP_SECONDS)
                         .set(since_epoch.as_secs_f64());
                 }
-                if let Err(err) = cache.store(&bundle).await {
+                // Cache only a bundle that passed the check and was installed.
+                if self.install(&bundle, via, Some(state)).await
+                    && let Err(err) = cache.store(&bundle).await
+                {
                     warn!("VTA refresh (loopback): could not write the cache: {err}");
                 }
-                self.install(&bundle.secrets, via).await;
             }
             Err(err) => {
                 metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
@@ -413,13 +453,10 @@ fn warn_loopback_unavailable(context: &str, why: &str) {
     );
 }
 
-/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s
-/// and install them into the runtime resolver. Mirrors the boot path
-/// in `common::config::security::SecurityConfigRaw::convert`.
-async fn install_secrets(
-    entries: &[vta_sdk::did_secrets::SecretEntry],
-    secrets_resolver: &Arc<ThreadedSecretsResolver>,
-) -> Result<(), String> {
+/// Convert vta-sdk's secret records into resolver-shaped [`Secret`]s.
+/// Mirrors the boot path in
+/// `common::config::security::SecurityConfigRaw::convert`.
+fn convert_secrets(entries: &[vta_sdk::did_secrets::SecretEntry]) -> Result<Vec<Secret>, String> {
     let mut converted = Vec::with_capacity(entries.len());
     for entry in entries {
         match Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id)) {
@@ -432,8 +469,7 @@ async fn install_secrets(
             }
         }
     }
-    secrets_resolver.insert_vec(&converted).await;
-    Ok(())
+    Ok(converted)
 }
 
 #[cfg(test)]

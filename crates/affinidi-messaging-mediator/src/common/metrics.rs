@@ -476,9 +476,10 @@ pub mod names {
 
     // ── VTA secrets refresh ───────────────────────────────────────────────────
 
-    /// counter: VTA secrets-refresh attempts (label: result = vta|cache|error).
+    /// counter: VTA secrets-refresh attempts (label: result = vta|cache|error|rejected).
     /// `vta` = fresh material fetched, `cache` = VTA unreachable so the cache was
-    /// reused, `error` = the refresh call itself failed.
+    /// reused, `error` = the refresh call itself failed, `rejected` = the fetched
+    /// keys do not match the mediator's own DID document and were not installed.
     pub const VTA_REFRESH_TOTAL: &str = "vta_refresh_total";
     /// histogram: VTA refresh round-trip duration in seconds
     pub const VTA_REFRESH_DURATION_SECONDS: &str = "vta_refresh_duration_seconds";

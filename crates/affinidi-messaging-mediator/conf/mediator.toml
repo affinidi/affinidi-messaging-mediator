@@ -24,8 +24,10 @@ log_json = "false"
 ### Env: MEDIATOR_DID
 ### DID of the mediator (REQUIRED in self-hosted mode; optional otherwise).
 ### When VTA integration is enabled (admin credential present in the secret
-### backend), the mediator uses the DID recorded on the VTA context and
-### this field is ignored.
+### backend), the mediator uses the DID recorded on the VTA context. When
+### this field is also set, the VTA's keys must be for this DID: a bundle
+### for any other DID is refused at startup. Leave it empty to accept the
+### VTA context's DID unpinned (a warning is logged).
 ### Supported formats:
 ###   did://<did_string>
 ###   aws_parameter_store://<parameter_name>[?region=<region>]
