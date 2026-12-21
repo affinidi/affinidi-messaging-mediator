@@ -83,13 +83,19 @@ pub(super) async fn handle_inbound_didcomm(
                     // Message is to the mediator
                     let unpacked = match pre_unpacked.take() {
                         Some(unpacked) => Ok(unpacked),
+                        // A sender key missing from the cached document is
+                        // re-resolved only for the sender the envelope names,
+                        // and only if it has an account here.
                         None => {
-                            envelope
-                                .unpack(
+                            crate::did_refresh::with_refresh_if_account(
+                                state.database.clone(),
+                                envelope.from_did.as_deref(),
+                                envelope.unpack(
                                     &state.did_resolver,
                                     &*state.config.security.mediator_secrets,
-                                )
-                                .await
+                                ),
+                            )
+                            .await
                         }
                     };
                     let (msg, metadata) = match unpacked {
@@ -349,12 +355,15 @@ async fn peel_relay_rewrap_layers(
         {
             return Ok((current, floor, None));
         }
-        let (msg, meta) = match envelope
-            .unpack(
+        let (msg, meta) = match crate::did_refresh::with_refresh_if_account(
+            state.database.clone(),
+            envelope.from_did.as_deref(),
+            envelope.unpack(
                 &state.did_resolver,
                 &*state.config.security.mediator_secrets,
-            )
-            .await
+            ),
+        )
+        .await
         {
             Ok(ok) => ok,
             Err(_) => return Ok((current, floor, None)),
