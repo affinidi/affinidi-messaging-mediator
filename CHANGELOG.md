@@ -6,9 +6,134 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.70.0 (2026-12-21)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Changed — affinidi-messaging-sdk 0.59, affinidi-tsp 0.7.5, affinidi-tdk 0.61
+
+- Moves to affinidi-messaging-sdk 0.59.0, affinidi-tsp 0.7.5, affinidi-tdk
+  0.61.0 and (test mediator) affinidi-messaging-didcomm-service 0.47.0. The SDK
+  now sends and receives hybrid post-quantum TSP: it seals to a recipient's
+  `MLKEM768-X25519` key when the recipient publishes one, signs with ML-DSA-65
+  when either posture is `hybrid` or `pq`, and refuses classical TSP when
+  either side is `pq`. Clients on SDK 0.59 talking to a mediator that publishes
+  a hybrid TSP key now seal to it; the mediator already opens those.
+- vta-sdk 0.116 is still on SDK 0.58, so the `vta` build links two SDK copies
+  until vta-sdk moves (allow-listed in `scripts/version-duplicates-allow.txt`).
+
+### Changed — a routed TSP hop is re-sealed to the next hop's hybrid key
+
+- **Behaviour (R3.6):** when the mediator holds a post-quantum TSP key or its
+  DID is `pq`, a routed TSP layer it relays is re-sealed to the next hop's
+  `MLKEM768-X25519` key when that hop publishes one, and signed with ML-DSA-65
+  for a `hybrid` or `pq` hop (`affinidi_tsp::message::routed::pack_routed_with_keys`).
+  Previously every re-sealed hop was Ed25519 + X25519.
+- A `pq` mediator now relays a routed TSP message through a hop that publishes
+  a hybrid key, where before it refused every routed hop
+  (`e.p.message.tsp.reseal`, 422). It still refuses, with the same code, a hop
+  that publishes only X25519.
+- A mediator that holds no post-quantum TSP key and is not `pq` re-seals
+  exactly as before.
+
+### Changed — Smaller, structured, pseudonymised mediator logs
+
+- DIDs in log lines are keyed pseudonyms: the first 12 hex characters of
+  HMAC-SHA256 over the DID's hash, under a per-deployment key the mediator
+  creates on first start and keeps in its store (`LOG_PSEUDONYM_KEY`), so they
+  are stable across restarts and instances. Lines that printed a DID hash or
+  a full DID (including the VTA loopback credential and the root admin) now
+  print the pseudonym; storage keys are unchanged. `docs/operations.md`
+  explains how to compute the pseudonym of a known DID. The standalone
+  forwarding processor reads the same key.
+- Live delivery is logged at INFO only when a session turns it on or off
+  (`event="ws.live_delivery"`); a client re-asserting it (the SDK's
+  receive-leg probe, every ~80 s) and the Message Pickup request itself are
+  DEBUG.
+- The access log line (`http_access`) no longer repeats `request_id` and
+  `method`, which its `request` span carries. A 2xx on `/inbound` and
+  `/delete`, and a 503 with `Retry-After`, are DEBUG; other statuses and any
+  request taking 1 s or longer stay INFO.
+- A queue-limit refusal is one `event="queue.refused"` WARN, at most once a
+  minute per gate, sender and recipient, with `refused=` the count it stands
+  for; the second WARN the error path wrote is DEBUG. What the client is sent
+  is unchanged. The rate limiter remembers at most 1024 pairs.
+- WebSocket `ws.connected` / `ws.closed` lines name the DID; `ws.closed`
+  says who ended the connection (`initiator` = `client`, `client_gone` or
+  `server`), with the close code and reason and the client's own close code
+  and reason. A direct socket's streaming register and deregister lines are
+  DEBUG (mux members stay INFO).
+- The instance id is logged once at start instead of as `uuid=` on every
+  streaming line.
+- A once-a-minute `event="summary"` INFO line counts connections opened and
+  closed, live-delivery changes and queue refusals, and names the most
+  refused pairs.
+- The Redis store's per-message "stored in database" line is DEBUG.
+- Log consumers matching the old prose (`Starting streaming for DID`,
+  `MessagePickup live_delivery received`, `FORWARD_*: to_did_hash=`) or
+  joining logs to storage by raw DID hash need updating.
+
+### Fixed — The VTA loopback refresh survives a new VTA credential
+
+- The loopback refresh of a self-mediated VTA reads the VTA's reply from the
+  queue of the mediator's VTA credential, a `did:key`. A credential that has
+  never connected to the mediator has no account there, so after a
+  re-provision (`vta contexts reprovision`, `mediator-setup` sealed export) or
+  an admin-credential rotation (`rotate-admin`) the loopback stopped applying:
+  every tick fell back to the REST refresh, which a self-mediated VTA cannot
+  serve ("VTA URL not found in credential or url_override"), and the mediator
+  ran on its cached bundle.
+- The mediator now creates the account for its own credential when it is
+  missing and the loopback applies (the VTA routes through this mediator and
+  holds an account here). The account receives messages, delivered directly or
+  forwarded, from the VTA only: an allowlist naming the VTA, no `LOCAL`, no
+  sending, relaying, invites or anonymous messages, and no self-management. It
+  does not take `global_acl_default` and works under either
+  `mediator_acl_mode`. It is logged once at INFO when created. An account the
+  credential already holds is never changed, even one whose ACLs match: when
+  it does not admit the VTA, the loopback reports itself unavailable and the
+  warning names the fix (an admin adds the VTA's DID to its access list).
+- The check runs on every refresh against the credential in use, so a
+  rotated credential gets its account on the next tick.
+- When the VTA routes through this mediator and the loopback still does not
+  apply, the refresh now says why at WARN (the reason and the fix) instead of
+  at DEBUG.
+
+### Fixed — mediator-setup re-provisioning keeps the operator's mediator.toml
+
+- Phase 2 of a sealed handoff (`--from <recipe> --bundle … --digest …`) and
+  `--setup-key-file` are also how a running mediator is recovered, e.g. after
+  its VTA rotated keys. When a `mediator.toml` already exists at the config
+  path (`--config`, else `output.config_path`), they now install the secrets
+  and update only the fields that follow the new identity: `mediator_did`
+  (when it is a `did://` value), `[secrets].backend` and
+  `[server].did_web_self_hosted` (when this mediator serves the new DID's
+  log). Each change is printed and logged, the old file is backed up as
+  `mediator.toml.bak.<UTC timestamp>` first, and nothing is written when
+  nothing changed. Previously the file was regenerated from the template,
+  resetting `cors_allow_origin`, `mediator_acl_mode`, `global_acl_default`,
+  `functions_file`, `did_privacy_mode` and every other operator setting.
+- The admin DID of an existing config is kept: the recipe default
+  `security.admin = "generate"` no longer mints a new did:key over it. An
+  explicit `security.admin = "skip"` is refused while the config names an
+  admin (a re-provision never removes one; edit the file to revoke it).
+- A re-provision that would replace a `mediator_did` or `[server].admin_did`
+  the config already sets with a different DID (a different bundle, or an
+  explicit `import` / `vta` admin) is refused before anything is stored,
+  unless the run is started with the new `--allow-identity-change` flag.
+  Filling an empty field is not a change.
+- A re-provision no longer regenerates self-signed TLS certificates, Docker
+  files or an existing `atm-functions.lua`. An existing config that cannot
+  be parsed stops the run before any secret is stored.
+- A plain recipe run (no `--bundle`) and the interactive wizard still write
+  the whole configuration, as before.
+
+### Security — mediator-setup refuses an unknown network mode
+
+- An unrecognised `network_mode` reaching the config writer is now an error.
+  It used to fall back to an open ACL (`global_acl_default = "ALLOW_ALL"`);
+  the recipe loader already refused one, so only a code path bypassing it
+  could reach this.
+- The re-provision change log redacts `[server].did_web_self_hosted`, as it
+  does the secrets backend URL.
 
 ## 0.69.0 (release/0.69)
 
