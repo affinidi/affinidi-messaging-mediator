@@ -40,17 +40,15 @@ pub(crate) async fn unpack_auth_message(
         &*state.config.security.mediator_secrets,
     );
     // A sender key the cached document lacks is re-resolved (see
-    // `crate::did_refresh`) only for a sender with an account here: anyone can
-    // call this endpoint naming a DID of their choosing.
-    let known = match envelope.from_did.as_deref() {
-        Some(from) => crate::did_refresh::has_account(&*state.database, from).await,
-        None => false,
-    };
-    let unpacked = if known {
-        unpack.await
-    } else {
-        crate::did_refresh::without_refresh(unpack).await
-    };
+    // `crate::did_refresh`) only for the DID the envelope names as its sender,
+    // and only when that DID has an account here: anyone can call this
+    // endpoint naming a DID of their choosing.
+    let unpacked = crate::did_refresh::with_refresh_if_account(
+        state.database.clone(),
+        envelope.from_did.as_deref(),
+        unpack,
+    )
+    .await;
     let (msg, unpack_metadata) = match unpacked {
         Ok(ok) => ok,
         Err(e) => {

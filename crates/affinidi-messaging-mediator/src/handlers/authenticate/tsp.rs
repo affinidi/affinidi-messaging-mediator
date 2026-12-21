@@ -246,8 +246,11 @@ impl FormRefusal {
 /// A signature that does not verify under the cached key may be a key
 /// rotation the cache has not seen: the VID is re-resolved once (bounded, see
 /// `crate::did_refresh`) and, if its document changed, the signature checked
-/// again. Only for a VID whose account (`account_did`) exists here: an
-/// unknown VID, which anyone can name, costs no more fetches than before.
+/// again. Only when the VID itself has an account here, and names the same
+/// account as the challenge session (`account_did`): the gate is checked on
+/// the identifier that is re-resolved. An unknown VID, which anyone can name,
+/// costs no more fetches than before; a VID that is not the session's account
+/// is never re-resolved (the handler refuses that login anyway).
 async fn resolve_and_verify(
     store: &dyn MediatorStore,
     did_resolver: &DIDCacheClient,
@@ -270,8 +273,13 @@ async fn resolve_and_verify(
     if signing::verify(signed, signature, &resolved.signing_key).is_ok() {
         return Some(resolved);
     }
-    if crate::did_refresh::has_account(store, account_did).await
-        && crate::did_refresh::refresh_if_stale(did_resolver, vid).await
+    if affinidi_messaging_mediator_common::did_identity::same_account(vid, account_did)
+        && crate::did_refresh::has_account(store, vid).await
+        && crate::did_refresh::with_refresh(
+            vid,
+            crate::did_refresh::refresh_if_stale(did_resolver, vid),
+        )
+        .await
     {
         // A new `DidVidResolver`: the one above keeps the VID it read.
         if let Ok(fresh) = DidVidResolver::new(did_resolver.clone())
@@ -812,6 +820,35 @@ mod tests {
                     &client,
                     did,
                     did,
+                    &signed,
+                    &signature
+                )
+                .await
+                .is_none()
+            );
+            assert_eq!(web.calls(), 1, "the cached document only");
+        }
+
+        #[tokio::test]
+        async fn a_vid_that_is_not_the_session_account_is_not_re_resolved() {
+            let account = "did:web:tsp-login-account.example";
+            let vid_did = "did:web:tsp-login-other-vid.example";
+            let (old, new) = (PrivateVid::generate(vid_did), PrivateVid::generate(vid_did));
+            let web = SwappableWeb::default();
+            web.set(doc(vid_did, &old));
+            let client = web.client().await;
+            client.resolve(vid_did).await.unwrap();
+            web.set(doc(vid_did, &new));
+            // Both have accounts: the session's account must be the VID's.
+            let store = store(&[account, vid_did]).await;
+
+            let (signed, signature) = sign(vid_did, &new);
+            assert!(
+                resolve_and_verify(
+                    &store as &dyn MediatorStore,
+                    &client,
+                    vid_did,
+                    account,
                     &signed,
                     &signature
                 )
