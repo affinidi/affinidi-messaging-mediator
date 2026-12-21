@@ -155,6 +155,7 @@ mod tsp_paths {
     use super::MediatorTspIdentity;
     use affinidi_did_common::posture::CryptoPosture;
     use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+    use affinidi_messaging_mediator_common::store::MediatorStore;
     use affinidi_tsp::message::direct::{
         self, DecryptionKey, EncryptionKey, OpenedWith, PackedMessage, SigningKey, UnpackedMessage,
     };
@@ -209,7 +210,62 @@ mod tsp_paths {
         /// Otherwise: the scheme the signature names, the sender's key of that
         /// scheme, then every active key hybrid-first, and under `pq` neither an
         /// Ed25519 signature nor a classical or unencrypted message.
+        ///
+        /// A signature that does not verify under the sender's cached keys may
+        /// be a key rotation the cache has not seen: the sender's DID is
+        /// re-resolved once (bounded, see `crate::did_refresh`) and, if its
+        /// document changed, the message opened again. For a sender the
+        /// caller already trusts (the mediator's own VTA); a message from a
+        /// client goes through [`Self::open_from_client`].
         pub async fn open(
+            &self,
+            did_resolver: &DIDCacheClient,
+            raw: &[u8],
+            sender_did: &str,
+        ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
+            self.open_gated(did_resolver, raw, sender_did, None).await
+        }
+
+        /// [`Self::open`] for a message from a client: the sender's DID is
+        /// re-resolved only when it has an account in `accounts`, so a sender
+        /// naming a DID of its choosing costs no more fetches than before.
+        pub async fn open_from_client(
+            &self,
+            did_resolver: &DIDCacheClient,
+            raw: &[u8],
+            sender_did: &str,
+            accounts: &dyn MediatorStore,
+        ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
+            self.open_gated(did_resolver, raw, sender_did, Some(accounts))
+                .await
+        }
+
+        async fn open_gated(
+            &self,
+            did_resolver: &DIDCacheClient,
+            raw: &[u8],
+            sender_did: &str,
+            accounts: Option<&dyn MediatorStore>,
+        ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
+            match self.open_once(did_resolver, raw, sender_did).await {
+                Err(TspPathError::Crypto(TspError::Verification(e))) => {
+                    let known = match accounts {
+                        Some(store) => crate::did_refresh::has_account(store, sender_did).await,
+                        None => true,
+                    };
+                    if known && crate::did_refresh::refresh_if_stale(did_resolver, sender_did).await
+                    {
+                        tracing::debug!("TSP sender signature did not verify ({e}); retrying");
+                        self.open_once(did_resolver, raw, sender_did).await
+                    } else {
+                        Err(TspPathError::Crypto(TspError::Verification(e)))
+                    }
+                }
+                other => other,
+            }
+        }
+
+        async fn open_once(
             &self,
             did_resolver: &DIDCacheClient,
             raw: &[u8],

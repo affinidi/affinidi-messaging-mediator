@@ -43,13 +43,16 @@ use crate::{
     SharedData,
     common::session::{Session, SessionState},
 };
+use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::errors::{AppError, MediatorError, SuccessResponse};
+use affinidi_messaging_mediator_common::{log_pseudonym::redact_did_in, store::MediatorStore};
 use affinidi_messaging_sdk::messages::{
     AuthorizationResponse,
     problem_report::{ProblemReportScope, ProblemReportSorter},
 };
 use affinidi_tsp::DidVidResolver;
 use affinidi_tsp::crypto::signing;
+use affinidi_tsp::vid::ResolvedVid;
 use axum::{Json, extract::State};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use http::StatusCode;
@@ -236,6 +239,56 @@ impl FormRefusal {
     }
 }
 
+/// Resolve `vid`'s Ed25519 signing key from its DID document and verify
+/// `signature` over `signed` with it. `None` refuses the login; why is logged
+/// here (DID pseudonymised), never returned to the unauthenticated caller.
+///
+/// A signature that does not verify under the cached key may be a key
+/// rotation the cache has not seen: the VID is re-resolved once (bounded, see
+/// `crate::did_refresh`) and, if its document changed, the signature checked
+/// again. Only for a VID whose account (`account_did`) exists here: an
+/// unknown VID, which anyone can name, costs no more fetches than before.
+async fn resolve_and_verify(
+    store: &dyn MediatorStore,
+    did_resolver: &DIDCacheClient,
+    vid: &str,
+    account_did: &str,
+    signed: &[u8],
+    signature: &[u8; 64],
+) -> Option<ResolvedVid> {
+    let resolved = DidVidResolver::new(did_resolver.clone())
+        .resolve_did(vid)
+        .await
+        .map_err(|e| {
+            debug!(
+                did = %crate::log_events::did_log(vid),
+                "TSP login refused: couldn't resolve the VID's keys: {}",
+                redact_did_in(&e.to_string(), vid)
+            );
+        })
+        .ok()?;
+    if signing::verify(signed, signature, &resolved.signing_key).is_ok() {
+        return Some(resolved);
+    }
+    if crate::did_refresh::has_account(store, account_did).await
+        && crate::did_refresh::refresh_if_stale(did_resolver, vid).await
+    {
+        // A new `DidVidResolver`: the one above keeps the VID it read.
+        if let Ok(fresh) = DidVidResolver::new(did_resolver.clone())
+            .resolve_did(vid)
+            .await
+            && signing::verify(signed, signature, &fresh.signing_key).is_ok()
+        {
+            return Some(fresh);
+        }
+    }
+    debug!(
+        did = %crate::log_events::did_log(vid),
+        "TSP login refused: the challenge signature did not verify"
+    );
+    None
+}
+
 /// Authentication step 2/2 for a TSP client: verify the signed challenge and
 /// mint the access + refresh JWT pair.
 pub async fn tsp_authentication_response(
@@ -342,22 +395,6 @@ pub async fn tsp_authentication_response(
             )
         })?;
 
-        // Resolve the VID → its Ed25519 signing key from the DID document.
-        let resolver = DidVidResolver::new(state.did_resolver.clone());
-        let resolved = resolver.resolve_did(&body.vid).await.map_err(|e| {
-            MediatorError::problem(
-                error_codes::AUTH_TSP_STATEMENT_INVALID,
-                &body.session_id,
-                None,
-                ProblemReportSorter::Error,
-                ProblemReportScope::Protocol,
-                "authentication.tsp.resolve",
-                "Couldn't resolve the VID's keys: {1}",
-                vec![e.to_string()],
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
-
         // Verify the signature over what this form signs: the statement
         // rebuilt from the issued challenge, this session and the request's
         // fields, or (older form, operator opt-in) the challenge alone. This
@@ -377,7 +414,18 @@ pub async fn tsp_authentication_response(
             ),
             Form::Unbound => session.challenge.as_bytes().to_vec(),
         };
-        signing::verify(&signed, &signature, &resolved.signing_key).map_err(|_| {
+        // Every refusal looks the same to the caller, whatever failed: no
+        // resolver detail reaches an unauthenticated client.
+        let resolved = resolve_and_verify(
+            &*state.database,
+            &state.did_resolver,
+            &body.vid,
+            &session.did,
+            &signed,
+            &signature,
+        )
+        .await
+        .ok_or_else(|| {
             MediatorError::problem(
                 error_codes::MESSAGE_UNPACK_FAILED,
                 &body.session_id,
@@ -662,5 +710,140 @@ mod tests {
 
         let elsewhere = signing::sign(&statement(OTHER_MEDIATOR), &vid_keys.signing_key).unwrap();
         assert!(signing::verify(&expected, &elsewhere, &resolved.signing_key).is_err());
+    }
+
+    /// The login's resolve-and-verify step against a `did:web` served by a
+    /// test resolver: a rotated key is found first time for an account, and
+    /// nobody else makes the mediator fetch a DID twice.
+    #[cfg(feature = "memory-backend")]
+    mod rotation {
+        use super::super::resolve_and_verify;
+        use super::{MEDIATOR, NOW, signed_statement_bytes};
+        use crate::did_refresh::tests::SwappableWeb;
+        use crate::store::MemoryStore;
+        use affinidi_encoding::{ED25519_PUB, X25519_PUB, encode_multikey};
+        use affinidi_messaging_mediator_common::did_identity::did_hash;
+        use affinidi_messaging_mediator_common::store::{MediatorStore, MediatorStoreExt};
+        use affinidi_messaging_sdk::protocols::mediator::acls::MediatorACLSet;
+        use affinidi_tsp::PrivateVid;
+        use affinidi_tsp::crypto::signing;
+
+        fn doc(did: &str, vid: &PrivateVid) -> serde_json::Value {
+            let sig = format!("{did}#sig");
+            let enc = format!("{did}#enc");
+            serde_json::json!({
+                "id": did,
+                "verificationMethod": [
+                    {
+                        "id": sig, "type": "Multikey", "controller": did,
+                        "publicKeyMultibase": encode_multikey(ED25519_PUB, &vid.verifying_key),
+                    },
+                    {
+                        "id": enc, "type": "Multikey", "controller": did,
+                        "publicKeyMultibase": encode_multikey(X25519_PUB, &vid.encryption_key),
+                    },
+                ],
+                "authentication": [sig],
+                "keyAgreement": [enc],
+            })
+        }
+
+        fn sign(did: &str, vid: &PrivateVid) -> (Vec<u8>, [u8; 64]) {
+            let signed =
+                signed_statement_bytes("challenge", "Ab3dEf6hIj9k", did, MEDIATOR, NOW, NOW + 60);
+            let signature = signing::sign(&signed, &vid.signing_key).unwrap();
+            (signed, signature)
+        }
+
+        async fn store(accounts: &[&str]) -> MemoryStore {
+            let store = MemoryStore::new();
+            let acls = MediatorACLSet::from_string_ruleset("ALLOW_ALL").unwrap();
+            for did in accounts {
+                store
+                    .account_add(&did_hash(did), &acls, None)
+                    .await
+                    .unwrap();
+            }
+            store
+        }
+
+        #[tokio::test]
+        async fn a_known_account_whose_key_rotated_logs_in_first_time() {
+            let did = "did:web:tsp-login-rotated.example";
+            let (old, new) = (PrivateVid::generate(did), PrivateVid::generate(did));
+            let web = SwappableWeb::default();
+            web.set(doc(did, &old));
+            let client = web.client().await;
+            client.resolve(did).await.unwrap();
+            web.set(doc(did, &new));
+            let store = store(&[did]).await;
+
+            let (signed, signature) = sign(did, &new);
+            let resolved = resolve_and_verify(
+                &store as &dyn MediatorStore,
+                &client,
+                did,
+                did,
+                &signed,
+                &signature,
+            )
+            .await
+            .expect("the first login after a rotation succeeds");
+            assert_eq!(resolved.signing_key, new.verifying_key);
+            assert_eq!(web.calls(), 2, "one forced re-resolution");
+        }
+
+        #[tokio::test]
+        async fn an_unknown_did_with_a_bad_signature_costs_no_extra_resolution() {
+            let did = "did:web:tsp-login-unknown.example";
+            let (old, new) = (PrivateVid::generate(did), PrivateVid::generate(did));
+            let web = SwappableWeb::default();
+            web.set(doc(did, &old));
+            let client = web.client().await;
+            client.resolve(did).await.unwrap();
+            // Even a genuine rotation is not re-resolved without an account.
+            web.set(doc(did, &new));
+            let store = store(&[]).await;
+
+            let (signed, signature) = sign(did, &new);
+            assert!(
+                resolve_and_verify(
+                    &store as &dyn MediatorStore,
+                    &client,
+                    did,
+                    did,
+                    &signed,
+                    &signature
+                )
+                .await
+                .is_none()
+            );
+            assert_eq!(web.calls(), 1, "the cached document only");
+        }
+
+        #[tokio::test]
+        async fn an_unresolvable_vid_is_refused_without_detail() {
+            let did = "did:web:tsp-login-missing.example";
+            let vid = PrivateVid::generate(did);
+            let web = SwappableWeb::default();
+            let client = web.client().await;
+            let store = store(&[did]).await;
+
+            let (signed, signature) = sign(did, &vid);
+            // `None`: the handler answers it with the same fixed refusal as a
+            // bad signature, carrying no resolver text.
+            assert!(
+                resolve_and_verify(
+                    &store as &dyn MediatorStore,
+                    &client,
+                    did,
+                    did,
+                    &signed,
+                    &signature
+                )
+                .await
+                .is_none()
+            );
+        }
     }
 }
