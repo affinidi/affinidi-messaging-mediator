@@ -146,9 +146,7 @@ tsp = [
   "dep:trust-tasks-rs",
   "dep:trust-tasks-proof",
   "dep:affinidi-data-integrity",
-  # The TSP binding envelope (`vta_sdk::tsp_binding`) the VTA loopback refresh
-  # wraps its request in and opens the VTA's reply from.
-  "vta-sdk?/tsp",
+  # Never `vta-sdk?/tsp` here: see the `vta-sdk` dependency.
 ]
 
 ## Secret storage backends — forwarded to `mediator-common`'s `secrets-*`
@@ -245,7 +243,13 @@ affinidi-task-utils = "0.2"
 ## a second `trust-tasks-rs` (0.2.57, from vta-sdk 0.21.6) in this workspace's
 ## lockfile long after everything else had moved to 0.9. A bounded range is a
 ## tax that comes due silently; prefer a caret and move it deliberately.
-vta-sdk = { workspace = true, features = ["integration"], optional = true }
+##
+## `tsp` (the binding envelope, `vta_sdk::tsp_binding`, the VTA loopback refresh
+## uses) is on here, not as `vta-sdk?/tsp` under this crate's `tsp` feature.
+## Cargo records an optional dependency a weak feature names in the *consumer's*
+## lockfile even when nothing enables it, so that line put a stale registry
+## `vta-sdk` back in VTI's Cargo.lock (0.69 to 0.71.0) with `vta` off.
+vta-sdk = { workspace = true, features = ["integration", "tsp"], optional = true }
 
 # ── Web Framework ────────────────────────────────────────────────────────
 axum = { workspace = true, features = ["ws"] }
