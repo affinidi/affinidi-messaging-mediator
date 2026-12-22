@@ -6,6 +6,10 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
+## 0.71.1 (2026-12-22)
+
+- fix(mediator): a library consumer no longer locks an unused vta-sdk (#488)
+
 ## 0.71.0 (2026-12-22)
 
 ### Changed — A one-line configuration summary at start, and quieter routine requests
