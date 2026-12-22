@@ -285,7 +285,7 @@ impl App {
                     .set_notice("the account's settings are still loading", true),
             },
             KeyCode::Char('o') => self.set_target(None),
-            KeyCode::Char('i') => {
+            KeyCode::Enter | KeyCode::Char('i') => {
                 if let Some(m) = self.s.messages.selected() {
                     let (id, target) = (m.msg_id.to_string(), self.s.target.clone());
                     self.request(Job::Inspect, true, move |c| async move {
