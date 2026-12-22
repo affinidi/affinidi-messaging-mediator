@@ -16,7 +16,7 @@ use async_trait::async_trait;
 /// How long a sign-in challenge waits for its answer. Anyone can ask for one,
 /// and each stores the DID it was asked for (up to 8 KB) until it is answered or
 /// this passes, so it is kept to what a client needs to sign and reply.
-pub const CHALLENGE_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+const CHALLENGE_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Algorithms built on the capability traits, the same for every backend.
 ///
@@ -521,7 +521,7 @@ pub trait MediatorStoreExt: MediatorStore {
 
     /// Legacy: `create_session` was the original challenge-creation
     /// entry point. Maps onto [`put_session`](crate::store::SessionStore::put_session) with
-    /// [`CHALLENGE_SESSION_TTL`] and bumps the `SessionsCreated` counter (which the original
+    /// a 3-minute TTL and bumps the `SessionsCreated` counter (which the original
     /// implementation did inline).
     async fn create_session(&self, session: &Session) -> Result<(), MediatorError> {
         self.put_session(session, CHALLENGE_SESSION_TTL).await?;
