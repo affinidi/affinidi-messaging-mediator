@@ -394,6 +394,7 @@ pub(crate) struct State {
 
 impl State {
     pub fn new(session: Session, tab: Tab, link: Option<ConnState>) -> Self {
+        let mediator_hash = sha256::digest(&session.mediator_did);
         Self {
             session,
             depth: ColorDepth::detect(),
@@ -423,7 +424,7 @@ impl State {
             pqc: None,
             pqc_loaded: None,
             pqc_table: TableState::default().with_selected(Some(0)),
-            monitor: MonitorPane::new(),
+            monitor: MonitorPane::new(mediator_hash),
             popup: None,
             notice: None,
             notice_at: None,

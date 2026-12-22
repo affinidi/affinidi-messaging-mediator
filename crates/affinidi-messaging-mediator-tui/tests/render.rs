@@ -391,8 +391,8 @@ async fn logs_stay_off_the_screen_and_the_monitor_scrolls_back() {
         settle(&mut app, Duration::from_millis(300)).await;
         terminal.draw(|f| app.render(f, f.area())).unwrap();
         let s = screen(&terminal);
-        // Two lines a message (received, stored) against an 11-row pane.
-        if seen(&s) >= 12 {
+        // A line a message: more than fits in the pane.
+        if seen(&s) >= 30 {
             break s;
         }
         assert!(
@@ -482,10 +482,10 @@ async fn logs_stay_off_the_screen_and_the_monitor_scrolls_back() {
     );
 }
 
-/// The messages the monitor's title says it has seen.
+/// The messages between accounts the monitor's title says it has seen.
 fn seen(screen: &str) -> u64 {
     let at = screen
-        .find(" msgs ·")
+        .find(" messages ·")
         .unwrap_or_else(|| panic!("the monitor's count:\n{screen}"));
     screen[..at]
         .rsplit(' ')

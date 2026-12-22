@@ -23,6 +23,8 @@ mod monitor;
 mod popup;
 mod screens;
 mod state;
+mod track_view;
+mod tracks;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1011,7 +1013,8 @@ impl App {
             if now_please || (dirty && last_draw.elapsed() >= FRAME) {
                 terminal.draw(|f| self.render(f, f.area()))?;
                 last_draw = Instant::now();
-                (now_please, dirty) = (false, false);
+                // The flow view moves for a moment after each message.
+                (now_please, dirty) = (false, self.s.monitor.moving(last_draw));
             }
             let log_changed = async {
                 match &logs {

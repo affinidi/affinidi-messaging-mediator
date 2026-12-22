@@ -2,6 +2,7 @@
 //! lines are drawn.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use affinidi_messaging_mediator_admin::{
     MonitorEvent, MonitorFilter, MonitorUpdate, specs,
 };
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
@@ -18,8 +19,16 @@ use tokio::sync::mpsc;
 
 use super::format::{fit, fit_width, human_bytes, human_secs, label, time_of};
 use super::state::State;
+use super::track_view::{
+    class_tag, protocol_tag, render_flow, render_messages, render_side, stage_color,
+};
+use super::tracks::{Track, Tracks};
 use super::{App, Update};
 use crate::tally::{EnvelopeMix, ProtocolMix, TrafficTally};
+
+/// How long a note (batches lost, the connection back) stays above the
+/// messages; the steps keep it for good.
+const NOTICE: Duration = Duration::from_secs(60);
 
 /// A feed this long without even a heartbeat (the mediator sends one every
 /// 30 s) is taken as gone, the way a mediator restart leaves it, and replaced.
@@ -44,9 +53,58 @@ pub(crate) enum MonitorLine {
     },
 }
 
+/// What the monitor shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum View {
+    /// One row a message, its steps as a track.
+    Messages,
+    /// Every step as its own line, as it came.
+    Steps,
+    /// Who is sending to whom.
+    Flow,
+    /// Per-account totals.
+    Totals,
+}
+
+impl View {
+    const ALL: [Self; 4] = [Self::Messages, Self::Steps, Self::Flow, Self::Totals];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Messages => "messages",
+            Self::Steps => "steps",
+            Self::Flow => "flow",
+            Self::Totals => "totals",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|v| *v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Two accounts, whichever way a message goes between them.
+type Pair = (Option<String>, Option<String>);
+
 /// The monitor pane.
 pub(crate) struct MonitorPane {
     pub visible: bool,
+    /// The monitor has the whole screen, with more of each message.
+    pub full: bool,
+    pub view: View,
+    /// The traffic by message.
+    pub tracks: Tracks,
+    /// Show traffic with the mediator itself among the messages.
+    pub show_control: bool,
+    /// Show the messages between these two accounts only.
+    pub only_pair: Option<Pair>,
+    /// The selected message; `None` follows new traffic.
+    pub selected: Option<u64>,
+    /// The last message on screen while one is selected, so that new traffic
+    /// does not move what is being read.
+    window_end: Option<u64>,
+    notice: Option<(Instant, Line<'static>)>,
     /// A feed task is running (the pane may still be resubscribing).
     pub running: bool,
     pub failures_only: bool,
@@ -57,8 +115,6 @@ pub(crate) struct MonitorPane {
     pub watching: String,
     /// Totals since the monitor (re)started.
     pub tally: TrafficTally,
-    /// Show the per-account totals instead of the live lines.
-    pub show_totals: bool,
     /// Lines scrolled back from the newest; 0 follows new traffic.
     pub back: usize,
     /// Rows the pane showed last frame: a page, for scrolling.
@@ -73,9 +129,17 @@ pub(crate) struct MonitorPane {
 }
 
 impl MonitorPane {
-    pub fn new() -> Self {
+    pub fn new(mediator_hash: String) -> Self {
         Self {
             visible: false,
+            full: false,
+            view: View::Messages,
+            tracks: Tracks::new(mediator_hash),
+            show_control: false,
+            only_pair: None,
+            selected: None,
+            window_end: None,
+            notice: None,
             running: false,
             failures_only: false,
             lines: VecDeque::new(),
@@ -84,13 +148,100 @@ impl MonitorPane {
             last_seen: None,
             watching: String::new(),
             tally: TrafficTally::new(Instant::now()),
-            show_totals: false,
             back: 0,
             page: 0,
             retry_at: None,
             link_down: false,
             envelopes_reported: None,
         }
+    }
+
+    /// The messages the view lists, oldest first.
+    pub fn rows(&self) -> Vec<u64> {
+        self.tracks
+            .list(self.show_control)
+            .filter(|(_, t)| {
+                self.only_pair
+                    .as_ref()
+                    .is_none_or(|(a, b)| t.between(a.as_deref(), b.as_deref()))
+            })
+            .map(|(serial, _)| serial)
+            .collect()
+    }
+
+    /// Which of `rows` to show in `height` lines: the newest, or, with one
+    /// selected, the lines shown last, moved only as far as it takes to keep
+    /// the selected one among them.
+    pub fn window(&mut self, rows: &[u64], height: usize) -> Range<usize> {
+        let at = |serial: u64| rows.partition_point(|r| *r < serial);
+        let end = match self.selected {
+            None => rows.len(),
+            Some(selected) => {
+                let selected = at(selected).min(rows.len().saturating_sub(1));
+                let end = self.window_end.map_or(rows.len(), |e| at(e) + 1);
+                end.clamp(selected + 1, selected + height.max(1))
+                    .max(height)
+                    .min(rows.len())
+            }
+        };
+        self.window_end = end.checked_sub(1).map(|i| rows[i]);
+        end.saturating_sub(height)..end
+    }
+
+    pub fn selected_track(&self) -> Option<&Track> {
+        self.tracks.get(self.selected?)
+    }
+
+    /// Move back `by` rows of what is shown (negative: towards the newest).
+    /// Past the newest message it follows new traffic again.
+    pub fn move_back(&mut self, by: i64) {
+        if self.view != View::Messages {
+            return self.scroll(by);
+        }
+        let rows = self.rows();
+        let newest = rows.len() as i64 - 1;
+        let at = match self.selected {
+            // The first step back takes up the newest.
+            None => newest + 1,
+            Some(s) => rows.partition_point(|r| *r < s) as i64,
+        };
+        let to = at.saturating_sub(by);
+        self.selected = (newest >= 0 && to <= newest).then(|| rows[to.max(0) as usize]);
+    }
+
+    /// Follow new traffic.
+    pub fn follow(&mut self) {
+        self.back = 0;
+        self.selected = None;
+    }
+
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+        self.follow();
+    }
+
+    /// List only the messages between the selected one's two accounts, or
+    /// everyone's again.
+    pub fn toggle_pair(&mut self) {
+        self.only_pair = match self.only_pair {
+            Some(_) => None,
+            None => self
+                .selected_track()
+                .map(|t| (t.from.clone(), t.to.clone())),
+        };
+    }
+
+    /// Whether the picture changes with time alone.
+    pub fn moving(&self, now: Instant) -> bool {
+        self.visible && self.view == View::Flow && self.tracks.pulsing(now)
+    }
+
+    /// The last note, while it is recent.
+    pub fn recent_notice(&self, now: Instant) -> Option<Line<'static>> {
+        self.notice
+            .as_ref()
+            .filter(|(at, _)| now.duration_since(*at) < NOTICE)
+            .map(|(_, line)| line.clone())
     }
 
     /// Scroll `by` lines towards older traffic (negative: newer).
@@ -115,10 +266,9 @@ impl MonitorPane {
 
     /// A coloured note line (kept even while the pane is hidden).
     pub fn note(&mut self, text: String, color: Color) {
-        self.push(MonitorLine::Note(Line::styled(
-            text,
-            Style::default().fg(color),
-        )));
+        let line = Line::styled(text, Style::default().fg(color));
+        self.notice = Some((Instant::now(), line.clone()));
+        self.push(MonitorLine::Note(line));
     }
 
     /// The feed is between subscriptions: one line, counting the attempts.
@@ -132,6 +282,7 @@ impl MonitorPane {
             }
             _ => 1,
         };
+        self.notice = Some((Instant::now(), retry_line(&reason, attempts)));
         self.push(MonitorLine::Retry { reason, attempts });
     }
 }
@@ -142,7 +293,19 @@ impl App {
         if self.s.monitor.visible {
             self.start_monitor();
         } else {
+            self.s.monitor.full = false;
             self.stop_monitor();
+        }
+    }
+
+    /// Give the monitor the whole screen, opening it if it is closed, or
+    /// give the screen back.
+    pub(crate) fn toggle_full_monitor(&mut self) {
+        if !self.s.monitor.visible {
+            self.toggle_monitor();
+            self.s.monitor.full = true;
+        } else {
+            self.s.monitor.full = !self.s.monitor.full;
         }
     }
 
@@ -159,6 +322,7 @@ impl App {
         let s = &mut self.s;
         // New subscription, new totals.
         s.monitor.tally = TrafficTally::new(Instant::now());
+        s.monitor.tracks.restart();
         s.monitor.envelopes_reported = None;
         let one = match (&s.target, s.tab) {
             (Some(t), super::Tab::Account) => Some(t.clone()),
@@ -222,6 +386,7 @@ impl App {
                 for e in events {
                     if !self.is_own_console_traffic(&e) {
                         self.s.monitor.tally.record(&e, Instant::now());
+                        self.s.monitor.tracks.record(&e, Instant::now());
                         self.s.monitor.push(MonitorLine::Event(e));
                     }
                 }
@@ -372,35 +537,54 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
     };
     let now = Instant::now();
     let tally = &m.tally;
+    // The mix is of messages between accounts: the control traffic would
+    // drown it.
+    let tracks = &m.tracks;
     let title = Line::from(vec![
         Span::raw(format!(" Traffic — {} ", m.watching)),
+        Span::styled(
+            format!("[{}] ", m.view.name()),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
         alive,
         Span::styled(
             format!(
-                "  {} msgs · {:.1}/s (now {:.1}/s) · {}",
+                "  {} messages · {} arrivals, {:.1}/s · {}",
+                tracks.messages,
                 tally.messages,
-                tally.rate(now),
                 tally.rate_now(now),
                 human_secs(Some(now.duration_since(tally.started()).as_secs())),
             ),
             Style::default().fg(Color::Cyan),
         ),
-        Span::raw(if m.failures_only {
-            "  failures only "
-        } else {
-            " "
-        }),
+        Span::styled(
+            if m.failures_only {
+                "  failures only"
+            } else {
+                ""
+            },
+            Style::default().fg(Color::Red),
+        ),
+        Span::styled(
+            if m.only_pair.is_some() {
+                "  one conversation"
+            } else {
+                ""
+            },
+            Style::default().fg(Color::Yellow),
+        ),
+        Span::raw(" "),
     ]);
     // The mix goes on the bottom edge: on one top line with the rate it was
     // wider than the pane, and the post-quantum share — what this pane is
     // read for — was the part cut off. Protection first, then protocols.
     let mix = Line::from(vec![
         Span::styled(
-            envelope_mix(&tally.envelopes, m.envelopes_reported),
+            envelope_mix(&tracks.envelopes, m.envelopes_reported),
             Style::default().fg(Color::Green),
         ),
         Span::styled(
-            protocol_mix(&tally.protocols),
+            protocol_mix(&tracks.protocols),
             Style::default().fg(Color::Blue),
         ),
         Span::raw(format!(" dropped {}  lost {} ", m.dropped, m.gaps)),
@@ -410,20 +594,50 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
         .title(title)
         .title_bottom(mix.left_aligned());
     // On the bottom edge: the title is often wider than the pane.
-    if m.back > 0 && !m.show_totals {
+    let newer = match m.view {
+        View::Messages => m.selected.map(|s| {
+            let rows = m.rows();
+            rows.len() - rows.partition_point(|r| *r <= s)
+        }),
+        View::Steps => (m.back > 0).then_some(m.back),
+        View::Flow | View::Totals => None,
+    };
+    if let Some(newer) = newer {
         block = block.title_bottom(
             Line::styled(
-                format!(" ⏸ {} newer · End to follow ", m.back),
+                format!(" ⏸ {newer} newer · End to follow "),
                 Style::default().fg(Color::Black).bg(Color::Yellow),
             )
             .right_aligned(),
         );
     }
-    if m.show_totals {
-        render_totals(f, area, s, block, now);
-        return;
-    }
     let inner = block.inner(area);
+    match m.view {
+        View::Totals => return render_totals(f, area, s, block, now),
+        View::Flow => {
+            f.render_widget(block, area);
+            return render_flow(f, inner, s, now);
+        }
+        View::Messages => {
+            f.render_widget(block, area);
+            // Beside the list where there is room for both.
+            if s.monitor.full && inner.width >= 130 {
+                let [list, side] =
+                    Layout::horizontal([Constraint::Min(80), Constraint::Length(60)]).areas(inner);
+                render_messages(f, list, s, now);
+                render_side(f, side, s, now);
+            } else if s.monitor.full && s.monitor.selected.is_some() && inner.height >= 36 {
+                let [list, side] =
+                    Layout::vertical([Constraint::Min(12), Constraint::Length(22)]).areas(inner);
+                render_messages(f, list, s, now);
+                render_side(f, side, s, now);
+            } else {
+                render_messages(f, inner, s, now);
+            }
+            return;
+        }
+        View::Steps => {}
+    }
     let height = inner.height as usize;
     // Sender and recipient as aligned columns, sharing what the fixed
     // columns (time, stage, protocol, channel, size) leave.
@@ -440,19 +654,23 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
             MonitorLine::Event(e) => event_line(e, &s.book, name_w),
             MonitorLine::Membership(e) => membership_line(e, &s.book, name_w),
             MonitorLine::Note(line) => line.clone(),
-            // The count ahead of the reason, which is often a long error
-            // the pane cuts off.
-            MonitorLine::Retry { reason, attempts } => Line::styled(
-                match attempts {
-                    1 => format!("── monitor interrupted: {reason} ──"),
-                    n => format!("── monitor interrupted ×{n}: {reason} ──"),
-                },
-                Style::default().fg(Color::Yellow),
-            ),
+            MonitorLine::Retry { reason, attempts } => retry_line(reason, *attempts),
         })
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), area);
     s.monitor.page = height;
+}
+
+/// The feed's interruption, the count ahead of the reason, which is often a
+/// long error the pane cuts off.
+fn retry_line(reason: &str, attempts: u32) -> Line<'static> {
+    Line::styled(
+        match attempts {
+            1 => format!("── monitor interrupted: {reason} ──"),
+            n => format!("── monitor interrupted ×{n}: {reason} ──"),
+        },
+        Style::default().fg(Color::Yellow),
+    )
 }
 
 /// The monitor's per-account totals: the busiest accounts since it started.
@@ -571,29 +789,15 @@ fn envelope_mix(mix: &EnvelopeMix, reported: Option<bool>) -> String {
 /// An event's envelope class as a fixed-width tag, coloured by strength:
 /// blank where the event carries none.
 fn envelope_tag(e: &MonitorEvent) -> Span<'static> {
-    use specs::monitor::event::v0_4::{EnvelopeProtection, PqKem};
-    let (tag, color) = match (e.envelope, e.pq_kem) {
-        (Some(EnvelopeProtection::PqHybrid), Some(PqKem::Mlkem1024)) => ("PQ-1024", Color::Green),
-        (Some(EnvelopeProtection::PqHybrid), Some(PqKem::Mlkem768)) => ("PQ-768", Color::Green),
-        (Some(EnvelopeProtection::PqHybrid), _) => ("PQ", Color::Green),
-        (Some(EnvelopeProtection::Classical), _) => ("classic", Color::Yellow),
-        (Some(EnvelopeProtection::Unencrypted), _) => ("plain", Color::Red),
-        _ => ("", Color::Reset),
-    };
+    let (tag, color) = class_tag(e.envelope, e.pq_kem);
     Span::styled(format!("{tag:<8}"), Style::default().fg(color))
 }
 
 /// One monitor event as a coloured line.
 pub(crate) fn event_line(e: &MonitorEvent, book: &AddressBook, name_w: usize) -> Line<'static> {
-    use specs::monitor::event::v0_4::{TrafficDirection, TrafficStage};
-    let color = match e.stage {
-        TrafficStage::Refused => Color::Red,
-        TrafficStage::Delivered => Color::Green,
-        TrafficStage::Forwarded => Color::Cyan,
-        TrafficStage::Stored => Color::Blue,
-        TrafficStage::Deleted | TrafficStage::Purged | TrafficStage::Expired => Color::Magenta,
-        _ => Color::Reset,
-    };
+    use specs::monitor::event::v0_4::TrafficDirection;
+    let color = stage_color(e.stage);
+    let (wire, wire_color) = protocol_tag(e.protocol);
     let arrow = match e.direction {
         TrafficDirection::Inbound => "▶",
         TrafficDirection::Outbound => "◀",
@@ -612,11 +816,8 @@ pub(crate) fn event_line(e: &MonitorEvent, book: &AddressBook, name_w: usize) ->
             format!("{:<9}", e.stage.to_string()),
             Style::default().fg(color),
         ),
-        Span::raw(format!(
-            " {:<9} {:<9} ",
-            e.protocol.to_string(),
-            e.channel.to_string()
-        )),
+        Span::styled(format!(" {wire:<9} "), Style::default().fg(wire_color)),
+        Span::raw(format!("{:<9} ", e.channel.to_string())),
         envelope_tag(e),
         Span::raw(format!(
             "{} → {} ",

@@ -177,12 +177,6 @@ pub(crate) async fn handle_inbound_tsp(
         })?;
     // The key that opened it says the class, whatever the layer's length.
     crate::monitor::tsp_receiver_key(Some(opened.is_post_quantum()));
-    if !matches!(
-        unpacked.message_type,
-        TspMessageType::Routed | TspMessageType::Nested
-    ) {
-        crate::monitor::envelope_unopened();
-    }
 
     if let Some(refused) = member_refusal
         && !matches!(
@@ -321,7 +315,6 @@ pub(crate) async fn handle_inbound_tsp(
             | RoutePlan::Reseal { inner, .. }
             | RoutePlan::DeliverLocal { inner, .. }) = &plan;
             crate::monitor::peeled_tsp_layer(inner);
-            crate::monitor::envelope_unopened();
 
             match plan {
                 // Last relay hop: `next` is the final recipient named in the route
@@ -424,7 +417,6 @@ pub(crate) async fn handle_inbound_tsp(
                 )
             })?;
             crate::monitor::peeled_tsp_layer(&unpacked.payload);
-            crate::monitor::envelope_unopened();
             // The inner receiver is the far endpoint's own VID — `VID_b2` in
             // §5.3.3's notation — so it is used to route and then dropped,
             // never written to the durable queue.
@@ -458,6 +450,7 @@ pub(crate) async fn handle_inbound_tsp(
         // here — they took the `receiver != mediator` opaque pass-through above.
         TspMessageType::Direct | TspMessageType::Control => {
             if let Some(doc) = trust_tasks::parse_if_served(&unpacked.payload) {
+                crate::monitor::addressed_to_mediator(&doc.type_uri.to_string(), false);
                 // The proof is verified over the payload as sent, not as
                 // re-serialised from `doc`. It already parsed as a document,
                 // so it parses as JSON.
@@ -718,7 +711,6 @@ pub(super) async fn deliver_opaque(
         };
         delivery.check_pq(session, class, None)?;
     }
-    crate::monitor::envelope_unopened();
 
     // Store in the form the recipient's protocol expects, so a pickup client can
     // recognise and decode it. A TSP message is stored as base64url(qb2) = its

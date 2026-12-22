@@ -86,7 +86,7 @@ impl ProtocolMix {
         (total > 0).then(|| self.tsp as f64 * 100.0 / total as f64)
     }
 
-    fn record(&mut self, protocol: WireProtocol) {
+    pub(crate) fn record(&mut self, protocol: WireProtocol) {
         let slot = match protocol {
             WireProtocol::Didcomm => &mut self.didcomm,
             WireProtocol::DidcommV1 => &mut self.didcomm_v1,
@@ -132,7 +132,7 @@ impl EnvelopeMix {
         (classified > 0).then(|| self.pq_hybrid as f64 * 100.0 / classified as f64)
     }
 
-    fn record(&mut self, envelope: Option<EnvelopeProtection>, kem: Option<PqKem>) {
+    pub(crate) fn record(&mut self, envelope: Option<EnvelopeProtection>, kem: Option<PqKem>) {
         let slot = match envelope {
             Some(EnvelopeProtection::PqHybrid) => {
                 match kem {

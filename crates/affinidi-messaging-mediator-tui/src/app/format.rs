@@ -53,6 +53,11 @@ pub(crate) fn time_of(at: &Rfc3339Timestamp) -> String {
     local(at, "%H:%M:%S")
 }
 
+/// A time of day to the millisecond, local: `HH:MM:SS.mmm`.
+pub(crate) fn time_ms(at: &Rfc3339Timestamp) -> String {
+    local(at, "%H:%M:%S.%3f")
+}
+
 /// An audit time, local: `MM-DD HH:MM:SS`.
 pub(crate) fn when_of(at: &Rfc3339Timestamp) -> String {
     local(at, "%m-%d %H:%M:%S")
