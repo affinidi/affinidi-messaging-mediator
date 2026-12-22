@@ -155,6 +155,9 @@ fn render_help(f: &mut Frame, area: Rect, s: &State, scroll: u16) {
         }
         text.push(Line::raw(""));
     }
+    if s.monitor.visible {
+        text.extend(super::track_view::guide());
+    }
     let w = area.width.saturating_sub(8).min(100);
     let h = area.height.saturating_sub(2);
     let rect = Rect::new(

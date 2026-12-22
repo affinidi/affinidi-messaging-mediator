@@ -12,8 +12,10 @@ pub(crate) enum Scope {
     On(&'static [Tab]),
     /// On the Config screen, for a session that may change the configuration.
     ConfigChange,
-    /// While the monitor pane is open.
+    /// While the monitor is open.
     Monitor,
+    /// While the monitor has the whole screen.
+    FullMonitor,
 }
 
 /// One key (or set of keys) and what it does.
@@ -27,7 +29,7 @@ pub(crate) struct Binding {
     pub hint: &'static str,
 }
 
-use Scope::{ConfigChange, Everywhere, Monitor, On};
+use Scope::{ConfigChange, Everywhere, FullMonitor, Monitor, On};
 
 const fn k(keys: &'static str, hint: &'static str, does: &'static str, scope: Scope) -> Binding {
     Binding {
@@ -90,11 +92,16 @@ pub(crate) const KEYMAP: &[Binding] = &[
     k("p", "principal's", "the selected grant's principal's grants", On(GRANTS)),
     k("g", "member's", "the selected grant's member's grants", On(GRANTS)),
     k("]", "more", "load the next page (also on reaching the last row)", On(PAGED)),
-    k("t", "totals", "the monitor's live lines ↔ its per-account totals", Monitor),
-    k("PgUp PgDn", "scroll", "scroll the monitor back (also ⇧↑ ⇧↓)", Monitor),
-    k("Home End", "", "the oldest monitor line kept / follow new traffic", Monitor),
+    k("↑↓", "select", "select a message: the others between the same two accounts are marked", FullMonitor),
+    k("⏎", "only these two", "list only the selected message's two accounts, or everyone's again", FullMonitor),
+    k("v", "view", "the next view: messages, steps, flow between accounts, totals", Monitor),
+    k("C", "control", "show or hide traffic with the mediator itself among the messages", Monitor),
+    k("t", "", "the monitor's messages ↔ its per-account totals", Monitor),
+    k("PgUp PgDn", "scroll", "go back through the monitor (also ⇧↑ ⇧↓)", Monitor),
+    k("Home End", "", "the oldest traffic kept / follow new traffic", Monitor),
     k("?", "help", "every key", Everywhere),
     k("m", "monitor", "show or hide the traffic monitor", Everywhere),
+    k("M", "full screen", "give the traffic monitor the whole screen, or give it back (also Esc)", Everywhere),
     k("y", "copy id", "copy the selected row's full hash or DID (OSC 52)", Everywhere),
     k("n", "name", "name an account", Everywhere),
     k("r", "refresh", "refresh now", Everywhere),
@@ -113,6 +120,8 @@ pub(crate) const KEYMAP: &[Binding] = &[
 pub(crate) struct Context {
     pub tab: Tab,
     pub monitor: bool,
+    /// The monitor covers the screen, whose keys are off.
+    pub full: bool,
     pub can_patch: bool,
 }
 
@@ -120,9 +129,10 @@ impl Scope {
     fn applies(self, cx: Context) -> bool {
         match self {
             Everywhere => true,
-            On(tabs) => tabs.contains(&cx.tab),
-            ConfigChange => cx.tab == Tab::Config && cx.can_patch,
+            On(tabs) => !cx.full && tabs.contains(&cx.tab),
+            ConfigChange => !cx.full && cx.tab == Tab::Config && cx.can_patch,
             Monitor => cx.monitor,
+            FullMonitor => cx.full,
         }
     }
 
@@ -130,7 +140,7 @@ impl Scope {
     fn rank(self) -> u8 {
         match self {
             On(_) | ConfigChange => 0,
-            Monitor => 1,
+            Monitor | FullMonitor => 1,
             Everywhere => 2,
         }
     }
@@ -201,6 +211,7 @@ mod tests {
         Context {
             tab,
             monitor: false,
+            full: false,
             can_patch: false,
         }
     }
@@ -227,6 +238,7 @@ mod tests {
         let help = help(Context {
             tab: Tab::Config,
             monitor: true,
+            full: false,
             can_patch: true,
         });
         let titles: Vec<&str> = help.iter().map(|(t, _)| t.as_str()).collect();

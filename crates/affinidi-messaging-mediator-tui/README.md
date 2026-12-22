@@ -164,8 +164,13 @@ common ones, and ends in `… ? for more` when they don't all fit.
 | `E` | Grants | **advance the member's epoch**: shows its current epoch, and names only that one, so nothing changes if it moved on meanwhile |
 | `m` | anywhere | show or hide the **traffic monitor**; an administrator watching everything also sees mux members attach and detach |
 | `f` | anywhere | monitor failures only |
-| `t` | monitor open | switch the monitor between live lines and **per-account totals** |
-| `PgUp` `PgDn` / `⇧↑` `⇧↓` | monitor open | **scroll back** through traffic that has left the pane; `Home` goes to the oldest kept, `End` follows new traffic again |
+| `M` | anywhere | give the monitor the **whole screen**, with more of each message; `M` or `Esc` gives it back |
+| `v` | monitor open | the next **view**: messages, steps, flow, totals |
+| `C` | monitor open | show or hide **control** traffic (with the mediator itself) among the messages |
+| `t` | monitor open | switch the monitor between the messages and **per-account totals** |
+| `PgUp` `PgDn` / `⇧↑` `⇧↓` | monitor open | **go back** through traffic that has left the pane; `Home` goes to the oldest kept, `End` follows new traffic again |
+| `↑↓` | monitor full screen | select a message: its details are beside the list, and the other messages between the same two accounts are marked |
+| `⏎` | monitor full screen | list only the messages between the selected one's two accounts, or everyone's again |
 | `l` | anywhere | the **log**: errors and warnings the console captured (see below) |
 | `Ctrl-L` | anywhere | repaint the whole screen |
 | `n` | anywhere | **name** an account: the selected one, or any account by pasting its DID |
@@ -293,7 +298,51 @@ What the mediator allows:
 ## The traffic monitor
 
 `m` splits the screen, with live traffic in a pane beside whatever you're
-looking at. Each line is one step in a message's life:
+looking at. `M` gives it the whole screen, with each message's protocol,
+protection, size and channels, and the selected message step by step.
+
+Each row is one message. Its track fills in as the mediator handles it:
+
+```text
+time     from               to              progress
+21:38:51 VTC             ─▶ Trust Registry  ●━●━●━✓ collected 12ms
+21:39:02 Alice           ─▶ Bob             ●━●┄○┄○ waiting 14s
+21:39:04 Dave            ─▶ Tux             ●━✗     limits.queue.full
+```
+
+| | Step | Colour | Meaning |
+|---|---|---|---|
+| `●` | received | cyan | taken in from the sender |
+| `●` | stored | blue | put in the recipient's queue |
+| `●` | delivered | green | handed to the recipient |
+| `◆` | relayed | light green | or handed to another mediator |
+| `✓` | collected | magenta | deleted from the queue by the recipient: done |
+| `○` | waiting | yellow, red after a minute | not there yet |
+| `✗` | refused | red | refused or expired, with the reason beside it |
+
+The time beside a track is from received to delivered. A dim `○` before a
+reached step is one the monitor did not see: the message arrived before it was
+opened, or the pane watches one account and the arrival names another.
+
+**Control traffic** is what goes between an account and the mediator itself:
+asking for mail, live delivery, Trust Tasks. It is most of what arrives and goes
+no further, so it is counted on its own line, with its rate and commonest
+kinds, and is left out of the message count and the protocol and post-quantum
+shares. `C` lists it. A refusal is always listed.
+
+`v` changes the view:
+
+- **messages:** as above
+- **steps:** every step on its own line, as it came
+- **flow:** who is sending to whom through the mediator, heavier lines for more
+  messages, with a pulse as each one passes
+- **totals:** the busiest accounts
+
+The steps of a message are matched by its id. A mediator before 0.71 reports a
+DIDComm forward's arrival under another id, and without its type: against one,
+those messages' tracks start at `stored`, and control traffic shows no kinds.
+
+A step says:
 
 - received, stored, delivered, forwarded, refused, deleted or purged
 - over REST, websocket or a peer mediator
@@ -312,9 +361,10 @@ everything (admin) or your own traffic (everyone else).
   after a silence), how many events the mediator dropped (because of the
   rate limit, or because the console was briefly offline), and how many batches
   were lost in transit.
-- **Totals.** The title shows how many messages the monitor has seen and
-  the rate, over the whole run and the last ten seconds, the TSP share, and
-  the hybrid post-quantum share of the classified arrivals. `t` switches to a
+- **Totals.** The title shows how many messages the monitor has seen between
+  accounts, everything that arrived, and the rate over the last ten seconds;
+  the bottom edge has the messages' TSP share and their hybrid post-quantum
+  share, of those classified. `t` switches to a
   table of the busiest accounts: messages sent, addressed to them, delivered
   to them, refused, and bytes, all since the monitor started.
 - **Your own polling is hidden,** so the pane shows traffic rather than the
@@ -324,7 +374,8 @@ everything (admin) or your own traffic (everyone else).
   for 90 s), the pane resubscribes, backing off up to 30 s between attempts.
   The title shows `↻ resubscribing`. It stops only when the mediator refuses
   the subscription, and then says why.
-- **Scroll back.** The pane keeps the last 2,000 lines. `PgUp` stops following
+- **Scroll back.** The pane keeps the last 2,000 messages and 2,000 steps.
+  `PgUp` stops following
   and pages back; new traffic keeps arriving below without moving what you're
   reading, and the bottom edge says how much is newer. `End` follows again.
 

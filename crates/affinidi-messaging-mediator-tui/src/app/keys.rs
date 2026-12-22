@@ -9,6 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::Value;
 
 use super::format::{config_value, did_label, human_bytes, label, short};
+use super::monitor::View;
 use super::popup::Popup;
 use super::screens::config::is_override;
 use super::state::{GrantQuery, MessageRow, SORTS, grant_key};
@@ -30,18 +31,21 @@ impl App {
             return Control::Continue;
         }
         let monitor = self.s.monitor.visible;
+        let full = monitor && self.s.monitor.full;
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             // Only `q` (and Ctrl-C) quit: Esc closes popups, and one Esc too
             // many must not end the session.
             KeyCode::Char('q') => return Control::Quit,
-            KeyCode::Esc => {}
+            // The full-screen monitor closes like a popup.
+            KeyCode::Esc => self.s.monitor.full = false,
             KeyCode::Char('?') => self.s.popup = Some(Popup::Help { scroll: 0 }),
             KeyCode::Char('y') => self.copy_selected(),
-            KeyCode::Char(']') => self.load_more(),
+            KeyCode::Char(']') if !full => self.load_more(),
             KeyCode::Char(c @ '1'..='9') => {
                 if let Some(tab) = self.s.tabs().get((c as u8 - b'1') as usize) {
                     self.s.tab = *tab;
+                    self.s.monitor.full = false;
                     self.refresh();
                 }
             }
@@ -49,12 +53,14 @@ impl App {
                 let tabs = self.s.tabs();
                 let i = tabs.iter().position(|t| *t == self.s.tab).unwrap_or(0);
                 self.s.tab = tabs[(i + 1) % tabs.len()];
+                self.s.monitor.full = false;
                 self.refresh();
             }
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('n') => self.s.popup = Some(self.name_popup(self.account_in_view())),
             KeyCode::Char('b') => self.s.popup = Some(Popup::Book { selected: 0 }),
             KeyCode::Char('m') => self.toggle_monitor(),
+            KeyCode::Char('M') => self.toggle_full_monitor(),
             KeyCode::Char('l') => match &self.s.logs {
                 Some(logs) => {
                     logs.mark_seen();
@@ -64,25 +70,41 @@ impl App {
             },
             KeyCode::PageUp if monitor => {
                 let page = self.s.monitor.page as i64;
-                self.s.monitor.scroll(page)
+                self.s.monitor.move_back(page)
             }
             KeyCode::PageDown if monitor => {
                 let page = self.s.monitor.page as i64;
-                self.s.monitor.scroll(-page)
+                self.s.monitor.move_back(-page)
             }
-            KeyCode::Up if monitor && shift => self.s.monitor.scroll(1),
-            KeyCode::Down if monitor && shift => self.s.monitor.scroll(-1),
-            KeyCode::Home if monitor => self.s.monitor.scroll(i64::MAX),
-            KeyCode::End if monitor => self.s.monitor.back = 0,
+            KeyCode::Up if full || (monitor && shift) => self.s.monitor.move_back(1),
+            KeyCode::Down if full || (monitor && shift) => self.s.monitor.move_back(-1),
+            KeyCode::Home if monitor => self.s.monitor.move_back(i64::MAX),
+            KeyCode::End if monitor => self.s.monitor.follow(),
+            KeyCode::Char('v') if monitor => {
+                let next = self.s.monitor.view.next();
+                self.s.monitor.set_view(next);
+            }
             KeyCode::Char('t') if monitor => {
-                self.s.monitor.show_totals = !self.s.monitor.show_totals;
+                let to = match self.s.monitor.view {
+                    View::Totals => View::Messages,
+                    _ => View::Totals,
+                };
+                self.s.monitor.set_view(to);
             }
+            KeyCode::Char('C') if monitor => {
+                self.s.monitor.show_control = !self.s.monitor.show_control;
+            }
+            KeyCode::Enter if full => self.s.monitor.toggle_pair(),
             KeyCode::Char('f') => {
                 self.s.monitor.failures_only = !self.s.monitor.failures_only;
                 if monitor {
                     self.start_monitor();
                 }
             }
+            KeyCode::Char('k') if full => self.s.monitor.move_back(1),
+            KeyCode::Char('j') if full => self.s.monitor.move_back(-1),
+            // The screen's own keys act on rows the monitor is covering.
+            _ if full => {}
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::PageDown => self.move_selection(self.s.page_rows.max(1) as i32),
@@ -331,6 +353,15 @@ impl App {
     /// The account the user is looking at, to name with `n`.
     fn account_in_view(&self) -> Option<String> {
         let s = &self.s;
+        if s.monitor.visible && s.monitor.full {
+            // Whichever of the two has no name yet, else the sender.
+            let t = s.monitor.selected_track()?;
+            let unnamed = [&t.from, &t.to]
+                .into_iter()
+                .flatten()
+                .find(|h| s.book.name_of(h).is_none());
+            return unnamed.or(t.from.as_ref()).cloned();
+        }
         match s.tab {
             Tab::Queues | Tab::Dashboard => s.queues.selected().map(|q| q.did.to_string()),
             Tab::Accounts => s.accounts.selected().map(|a| a.did.to_string()),
@@ -412,6 +443,13 @@ impl App {
     /// DID, a message id — to the terminal's clipboard (`y`).
     fn copy_selected(&mut self) {
         let s = &self.s;
+        if s.monitor.visible && s.monitor.full {
+            match s.monitor.selected_track().and_then(|t| t.id.clone()) {
+                Some(id) => self.copy_out("message id", &id),
+                None => self.s.set_notice("select a message to copy its id", true),
+            }
+            return;
+        }
         let picked: Option<(&str, String)> = match s.tab {
             Tab::Dashboard | Tab::Queues => s
                 .queues

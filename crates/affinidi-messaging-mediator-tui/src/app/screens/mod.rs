@@ -46,6 +46,15 @@ pub(crate) fn render(f: &mut Frame, area: Rect, s: &mut State) {
     header(f, rows[0], s);
     tabs(f, rows[1], s);
 
+    if s.monitor.visible && s.monitor.full {
+        super::monitor::render(f, rows[2], s);
+        footer(f, rows[3], s);
+        super::popup::render(f, area, s);
+        if s.depth == ColorDepth::Monochrome {
+            crate::theme::strip_colors(f.buffer_mut(), area);
+        }
+        return;
+    }
     let body = if s.monitor.visible {
         let split = Layout::default()
             .direction(Direction::Horizontal)
@@ -93,6 +102,7 @@ pub(crate) fn key_context(s: &State) -> keymap::Context {
     keymap::Context {
         tab: s.tab,
         monitor: s.monitor.visible,
+        full: s.monitor.visible && s.monitor.full,
         can_patch: s.session.can_patch_config,
     }
 }
