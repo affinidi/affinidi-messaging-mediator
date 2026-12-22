@@ -92,6 +92,19 @@ impl OperatingSecret {
     }
 }
 
+/// Whether a VTA bundle entry is a key that authorizes updates of a DID (a
+/// `did:webvh`'s `#pre-rotation-<n>`) rather than one the mediator operates.
+///
+/// The mediator never writes its own DID log, so it has no use for such a
+/// key, and holding one would let whoever compromises the mediator take over
+/// its DID. Newer VTAs leave it out of the bundle; from an older one it is
+/// neither installed nor cached.
+#[cfg(feature = "vta")]
+pub(crate) fn is_did_update_key(entry: &vta_sdk::did_secrets::SecretEntry) -> bool {
+    use vta_sdk::keys::KeyPurpose;
+    KeyPurpose::inferred_from_key_id(&entry.key_id) == Some(KeyPurpose::DidUpdate)
+}
+
 impl Drop for OperatingSecret {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.private_key_multibase);
