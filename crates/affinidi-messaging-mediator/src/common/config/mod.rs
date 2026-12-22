@@ -91,6 +91,15 @@ pub(crate) fn config_error_msg(msg: String) -> MediatorError {
     MediatorError::ConfigError(crate::common::error_codes::CONFIG_ERROR, "NA".into(), msg)
 }
 
+/// The bytes of a DID the resolver counts against its size limit. It leaves
+/// one ML-DSA key and one key-encapsulation key of a `did:peer:2` uncounted,
+/// so its default of 1,000 refuses a client that publishes a second one: an
+/// ML-KEM-1024 key for DIDComm beside an `MLKEM768-X25519` key for TSP (about
+/// 6,800 bytes, some 2,000 of them counted). This admits that client and one
+/// naming a long mediator DID, and still bounds the decoding an
+/// unauthenticated DID can cause.
+pub(crate) const MAX_COUNTED_DID_BYTES: usize = 4096;
+
 /// Build the runtime [`DIDCacheConfig`] from the typed `[did_resolver]`
 /// settings (read by [`settings::did_resolver`]; this conversion stays here
 /// because it pulls the DID-resolver SDK, which the config crate avoids).
@@ -99,7 +108,8 @@ pub(crate) fn did_resolver_cache_config(settings: &DidResolverSettings) -> DIDCa
         .with_cache_capacity(settings.cache_capacity)
         .with_cache_ttl(settings.cache_ttl)
         .with_network_timeout(settings.network_timeout_ms)
-        .with_network_cache_limit_count(settings.network_limit);
+        .with_network_cache_limit_count(settings.network_limit)
+        .with_max_did_size_in_bytes(MAX_COUNTED_DID_BYTES);
     if let Some(address) = &settings.address {
         config = config.with_network_mode(address);
     }
@@ -1829,6 +1839,53 @@ pub async fn init(config_file: &str, with_ansi: bool) -> Result<Config, Mediator
             Ok(config)
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod did_resolver_tests {
+    use super::*;
+    use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+    use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+    use affinidi_secrets_resolver::secrets::Secret;
+
+    fn peer(kems: &[&Secret]) -> String {
+        let ed = Secret::generate_ed25519(None, None);
+        let dsa = Secret::generate_ml_dsa_65(None, None);
+        let x = Secret::generate_x25519(None, None).unwrap();
+        let mut keys: Vec<_> = [&ed, &dsa]
+            .into_iter()
+            .map(|k| {
+                PeerCreateKey::from_multibase(
+                    PeerKeyPurpose::Verification,
+                    k.get_public_keymultibase().unwrap(),
+                )
+            })
+            .collect();
+        keys.extend([&x].into_iter().chain(kems.iter().copied()).map(|k| {
+            PeerCreateKey::from_multibase(
+                PeerKeyPurpose::Encryption,
+                k.get_public_keymultibase().unwrap(),
+            )
+        }));
+        DID::generate_peer(&keys, None).unwrap().0.to_string()
+    }
+
+    /// A client with a post-quantum key for each protocol resolves on the
+    /// mediator's settings, and one padded with further keys does not.
+    #[tokio::test]
+    async fn a_client_with_a_didcomm_and_a_tsp_kem_key_resolves() {
+        let config = did_resolver_cache_config(&DidResolverSettings::default());
+        let resolver = DIDCacheClient::new(config).await.unwrap();
+        let didcomm = Secret::generate_ml_kem_1024(None, None);
+        let tsp = Secret::generate_mlkem768_x25519(None, None);
+
+        let did = peer(&[&didcomm, &tsp]);
+        let doc = resolver.resolve(&did).await.expect("resolves").doc;
+        assert_eq!(doc.key_agreement.len(), 3);
+
+        let padded = peer(&[&didcomm, &tsp, &didcomm, &didcomm]);
+        assert!(resolver.resolve(&padded).await.is_err());
     }
 }
 
