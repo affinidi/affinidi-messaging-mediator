@@ -1008,18 +1008,30 @@ async fn an_arrival_has_the_id_its_message_is_stored_under() {
         .await
         .expect("admin subscribes");
     let (alice_hash, bob_hash) = (alice.did_hash(), bob.did_hash());
-    let next = |stage: &'static str| {
-        let (env, admin, alice_hash) = (&env, &admin, &alice_hash);
-        async move {
-            await_monitor_event(
-                env,
-                admin,
-                |e| e["stage"] == stage && e["from"] == alice_hash.as_str(),
-                common::EVENT_WAIT,
-            )
-            .await
-            .unwrap_or_else(|| panic!("no {stage} event"))
-        }
+    // Both steps of alice's next message. They can come in one batch, so they
+    // are taken from one read of the stream.
+    let steps = || async {
+        let seen = std::cell::RefCell::new(Vec::new());
+        await_monitor_event(
+            &env,
+            &admin,
+            |e| {
+                if e["from"] != alice_hash.as_str() {
+                    return false;
+                }
+                seen.borrow_mut().push(e.clone());
+                e["stage"] == "stored"
+            },
+            common::EVENT_WAIT,
+        )
+        .await
+        .expect("the message is stored");
+        let [received, stored]: [serde_json::Value; 2] = seen
+            .into_inner()
+            .try_into()
+            .expect("one arrival, then its store");
+        assert_eq!(received["stage"], "received");
+        (received, stored)
     };
 
     env.atm
@@ -1027,8 +1039,7 @@ async fn an_arrival_has_the_id_its_message_is_stored_under() {
         .send(&alice.profile, &bob.did, b"over tsp")
         .await
         .expect("alice sends over TSP");
-    let received = next("received").await;
-    let stored = next("stored").await;
+    let (received, stored) = steps().await;
     assert_eq!(received["protocol"], "tsp");
     assert_eq!(stored["to"], bob_hash.as_str());
     assert!(received["msgId"].is_string());
@@ -1062,8 +1073,7 @@ async fn an_arrival_has_the_id_its_message_is_stored_under() {
         )
         .await
         .expect("alice sends a forward");
-    let received = next("received").await;
-    let stored = next("stored").await;
+    let (received, stored) = steps().await;
     assert_eq!(
         received["messageType"],
         "https://didcomm.org/routing/2.0/forward"
