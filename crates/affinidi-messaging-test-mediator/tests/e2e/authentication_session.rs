@@ -273,7 +273,7 @@ async fn challenge_refuses_malformed_or_oversized_dids() {
     let store = Arc::new(MemoryStore::new());
     let env = spawn_env(store.clone(), AccessListModeType::ExplicitDeny).await;
 
-    let oversized = format!("did:key:{}", "z".repeat(4096));
+    let oversized = format!("did:key:{}", "z".repeat(8192));
     for did in [
         "",
         "did:",
