@@ -10,6 +10,317 @@ mediator-tui 0.11.0); they are no longer updated.
 
 Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
 
+## 0.71.0 (release/0.71)
+
+### Changed — A one-line configuration summary at start, and quieter routine requests
+
+- At start the mediator logs one `event="config"` INFO line of its
+  operational settings (listen address, API prefix, log level, store kind and
+  location, secret backend kind, streaming, TLS, ACL, CORS and DID privacy
+  modes, limits) instead of the whole configuration. It names the mediator
+  DID, the root admin only by its log pseudonym, the store URL without its
+  credentials and the secret backend by its scheme only; no hashes and no
+  instance id. The full configuration is DEBUG, with the admin DID as its
+  pseudonym and without the mediator DID hash or the instance id.
+- DEBUG instead of INFO: `event="pickup.status_request"` (clients poll it
+  about every 30 s), the `http_access` line of a successful WebSocket upgrade
+  (`ws.connected` records the connection) and of a successful
+  `/authenticate/refresh`. A failed or slow (1 s or more) request on either
+  route stays INFO.
+- The statistics `QueueSurvey` line names the account holding the oldest
+  message as `inbox_oldest_did` / `outbox_oldest_did`, its log pseudonym,
+  replacing `inbox_oldest_did_hash` / `outbox_oldest_did_hash`, which were
+  the raw DID hash. Log consumers reading the old fields need updating.
+- The once-a-minute `event="summary"` line counts a WebSocket that closes (or
+  is replaced, or loses its DID to another instance) while live delivery is
+  on in `live_off`, so `live_on - live_off` is the change in live slots.
+  Before, only an explicit turn-off was counted.
+
+### Changed — Quieter logins and vanished clients; one INFO line per VTA refresh
+
+- DEBUG instead of INFO: the `http_access` line of a successful
+  `/authenticate/challenge` (every login and reconnect starts with one; it was
+  a quarter of the INFO lines in a staging log) and of a successful DIDComm
+  login on `/authenticate`, which `Authentication successful` already records
+  at INFO. A failed or slow (1 s or more) request on either route stays INFO,
+  and so does the TSP login on `/tsp/authenticate`.
+- A WebSocket whose client vanishes (the connection resets without a closing
+  handshake) logs its read failure at DEBUG instead of WARN, and its
+  `ws.closed` line says `initiator="client_gone"` with the reason
+  `client disconnected` (it said `server`, `connection error`). Any other read
+  failure (an oversized or malformed frame, another protocol error) is still
+  WARN.
+- Each completed VTA secrets refresh logs one INFO line,
+  `event="vta.refresh" outcome="ok" via=<tsp|didcomm|http> secrets=<n>`; the
+  refresh logged nothing at INFO when it succeeded. Its failure WARNs carry
+  `event="vta.refresh" outcome="failed"`, and secrets that fail to install
+  are one of them.
+
+### Changed — a sign-in challenge expires after 3 minutes, not 15
+
+- `/authenticate/challenge` is unauthenticated and stores the DID it is asked
+  for until the challenge is answered. Since that DID may now be 8 KB (it was
+  2 KB), an unanswered challenge is kept for 180 seconds instead of 900, so
+  abandoned ones hold no more storage than before.
+- The Fjall and in-memory stores clear expired sessions every minute instead
+  of every 5 minutes. Redis expires them itself.
+
+### Fixed — Remaining log lines that named a DID or its hash
+
+- DEBUG spans of the Redis store and the HTTP handlers (`database_delete`,
+  which was INFO, `list_messages`, `add_account`, the access-list spans,
+  `inbox_fetch_handler`, `message_list_handler` and others), the Redis
+  store's error lines and error messages, a `DIDError` response's WARN line,
+  the session-mismatch refusal, the multiplexing audit and notice warnings,
+  `message/delete` failures and the TSP local-store line printed raw DID
+  hashes or DIDs. They print the DID's log pseudonym now.
+
+### Fixed — "Secrets Task channel closed unexpectedly" after each VTA loopback refresh
+
+- The loopback refresh stops the secrets resolver it builds for the VTA
+  credential when it is done with it. Dropped without stopping, its task
+  warned `Secrets Task channel closed unexpectedly` after every refresh.
+
+### Fixed — Post-quantum clients with an ML-KEM did:peer:2 resolve on default settings
+
+- A client whose `did:peer:2` carries an ML-KEM-512/768/1024 or X-Wing
+  key-agreement (`E`) key now resolves through the mediator's resolver on
+  default `[did_resolver]` settings, so the mediator sees its
+  `didcomm/v2;env=pq-hybrid` opt-in and packs hybrid post-quantum authcrypt
+  to it. Before, such a DID did not resolve on defaults. Requires affinidi-did-common 0.6.7,
+  affinidi-encoding 0.2.5 and affinidi-did-resolver-cache-sdk 0.11.4 (the
+  size guard leaves one ML-KEM/X-Wing `E` key per `did:peer:2` uncounted; the
+  cache's byte budget floor is now 384 KiB, which the mediator does not
+  override).
+- Resolved `did:peer:2` services now keep their short-form `a` (accept) and
+  `r` (routing keys) entries, and services are bounded to 32
+  endpoints/entries and 16,384-byte entries. The mediator reads only service
+  endpoint URIs when it forwards or checks a DID's services, never their
+  routing keys, so forwarding is unchanged.
+
+### Fixed — A sender that rotated a key is accepted before the DID cache expires
+
+- When a DIDComm message or login names a sender key (the authcrypt `skid`,
+  or a JWS signer `kid`) that the mediator's cached DID document does not
+  list, the mediator now evicts that DID from its resolver cache, resolves it
+  again and retries. Before, a DID that rotated its key-agreement or signing
+  key (for example a new `did:webvh` log entry) had every login refused with
+  `authcrypt requires the public key of sender ...` until
+  `[did_resolver] cache_ttl` expired.
+- A TSP message or TSP login whose sender signature does not verify under the
+  cached keys re-resolves the sender once the same way, and is opened again
+  only if the document changed (a TSP envelope names no key id).
+- Bounded: only a cached document of a mutable method (`did:web`,
+  `did:webvh`, ...) is refreshed, at most once per DID every 30 seconds, and
+  a DIDComm refresh runs only when the named key is missing, never on a bad
+  tag or signature under a key the document lists. Across all DIDs, forced
+  re-resolutions are capped at 20 at once and 10 a second; past that the
+  cached document is used, as before this change. The set of DIDs in their
+  cool-down never refuses a new DID: past 10,000 the oldest are forgotten.
+- Only for a DID with an account here on the unauthenticated paths: a TSP
+  login (`/tsp/authenticate`), a DIDComm login or token refresh, and an
+  inbound TSP message addressed to the mediator re-resolve only a sender the
+  mediator already has an account for, so naming an unknown DID costs no
+  more fetches than before.
+- With `[did_resolver] service_address` set, `did:web` and `did:webvh` are
+  re-resolved through the cache server, which may still hold the old
+  document.
+
+### Fixed — A mediator that boots from cached VTA keys fetches fresh ones within seconds
+
+- A mediator booted from its cached VTA bundle (always the case with a
+  self-mediated VTA, which it cannot reach before it listens) waited a full
+  refresh interval, up to an hour, before its first fetch. Keys the VTA
+  published in the meantime — a posture change, a rotation — were in the DID
+  document but not in the mediator, so senders using them failed (a hybrid
+  TSP message to it failed with an HPKE tag mismatch). It now fetches 15
+  seconds after start, and every 5 minutes until one fetch installs fresh
+  keys, then at the usual interval.
+
+### Fixed — The VTA key refresh loads the TSP hybrid key, as boot does
+
+- The periodic VTA refresh decoded every key in the bundle by its multibase
+  prefix. The TSP MLKEM768-X25519 key is a bare seed with no multicodec
+  (`keys/_shared/0.5` §10.4), so once the mediator's DID was raised to
+  `hybrid` every refresh failed ("could not decode VTA operating secret …
+  expected 'z' (base58btc) or 'u' (base64url), got 'u'"). The mediator kept
+  the keys it booted with, and TSP sealed to the new key failed with an HPKE
+  tag mismatch. Boot and refresh now convert a VTA entry the same way, so the
+  refresh loads that key from its seed by its key type; a build without
+  `post-quantum` skips it, as boot does, rather than failing the refresh.
+
+### Fixed — A VTA refresh's new keys reach the mediator's TSP identity
+
+- The mediator's TSP identity (and its DIDComm v1 identity) copied its keys
+  when it was first used and kept them until a restart. A VTA refresh
+  installed new keys in the secrets resolver, but TSP never used them, so
+  after the mediator's DID was raised to `hybrid` a TSP message sealed to its
+  new MLKEM768-X25519 key failed with an HPKE tag mismatch, and a self-mediated
+  mediator (which boots from its cached keys) could not recover by
+  restarting. A refresh that installs keys now drops both identities and the
+  mediator's own cached DID document, so the next message derives them again
+  from the new keys.
+
+### Fixed — A TSP sender that has just gone hybrid is re-resolved
+
+- A sender whose new DID document adds a key of a new signature scheme (a VTA
+  moving its own DID to `hybrid` signs TSP with ML-DSA-65 from then on) was
+  refused with `e.p.message.tsp.resolve` ("publishes no MlDsa65 key under
+  authentication") until the mediator's cached copy of its document expired,
+  so every reply the VTA routed through the mediator failed with a 502. A
+  missing key for the message's scheme is now a reason to re-resolve the
+  sender once, under the same gate as a signature that does not verify.
+
+### Fixed — The monitor's selected queue row keeps its quota bars, and Enter inspects a message
+
+- Selecting a row in the queue ranking (Queues, and the Dashboard's busiest
+  queues) reversed the whole row, quota bars included, so the bar's fill and
+  track turned into one solid block. Only the row's text is highlighted now.
+- On an account's queue, `⏎` inspects the selected message, as it opens the
+  selected row on every other table; `i` still does.
+
+### Fixed — A message's `received` monitor event has the id it is stored under
+
+- `messaging/monitor/event` reported a message's arrival under the digest of
+  the frame that carried it. For a DIDComm forward and for any TSP message that
+  is not the id it is stored, delivered and deleted under, so its arrival could
+  not be matched to the rest. The `received` event now carries the stored
+  message's id. To know it, the event is sent when the message is stored or
+  relayed, or its handling ends, with the time it arrived.
+- `received` events for messages the mediator reads itself now carry their
+  `messageType`, as the task defines, so a `messageTypePrefixes` filter matches
+  them.
+
+### Fixed — the mediator no longer keeps a DID update key sent by its VTA
+
+- A VTA could include the pre-rotation key of the mediator's `did:webvh` with
+  its operating keys. That key authorizes updates of the DID, which the
+  mediator never makes. It is no longer installed at boot or on refresh, nor
+  written to the cached bundle in the secret backend; a copy already cached is
+  replaced at the next successful refresh.
+
+### Fixed — a client with a post-quantum `did:peer` can sign in
+
+- `/authenticate/challenge` refused a DID over 2,048 bytes, so a `did:peer:2`
+  holding ML-DSA-65 and ML-KEM-1024 keys (about 5,100 bytes, as `pnm auth
+  upgrade-pq` mints) could not connect. The limit is now 8,192 bytes, the
+  Trust Tasks framework's own bound for a DID.
+- A reverse proxy in front of the mediator must accept a request header of
+  about 8 KB: the access token carries the DID.
+
+### Fixed — `mediator-setup` no longer stores a DID update key from a context export
+
+- A context exported by an older VTA could include the pre-rotation key of the
+  mediator's `did:webvh`, and setup wrote it to the secret backend with the
+  operating keys and in the cached bundle. It is now written to neither. A
+  mediator already set up that way replaces the cached bundle at its next
+  successful refresh.
+
+### Fixed — a client may publish a post-quantum key for DIDComm and one for TSP
+
+- The mediator's DID resolver refused a `did:peer:2` holding both an
+  ML-KEM-1024 key (DIDComm) and an `MLKEM768-X25519` key (TSP): it leaves only
+  one key-encapsulation key uncounted against its 1,000-byte limit. The limit
+  is now 4,096 counted bytes, so such a client (about 6,800 bytes in all) can
+  sign in and be sent post-quantum messages over either protocol.
+- A reverse proxy in front of the mediator must accept a request header of
+  about 10 KB from such a client: the access token carries the DID.
+
+### Added — The console's monitor follows messages, not steps, and can fill the screen
+
+- The traffic monitor shows one row per message. A coloured track fills in as
+  it is received, stored, delivered and collected, with the time it took; a
+  message still waiting turns yellow, then red, and a refused one says why. A
+  legend is always shown, and `?` explains the tracks in full.
+- Traffic with the mediator itself (pickup requests, Trust Tasks) is counted on
+  a line of its own, and no longer in the message count or the TSP and
+  post-quantum shares. `C` lists it.
+- `M` gives the monitor the whole screen: protocol, protection, size and
+  channels for each message, and the selected one step by step. `⏎` keeps to
+  the messages between its two accounts.
+- `v` changes the view. New is `flow`, who is sending to whom; the old
+  line-per-step feed is `steps`.
+
+### Security — DIDComm v1 routing-key index on Redis
+
+- Binding a v1 routing verkey now writes the account's reverse index before
+  it claims the verkey, and withdraws the entry if the claim loses to another
+  account. A failure between the two writes used to leave a live binding the
+  index did not list, so keylist-query did not show it and removing the
+  account left the verkey resolving to a mailbox that no longer exists.
+- Removing an account deletes each of its v1 routing-key bindings only while
+  the binding still names that account (compare-and-delete on the single key,
+  so it works in cluster mode); an index entry alone no longer removes another
+  account's binding.
+
+### Security — `/tsp/authenticate` no longer echoes resolver errors
+
+- When the mediator could not resolve the VID of a TSP login, it answered
+  `400` with the resolver's error text (`authentication.tsp.resolve`). It
+  now answers with the same `401` refusal as a bad signature
+  (`authentication.tsp.signature.invalid`, no detail) and logs the reason at
+  DEBUG with the DID pseudonymised. A client that told the two apart by
+  status or descriptor sees one refusal.
+
+### Security — Forced DID re-resolution is opt-in, gated on the DID it fetches
+
+- Re-resolving a sender DID whose cached document lacks the key a message
+  names is now off unless the code path turned it on for that one DID. Before,
+  it was on everywhere except where a path turned it off, so a path that
+  forgot to could make the mediator fetch a DID of a sender's choosing again.
+- The account check runs on the DID that is re-resolved. A TSP login
+  re-resolves its VID only when the VID has an account here and is the
+  challenge session's account; inbound TSP to the mediator, the DIDComm
+  login and token refresh, and every other inbound DIDComm message to the
+  mediator (including re-wrapped relay layers) re-resolve only the sender the
+  envelope names, and only if it has an account here. Another DID named
+  inside the message (a nested signer, say) is not re-resolved. The VTA
+  loopback re-resolves the VTA's DID only.
+- A re-resolution that fails no longer leaves the DID uncached: the document
+  that was cached is put back for 5 minutes, not a fresh cache lifetime, so
+  its current keys keep working while a failed fetch never extends how long a
+  possibly stale document is trusted by more than that. It is put back at most
+  once per DID an hour, so a DID whose host keeps failing is not kept on a
+  stale document.
+- A DIDComm login whose message cannot be unpacked gets a generic "Failed to
+  unpack message" problem report; the reason (which could name a resolver or
+  key failure, so tell a caller whether a DID resolves) is logged only.
+- A sender naming an account that exists here, with a key id its DID does not
+  publish, can still cause one re-resolution of that DID every 30 seconds,
+  inside the global budget (20 at once, 10 a second).
+
+### Security — Keys from the VTA must match the mediator's own DID document
+
+- Before installing the operating keys a VTA delivers, fetched or read from
+  the cache, the mediator now checks that every key derives the public key
+  its own published DID document lists under the same id. Another key under
+  a published id, or a bundle with no published key at all, refuses startup
+  with an error naming the key id (never key material). A cached bundle that
+  does not match is refused, not used as a fallback.
+- A key whose id the document does not publish is installed and named in the
+  log: key changes are make-before-break, so the VTA delivers a new key before
+  the document publishes it, and a dropped key can stay while messages sealed
+  to it drain.
+- `mediator_did` in `mediator.toml` now pins the VTA bundle's DID: when it is
+  set, a bundle for any other DID refuses startup. Before, it was ignored in
+  VTA mode. Left empty, the bundle's DID is used as before and a warning is
+  logged.
+- When the mediator's own DID document cannot be resolved at startup, the
+  bundle is accepted only if this same bundle (DID and public keys) matched
+  the document at an earlier startup; otherwise the mediator refuses to start.
+  The fingerprint of the last verified bundle is kept in the secret backend
+  under `mediator_vta_verified_bundle` (public keys only). A self-hosted DID
+  (`server.did_web_self_hosted`) is checked against the local document, with
+  no network fetch.
+- The periodic VTA refresh applies the same check: a bundle for another DID,
+  with keys that do not match, or that cannot be checked because the DID
+  document does not resolve, is not installed. The mediator keeps the keys
+  it has, logs an error and counts `vta_refresh_total{result="rejected"}`. A
+  loopback refresh no longer writes a rejected bundle to the cache. Before
+  refusing, the refresh checks once more against a freshly resolved copy of
+  the DID document when the one it used came from the resolver's cache, so a
+  key replaced under the same id is not refused for a stale copy.
+
 ## 0.70.0 (release/0.70)
 
 ### Changed — affinidi-messaging-sdk 0.59, affinidi-tsp 0.7.5, affinidi-tdk 0.61
