@@ -134,7 +134,7 @@ struct Position {
     after_member: Option<MemberMark>,
 }
 
-/// The last member a page returned, kept short: a DID may be 2048
+/// The last member a page returned, kept short: a DID may be 8192
 /// characters and a cursor at most 1024. Its index among the connection's
 /// members in DID order, and a short hash of the DID. Resuming continues
 /// after that DID while the connection still carries it, and from the same

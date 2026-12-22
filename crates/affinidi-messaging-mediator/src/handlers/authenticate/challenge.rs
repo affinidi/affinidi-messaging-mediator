@@ -150,10 +150,12 @@ pub async fn authentication_challenge(
     .await
 }
 
-/// The longest DID `/authenticate/challenge` accepts, in bytes. Real DIDs,
-/// including `did:peer:2` with inline services and `did:webvh`, sit well
-/// below this; the DID resolver itself refuses anything over 1000 bytes.
-pub(crate) const MAX_CHALLENGE_DID_LEN: usize = 2048;
+/// The longest DID `/authenticate/challenge` accepts, in bytes: the Trust
+/// Tasks framework's own bound. A `did:peer:2` holding ML-DSA-65 and
+/// ML-KEM-1024 keys beside its classical ones and a DIDComm service, as `pnm`
+/// uses for its post-quantum identity, is about 5,100. The DID resolver
+/// refuses anything over 1000 bytes besides its post-quantum keys.
+pub(crate) const MAX_CHALLENGE_DID_LEN: usize = 8192;
 
 /// `did:<method>:<method-specific-id>` with a lowercase-alphanumeric method,
 /// a non-empty id, no more than [`MAX_CHALLENGE_DID_LEN`] bytes, and only
@@ -218,6 +220,21 @@ mod tests {
         ] {
             assert!(is_acceptable_challenge_did(did), "{did} should be accepted");
         }
+    }
+
+    /// ML-DSA-65 and ML-KEM-1024 public keys are 1,952 and 1,568 bytes, 2,670
+    /// and 2,146 characters in base58btc.
+    #[test]
+    fn accepts_a_post_quantum_did_peer() {
+        let did = format!(
+            "did:peer:2.Vz6MkqRYqQiSgvZQdnBytw86Qbs2ZWUkGv22od935YF4s8M7V.\
+             Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc.Vz{}.Ez{}.S{}",
+            "8".repeat(2_670),
+            "J".repeat(2_146),
+            "e".repeat(250),
+        );
+        assert!(did.len() > 5_000, "{}", did.len());
+        assert!(is_acceptable_challenge_did(&did));
     }
 
     #[test]

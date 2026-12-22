@@ -186,7 +186,7 @@ struct ListReq {
 }
 
 /// Where a page stopped: the last grant returned. Its sort key when that
-/// fits in a cursor (DIDs may run to 2048 characters, a cursor to 1024),
+/// fits in a cursor (DIDs may run to 8192 characters, a cursor to 1024),
 /// and always its position and a short hash of the key, to resume by when
 /// the key does not fit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
