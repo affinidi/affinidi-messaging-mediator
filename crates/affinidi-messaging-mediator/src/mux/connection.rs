@@ -316,7 +316,8 @@ pub async fn seal_document(
         .await
     {
         Ok(packed) => Some(packed.bytes),
-        Err(crate::tsp_identity::TspPathError::Resolve(e)) => {
+        Err(crate::tsp_identity::TspPathError::Resolve(e))
+        | Err(crate::tsp_identity::TspPathError::NoKeyForScheme(e)) => {
             let e = affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(
                 &e.to_string(),
                 recipient_did,
