@@ -68,6 +68,8 @@ pub(crate) fn did_key_material_to_secrets(
 /// Both helpers feed into the same downstream sink (`provision_secrets`
 /// in `secrets/mod.rs`); the duplication is in *iteration shape*
 /// only, not in per-key handling.
+///
+/// A key that updates the DID is left out ([`is_did_update_key`]).
 #[cfg(feature = "vta")]
 pub(crate) fn secret_entries_to_secrets(
     entries: &[vta_sdk::did_secrets::SecretEntry],
@@ -76,11 +78,25 @@ pub(crate) fn secret_entries_to_secrets(
 
     entries
         .iter()
+        .filter(|entry| !is_did_update_key(entry))
         .map(|entry| {
             Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id))
                 .map_err(|e| anyhow::anyhow!("decode key {}: {e}", entry.key_id))
         })
         .collect()
+}
+
+/// Whether an exported entry is a key that authorizes updates of the DID (a
+/// `did:webvh`'s `#pre-rotation-<n>`) rather than one the mediator operates.
+///
+/// An older VTA puts it in a context export. The mediator never writes its own
+/// DID log, and whoever compromises it could take over its DID with that key,
+/// so setup writes it nowhere: neither among the operating secrets nor in the
+/// cached bundle. The mediator's own boot and refresh leave it out the same way.
+#[cfg(feature = "vta")]
+fn is_did_update_key(entry: &vta_sdk::did_secrets::SecretEntry) -> bool {
+    use vta_sdk::keys::KeyPurpose;
+    KeyPurpose::inferred_from_key_id(&entry.key_id) == Some(KeyPurpose::DidUpdate)
 }
 
 /// Project a completed [`vta::VtaSession`] onto the
@@ -137,12 +153,17 @@ pub(crate) fn build_did_secrets_bundle(
     if let Some(bundle) = session.as_context_export() {
         // OfflineExport path — ContextProvisionBundle already carries
         // a flat `Vec<SecretEntry>` typed by the VTA, so we pass it
-        // through verbatim (including any future key types the VTA
-        // adds).
+        // through as it is (including any future key types the VTA
+        // adds), less a key that updates the DID.
         let did = bundle.did.as_ref()?;
         return Some(DidSecretsBundle {
             did: did.id.clone(),
-            secrets: did.secrets.clone(),
+            secrets: did
+                .secrets
+                .iter()
+                .filter(|entry| !is_did_update_key(entry))
+                .cloned()
+                .collect(),
         });
     }
 
@@ -560,6 +581,12 @@ mod cache_bundle_tests {
                     key_type: KeyType::X25519,
                     private_key_multibase: "zKa".into(),
                 },
+                // From an older VTA; it must not reach the cached bundle.
+                SecretEntry {
+                    key_id: "did:webvh:mediator.example.com#pre-rotation-0".into(),
+                    key_type: KeyType::Ed25519,
+                    private_key_multibase: "zUpdate".into(),
+                },
             ],
         };
         let ctx_bundle = ContextProvisionBundle {
@@ -585,6 +612,19 @@ mod cache_bundle_tests {
             "did:webvh:mediator.example.com#key-0"
         );
         assert_eq!(bundle.secrets[1].private_key_multibase, "zKa");
+    }
+
+    /// Dropped before it is decoded: `zUpdate` is not a key, so an entry that
+    /// got through would fail the conversion.
+    #[test]
+    fn an_exported_did_update_key_is_not_an_operating_secret() {
+        let entries = [SecretEntry {
+            key_id: "did:webvh:mediator.example.com#pre-rotation-0".into(),
+            key_type: KeyType::Ed25519,
+            private_key_multibase: "zUpdate".into(),
+        }];
+        let secrets = super::secret_entries_to_secrets(&entries).expect("nothing to decode");
+        assert!(secrets.is_empty());
     }
 }
 
