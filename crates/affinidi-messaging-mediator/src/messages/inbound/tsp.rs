@@ -163,7 +163,8 @@ pub(crate) async fn handle_inbound_tsp(
         .open_from_client(&state.did_resolver, raw, &meta.sender, &*state.database)
         .await
         .map_err(|e| match e {
-            crate::tsp_identity::TspPathError::Resolve(e) => {
+            crate::tsp_identity::TspPathError::Resolve(e)
+            | crate::tsp_identity::TspPathError::NoKeyForScheme(e) => {
                 tsp_resolve_problem(&meta.sender, &session.session_id, &e)
             }
             crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(
@@ -358,7 +359,8 @@ pub(crate) async fn handle_inbound_tsp(
                         .seal_routed(&state.did_resolver, &inner, &remaining, &next)
                         .await
                         .map_err(|e| match e {
-                            crate::tsp_identity::TspPathError::Resolve(e) => {
+                            crate::tsp_identity::TspPathError::Resolve(e)
+                            | crate::tsp_identity::TspPathError::NoKeyForScheme(e) => {
                                 tsp_resolve_problem(&next, &session.session_id, &e)
                             }
                             crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(
@@ -581,7 +583,8 @@ async fn dispatch_tsp_trust_task(
         )
         .await
         .map_err(|e| match e {
-            crate::tsp_identity::TspPathError::Resolve(e) => {
+            crate::tsp_identity::TspPathError::Resolve(e)
+            | crate::tsp_identity::TspPathError::NoKeyForScheme(e) => {
                 tsp_resolve_problem(sender_vid, &session.session_id, &e)
             }
             crate::tsp_identity::TspPathError::Crypto(e) => tsp_problem(

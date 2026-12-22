@@ -188,6 +188,10 @@ mod tsp_paths {
     pub enum TspPathError {
         /// The peer's DID did not resolve, or publishes no usable key.
         Resolve(TspError),
+        /// The sender's document, as resolved, publishes no key of the scheme
+        /// the message is signed with: answered as [`Self::Resolve`], and a
+        /// reason to re-resolve a sender whose keys may have just changed.
+        NoKeyForScheme(TspError),
         /// The message would not open, or would not seal.
         Crypto(TspError),
     }
@@ -195,7 +199,7 @@ mod tsp_paths {
     impl std::fmt::Display for TspPathError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::Resolve(e) | Self::Crypto(e) => e.fmt(f),
+                Self::Resolve(e) | Self::NoKeyForScheme(e) | Self::Crypto(e) => e.fmt(f),
             }
         }
     }
@@ -284,30 +288,41 @@ mod tsp_paths {
             sender_did: &str,
             gate: RefreshGate<'_>,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
-            match self.open_once(did_resolver, raw, sender_did).await {
-                Err(TspPathError::Crypto(TspError::Verification(e))) => {
-                    // The gate is checked on the DID that is re-resolved, and
-                    // the scope opened for that DID alone.
-                    let known = match gate {
-                        RefreshGate::TrustedSender => true,
-                        RefreshGate::Account(store) => {
-                            crate::did_refresh::has_account(store, sender_did).await
-                        }
-                    };
-                    if known
-                        && crate::did_refresh::with_refresh(
-                            sender_did,
-                            crate::did_refresh::refresh_if_stale(did_resolver, sender_did),
-                        )
-                        .await
-                    {
-                        tracing::debug!("TSP sender signature did not verify ({e}); retrying");
-                        self.open_once(did_resolver, raw, sender_did).await
-                    } else {
-                        Err(TspPathError::Crypto(TspError::Verification(e)))
-                    }
+            let first = self.open_once(did_resolver, raw, sender_did).await;
+            let Err(e) = &first else {
+                return first;
+            };
+            // A signature that does not verify, or one of a scheme the cached
+            // document publishes no key for (a sender that has just added
+            // its ML-DSA-65 key), both say the cached document may be stale.
+            let stale = matches!(
+                e,
+                TspPathError::Crypto(TspError::Verification(_)) | TspPathError::NoKeyForScheme(_)
+            );
+            if !stale {
+                return first;
+            }
+            // The gate is checked on the DID that is re-resolved, and the
+            // scope opened for that DID alone.
+            let known = match gate {
+                RefreshGate::TrustedSender => true,
+                RefreshGate::Account(store) => {
+                    crate::did_refresh::has_account(store, sender_did).await
                 }
-                other => other,
+            };
+            if known
+                && crate::did_refresh::with_refresh(
+                    sender_did,
+                    crate::did_refresh::refresh_if_stale(did_resolver, sender_did),
+                )
+                .await
+            {
+                tracing::debug!(
+                    "TSP sender's cached document did not open the message ({e}); retrying"
+                );
+                self.open_once(did_resolver, raw, sender_did).await
+            } else {
+                first
             }
         }
 
@@ -343,7 +358,7 @@ mod tsp_paths {
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
             let scheme = direct::signature_scheme(raw).map_err(TspPathError::Crypto)?;
             let verifying_key = sender.verifying_key(scheme).ok_or_else(|| {
-                TspPathError::Resolve(TspError::DidResolution(format!(
+                TspPathError::NoKeyForScheme(TspError::DidResolution(format!(
                     "{} publishes no {scheme:?} key under authentication",
                     sender.id
                 )))
@@ -841,6 +856,42 @@ mod pq_tests {
             .open_from_client(&client, &packed.bytes, peer, &store)
             .await
             .expect("an account's rotated key opens first time");
+        assert_eq!(msg.payload, b"hi");
+        assert_eq!(web.calls(), calls + 1, "one forced re-resolution");
+    }
+
+    /// A sender that has just gone hybrid signs with the ML-DSA-65 key its
+    /// new document publishes, while the mediator still holds the classical
+    /// document: the missing key is a reason to re-resolve, as a signature
+    /// that does not verify is, and the message opens first time.
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn a_sender_s_new_ml_dsa_key_is_re_resolved() {
+        use crate::did_refresh::tests::SwappableWeb;
+
+        let m = Party::new("did:web:mediator.new-scheme.example", 10, true);
+        let peer = "did:web:vta.new-scheme.example";
+        let (classical, hybrid) = (Party::new(peer, 40, false), Party::new(peer, 40, true));
+        let web = SwappableWeb::default();
+        web.set(serde_json::to_value(classical.doc(None)).unwrap());
+        let client = web.client().await;
+        client.resolve(peer).await.unwrap();
+        web.set(serde_json::to_value(hybrid.doc(Some("hybrid"))).unwrap());
+        let packed = hybrid
+            .identity(Some("hybrid"))
+            .seal_to(&m.keys(Some("hybrid")), b"hi", MessageType::Direct, false)
+            .unwrap();
+        assert_eq!(
+            direct::signature_scheme(&packed.bytes).unwrap(),
+            SignatureScheme::MlDsa65
+        );
+
+        let calls = web.calls();
+        let (msg, _) = m
+            .identity(Some("hybrid"))
+            .open(&client, &packed.bytes, peer)
+            .await
+            .expect("the new ML-DSA-65 key is found on re-resolution");
         assert_eq!(msg.payload, b"hi");
         assert_eq!(web.calls(), calls + 1, "one forced re-resolution");
     }
