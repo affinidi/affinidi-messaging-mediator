@@ -13,6 +13,11 @@ use crate::types::acls::MediatorACLSet;
 use crate::types::messages::{FetchDeletePolicy, FetchOptions, Folder, GetMessagesResponse};
 use async_trait::async_trait;
 
+/// How long a sign-in challenge waits for its answer. Anyone can ask for one,
+/// and each stores the DID it was asked for (up to 8 KB) until it is answered or
+/// this passes, so it is kept to what a client needs to sign and reply.
+pub const CHALLENGE_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Algorithms built on the capability traits, the same for every backend.
 ///
 /// Implemented for every [`MediatorStore`] and not overridable, so a backend
@@ -515,12 +520,11 @@ pub trait MediatorStoreExt: MediatorStore {
     }
 
     /// Legacy: `create_session` was the original challenge-creation
-    /// entry point. Maps onto [`put_session`](crate::store::SessionStore::put_session) with the standard 15-minute
-    /// TTL and bumps the `SessionsCreated` counter (which the original
+    /// entry point. Maps onto [`put_session`](crate::store::SessionStore::put_session) with
+    /// [`CHALLENGE_SESSION_TTL`] and bumps the `SessionsCreated` counter (which the original
     /// implementation did inline).
     async fn create_session(&self, session: &Session) -> Result<(), MediatorError> {
-        self.put_session(session, std::time::Duration::from_secs(900))
-            .await?;
+        self.put_session(session, CHALLENGE_SESSION_TTL).await?;
         self.stats_increment(StatCounter::SessionsCreated, 1).await
     }
 }
