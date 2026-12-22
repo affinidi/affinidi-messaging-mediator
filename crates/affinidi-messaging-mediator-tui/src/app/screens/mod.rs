@@ -274,11 +274,7 @@ pub(crate) mod testing {
 
     /// The text `render` draws into a `width` × `height` screen.
     pub fn draw(s: &mut State, width: u16, height: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-        terminal
-            .draw(|f| super::render(f, f.area(), s))
-            .expect("draw");
-        let buffer = terminal.backend().buffer();
+        let buffer = draw_buffer(s, width, height);
         (0..buffer.area.height)
             .map(|y| {
                 (0..buffer.area.width)
@@ -287,6 +283,15 @@ pub(crate) mod testing {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The drawn cells themselves, styles included.
+    pub fn draw_buffer(s: &mut State, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|f| super::render(f, f.area(), s))
+            .expect("draw");
+        terminal.backend().buffer().clone()
     }
 }
 

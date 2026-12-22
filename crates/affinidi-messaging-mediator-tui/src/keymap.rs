@@ -70,7 +70,7 @@ pub(crate) const KEYMAP: &[Binding] = &[
     k("s", "sort", "change the ranking", On(QUEUES)),
     k("x", "recv/send", "switch between the receive and send queue", On(QUEUES)),
     k("e", "edit account", "edit the account's role, ACL flags and limits (shows the changes, y applies)", On(ACCOUNT)),
-    k("i", "inspect", "inspect the selected message (scroll, y copy, w write to a file)", On(ACCOUNT)),
+    k("⏎ i", "inspect", "inspect the selected message (scroll, y copy, w write to a file)", On(ACCOUNT)),
     k("d", "delete", "delete the selected message (asks first)", On(ACCOUNT)),
     k("p", "purge", "purge the queue (counts first, then asks)", On(ACCOUNT)),
     k("P", "purge peer", "purge what the selected message's counterparty exchanged", On(ACCOUNT)),

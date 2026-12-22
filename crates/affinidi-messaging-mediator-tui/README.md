@@ -151,7 +151,7 @@ common ones, and ends in `… ? for more` when they don't all fit.
 | `x` | Queues, Account | receive ↔ send queue |
 | `s` | Dashboard, Queues | change the ranking |
 | `e` | Account | **edit** the account's role, ACL flags, access-list mode and queue limits. `s` shows what changes (`role: admin → rootAdmin`) and `y` applies it; editing your own account to a lower role or `blocked` warns that it can lock you out |
-| `i` | Account | **inspect** the selected message: its metadata and whole raw envelope, decrypted locally when you hold the recipient's key (your own mail). Scroll with `↑↓` `PgUp` `PgDn`; `y` copies it, `w` writes it to a file in the current directory |
+| `⏎` `i` | Account | **inspect** the selected message: its metadata and whole raw envelope, decrypted locally when you hold the recipient's key (your own mail). Scroll with `↑↓` `PgUp` `PgDn`; `y` copies it, `w` writes it to a file in the current directory |
 | `d` | Account | **delete** the selected message. The confirmation names the account, the queue, the message id, and who it is from and to |
 | `p` / `P` | Account | **purge** the queue, or only messages exchanged with the selected message's counterparty (see below) |
 | `o` | Account | back to your own account |
