@@ -122,11 +122,16 @@ pub(super) async fn handle_inbound_didcomm(
                         from = msg.from.as_deref().unwrap_or("anon"),
                         "Message unpacked"
                     );
-                    // Every layer is now known: the monitor's `received`
-                    // event goes out before anything is stored or relayed.
+                    // Every layer is now known. The monitor's `received` event
+                    // goes out here, or, for a forward, with the message it
+                    // carries, before that is stored or relayed.
                     crate::monitor::opened_envelope(
                         metadata.post_quantum,
                         crate::monitor::forwarded_message(&msg).as_deref(),
+                    );
+                    crate::monitor::addressed_to_mediator(
+                        crate::monitor::didcomm_message_type(&msg),
+                        is_forward(&msg),
                     );
 
                     // Block truly anonymous messages (no sender authentication).
@@ -218,7 +223,6 @@ pub(super) async fn handle_inbound_didcomm(
                     debug!("Message processed successfully");
                     store_message(state, session, &response, &metadata).await
                 } else {
-                    crate::monitor::envelope_unopened();
                     // Direct delivery: an envelope sealed to a local recipient,
                     // which the mediator stores without opening.
                     //

@@ -984,6 +984,95 @@ async fn the_monitor_follows_a_message_from_arrival_to_deletion() {
     assert_eq!(deleted["from"], alice_hash.as_str());
 }
 
+/// A message is stored under another digest than the frame that brought it
+/// when it came inside a forward, or over TSP (stored as text). The monitor
+/// reports its arrival under the stored id all the same, so its steps can be
+/// put together; and says what the mediator read.
+#[cfg(feature = "tsp")]
+#[tokio::test]
+async fn an_arrival_has_the_id_its_message_is_stored_under() {
+    use affinidi_messaging_sdk::tasks::messaging::monitor::subscribe::v0_1::MonitorFilter;
+
+    let env = direct_env().await;
+    let alice = env.add_user("alice").await.expect("alice");
+    let bob = env.add_user("bob").await.expect("bob");
+    env.relate_directly(&alice, &bob).await.expect("related");
+    let admin = promoted(&env, "admin", AccountType::Admin).await;
+    let filter: MonitorFilter = serde_json::from_value(
+        json!({ "dids": [alice.did_hash()], "stages": ["received", "stored"] }),
+    )
+    .unwrap();
+    env.atm
+        .trust_tasks()
+        .monitor_subscribe(&admin.profile, Some(filter), Some(60), None, None)
+        .await
+        .expect("admin subscribes");
+    let (alice_hash, bob_hash) = (alice.did_hash(), bob.did_hash());
+    let next = |stage: &'static str| {
+        let (env, admin, alice_hash) = (&env, &admin, &alice_hash);
+        async move {
+            await_monitor_event(
+                env,
+                admin,
+                |e| e["stage"] == stage && e["from"] == alice_hash.as_str(),
+                common::EVENT_WAIT,
+            )
+            .await
+            .unwrap_or_else(|| panic!("no {stage} event"))
+        }
+    };
+
+    env.atm
+        .tsp()
+        .send(&alice.profile, &bob.did, b"over tsp")
+        .await
+        .expect("alice sends over TSP");
+    let received = next("received").await;
+    let stored = next("stored").await;
+    assert_eq!(received["protocol"], "tsp");
+    assert_eq!(stored["to"], bob_hash.as_str());
+    assert!(received["msgId"].is_string());
+    assert_eq!(received["msgId"], stored["msgId"]);
+    assert!(received.get("messageType").is_none(), "sealed to bob");
+
+    let msg = Message::build(
+        Uuid::new_v4().to_string(),
+        "https://didcomm.org/basicmessage/2.0/message".to_string(),
+        json!({ "content": "forwarded" }),
+    )
+    .to(bob.did.clone())
+    .from(alice.did.clone())
+    .finalize();
+    let (packed, _) = env
+        .atm
+        .pack_encrypted(&msg, &bob.did, Some(&alice.did), Some(&alice.did))
+        .await
+        .expect("pack");
+    env.atm
+        .forward_and_send_message(
+            &alice.profile,
+            false,
+            &packed,
+            Some(&msg.id),
+            env.mediator.did(),
+            &bob.did,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("alice sends a forward");
+    let received = next("received").await;
+    let stored = next("stored").await;
+    assert_eq!(
+        received["messageType"],
+        "https://didcomm.org/routing/2.0/forward"
+    );
+    assert_eq!(stored["to"], bob_hash.as_str());
+    assert_eq!(received["msgId"], stored["msgId"]);
+    assert_eq!(stored["msgId"], sha256::digest(&packed).as_str());
+}
+
 /// A message the expiry sweep removes is reported `expired`, with both
 /// parties and its size.
 #[tokio::test]

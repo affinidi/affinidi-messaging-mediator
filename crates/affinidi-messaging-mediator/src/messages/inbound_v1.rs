@@ -165,6 +165,8 @@ pub(crate) async fn handle_inbound_didcomm_v1(
                 )
             })?;
 
+        crate::monitor::addressed_to_mediator(&message.typ, forward::is_forward(&message));
+
         // A mediation or pickup request is answered here rather than routed.
         // These are authcrypt'd, so opening the envelope proved which verkey
         // sent it — and that authenticated key, not anything the message

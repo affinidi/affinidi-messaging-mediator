@@ -481,7 +481,9 @@ struct ArrivalState {
     /// for an account, or queued for relay. Otherwise, if handled without
     /// error, it was the mediator's own traffic.
     transit: bool,
-    /// The `received` event, while it is held.
+    /// The `received` event, while it is held: until the message it carries is
+    /// accepted ([`accepted_as`]), the mediator has read it as its own
+    /// ([`addressed_to_mediator`]), or its handling ends.
     held: Option<TrafficEvent>,
     /// A TSP frame of HPKE-Base ciphertext whose KEM is the receiver's key
     /// type, not yet resolved.
@@ -499,6 +501,14 @@ impl ArrivalState {
                 let _ = self.tx.send(Arc::new(event));
             }
         }
+    }
+}
+
+/// A handler dropped part-way (its socket closed, say) still leaves the
+/// arrival reported.
+impl Drop for ArrivalState {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -717,11 +727,59 @@ enum Purpose {
 }
 
 /// Report that the message of the frame being handled was accepted for
-/// another party: stored for an account, or queued for relay. Outside an
-/// arrival it does nothing.
-pub(crate) fn accepted_for_delivery() {
-    let _ =
-        ARRIVAL.try_with(|state| state.lock().unwrap_or_else(|e| e.into_inner()).transit = true);
+/// another party — stored for an account, or queued for relay — as `msg_id`.
+/// Call it before the `stored` event is emitted: the frame's held `received`
+/// event is sent here, under that id.
+///
+/// The id is why the event is held. What is stored is rarely the frame that
+/// arrived: a forward's attachment is stored without its outer envelope, and a
+/// TSP message in its text encoding. The frame's own digest would leave
+/// `received` as a message of its own, when the steps of one message share its
+/// `msgId` (`messaging/monitor/event`, "Correlation"). A frame carrying
+/// several messages is reported under the first.
+///
+/// Outside an arrival it does nothing.
+pub(crate) fn accepted_as(msg_id: &str) {
+    let _ = ARRIVAL.try_with(|state| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.transit = true;
+        if let Some(event) = &mut state.held {
+            event.msg_id = Some(msg_id.to_string());
+        }
+        state.release();
+    });
+}
+
+/// Report that the frame being handled is a message of `message_type` to the
+/// mediator itself, which read it. `relays` says it asks the mediator to pass
+/// another message on (a routing forward): its `received` event then stays
+/// held for that message's id ([`accepted_as`]); any other is sent now, ahead
+/// of whatever answers it. Outside an arrival it does nothing.
+#[cfg(any(feature = "didcomm", feature = "didcomm-v1", feature = "tsp"))]
+pub(crate) fn addressed_to_mediator(message_type: &str, relays: bool) {
+    let _ = ARRIVAL.try_with(|state| {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(event) = &mut state.held
+            && !message_type.is_empty()
+        {
+            // The schema's bound; the sender chose the text.
+            event.message_type = Some(truncate(message_type, 512));
+        }
+        if !relays {
+            state.release();
+        }
+    });
+}
+
+/// The type of a DIDComm message the mediator read: of the Trust Task inside,
+/// when it is an envelope for one.
+#[cfg(feature = "didcomm")]
+pub(crate) fn didcomm_message_type(msg: &Message) -> &str {
+    use affinidi_messaging_sdk::messages::known::MessageType;
+    match msg.typ.parse::<MessageType>() {
+        Ok(MessageType::TrustTaskEnvelope) => msg.body["type"].as_str().unwrap_or(msg.typ.as_str()),
+        _ => &msg.typ,
+    }
 }
 
 /// [`with_arrival`] without the counting.
@@ -771,9 +829,8 @@ async fn count_envelope(state: &SharedData, class: Option<Protection>, purpose: 
 /// Report that the mediator opened the envelope of the frame being handled:
 /// `all_layers_pq` says whether every layer it decrypted was hybrid
 /// post-quantum, and `relayed` is the end-to-end message a routing forward
-/// carries. Either can lower the frame's class; then its held `received`
-/// event is sent. Call it before anything of the frame is stored or relayed.
-/// Outside an arrival, or with no subscriber, it does nothing.
+/// carries. Either can lower the frame's class. Call it before anything of the
+/// frame is stored or relayed. Outside an arrival it does nothing.
 #[cfg(feature = "didcomm")]
 pub(crate) fn opened_envelope(all_layers_pq: bool, relayed: Option<&[u8]>) {
     let _ = ARRIVAL.try_with(|state| {
@@ -791,7 +848,6 @@ pub(crate) fn opened_envelope(all_layers_pq: bool, relayed: Option<&[u8]>) {
                 _ => None,
             };
         }
-        state.release();
     });
 }
 
@@ -824,8 +880,7 @@ pub(crate) fn tsp_awaits_receiver_key() -> bool {
 /// Classify the HPKE-sealed TSP frame being handled by the KEM of the key
 /// that opens it (event 0.4 rule 11): `Some(true)` for the
 /// `MLKEM768-X25519` hybrid, `Some(false)` for X25519, `None` when the
-/// receiver's key could not be resolved, which leaves it unknown. Its held
-/// `received` event stays held for [`envelope_unopened`] or the layer inside.
+/// receiver's key could not be resolved, which leaves it unknown.
 #[cfg(feature = "tsp")]
 pub(crate) fn tsp_receiver_key(hybrid: Option<bool>) {
     let _ = ARRIVAL.try_with(|state| {
@@ -862,14 +917,6 @@ pub(crate) fn peeled_tsp_layer(inner: &[u8]) {
             _ => None,
         };
     });
-}
-
-/// Report that the class of the frame being handled is final — it will not
-/// be opened (it is sealed to a local account), or every layer the mediator
-/// opens is seen — and send its held `received` event.
-#[cfg(any(feature = "didcomm", feature = "tsp"))]
-pub(crate) fn envelope_unopened() {
-    let _ = ARRIVAL.try_with(|state| state.lock().unwrap_or_else(|e| e.into_inner()).release());
 }
 
 /// The end-to-end message `msg` relays, when it is a routing forward: its
@@ -952,9 +999,10 @@ pub(crate) fn refusal_outcome(
 
 impl TrafficMonitor {
     /// A frame arrived from `sender` (the session's DID hash). Its
-    /// `received` event is sent now, unless it is a hybrid DIDComm envelope:
-    /// then it is held until the mediator has opened it (see
-    /// [`opened_envelope`]) or its handling ends ([`with_arrival`]).
+    /// `received` event, timed now, is held while the frame is handled: only
+    /// then are its class, its message type and the id its message is stored
+    /// under known. [`accepted_as`], [`addressed_to_mediator`] or the end of
+    /// its handling ([`with_arrival`]) sends it.
     pub(crate) fn received(
         &self,
         sender: &str,
@@ -973,22 +1021,16 @@ impl TrafficMonitor {
             envelope: class,
             ..TrafficEvent::new(Direction::Inbound, Stage::Received, channel, protocol)
         });
-        // A hybrid DIDComm envelope can be lowered by a layer inside it; an
-        // HPKE-sealed TSP frame waits on its receiver's key type.
+        // An HPKE-sealed TSP frame waits on its receiver's key type.
         let awaits_receiver_key =
             protocol == Protocol::Tsp && classify_tsp(frame) == Some(TspPayload::Hpke);
-        let hold = awaits_receiver_key
-            || (protocol == Protocol::DidComm && matches!(class, Some(Protection::PqHybrid(_))));
-        let mut state = ArrivalState {
+        let state = ArrivalState {
             class,
             transit: false,
             held: event,
             awaits_receiver_key,
             tx: self.tx.clone(),
         };
-        if !hold {
-            state.release();
-        }
         Arrival {
             state: Arc::new(std::sync::Mutex::new(state)),
         }
@@ -1123,9 +1165,10 @@ impl TrafficMonitor {
     /// (see the [`ForwardingObserver`] impl below) — a queued relay is not a
     /// relayed one.
     pub(crate) fn queued_for_relay(&self, from: &str, to: &str, body: &str, protocol: Protocol) {
-        accepted_for_delivery();
+        let msg_id = sha256::digest(body);
+        accepted_as(&msg_id);
         self.emit(|| TrafficEvent {
-            msg_id: Some(sha256::digest(body)),
+            msg_id: Some(msg_id),
             from: Some(from.to_string()),
             to: Some(to.to_string()),
             size: Some(body.len() as u64),
@@ -2710,14 +2753,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_classical_received_event_is_sent_at_once() {
+    async fn a_message_is_received_and_stored_under_one_id() {
         let monitor = TrafficMonitor::new();
         let mut rx = monitor.tx.subscribe();
-        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[CLASSICAL]));
-        let e = rx.try_recv().expect("sent before the frame is handled");
+        let frame = jwe(&[CLASSICAL]);
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
+        assert!(rx.try_recv().is_err(), "held until its id is known");
+        arrival_scope(Channel::Rest, &arrival, async {
+            addressed_to_mediator("https://didcomm.org/routing/2.0/forward", true);
+            assert!(
+                rx.try_recv().is_err(),
+                "a forward waits for what it carries"
+            );
+            accepted_as("stored-id");
+            monitor.stored("stored-id", Some("a"), "b", "{}");
+            // A second message of the same frame does not rename the first.
+            accepted_as("another");
+        })
+        .await;
+        let received = rx.try_recv().expect("received");
+        assert_eq!(received.stage, Stage::Received);
+        assert_eq!(received.envelope, Some(Protection::Classical));
+        assert_eq!(received.msg_id.as_deref(), Some("stored-id"));
+        assert_eq!(
+            received.message_type.as_deref(),
+            Some("https://didcomm.org/routing/2.0/forward")
+        );
+        let stored = rx.try_recv().expect("stored, after it");
+        assert_eq!(stored.stage, Stage::Stored);
+        assert_eq!(stored.msg_id, received.msg_id);
+        assert!(rx.try_recv().is_err(), "each sent once");
+    }
+
+    #[tokio::test]
+    async fn the_mediators_own_mail_is_typed_and_sent_before_its_answer() {
+        let monitor = TrafficMonitor::new();
+        let mut rx = monitor.tx.subscribe();
+        let frame = jwe(&[CLASSICAL]);
+        let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
+        arrival_scope(Channel::Rest, &arrival, async {
+            addressed_to_mediator(&format!("https://x/{}", "y".repeat(600)), false);
+            // The answer is a message of its own.
+            monitor.stored("answer", None, "a", "{}");
+        })
+        .await;
+        let e = rx.try_recv().expect("received");
         assert_eq!(e.stage, Stage::Received);
-        assert_eq!(e.envelope, Some(Protection::Classical));
-        arrival_scope(Channel::Rest, &arrival, async {}).await;
+        assert_eq!(e.msg_id, Some(sha256::digest(&frame)));
+        assert_eq!(e.message_type.as_ref().map(|t| t.len()), Some(512));
+        assert_eq!(rx.try_recv().unwrap().msg_id.as_deref(), Some("answer"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_arrival_whose_handler_is_dropped_is_still_reported() {
+        let monitor = TrafficMonitor::new();
+        let mut rx = monitor.tx.subscribe();
+        drop(monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[CLASSICAL])));
+        assert_eq!(rx.try_recv().unwrap().stage, Stage::Received);
         assert!(rx.try_recv().is_err(), "sent once");
     }
 
@@ -2734,8 +2827,9 @@ mod tests {
         let relayed = jwe(&[PQ768]);
         arrival_scope(Channel::Rest, &arrival, async {
             opened_envelope(true, forwarded_message(&forward(&relayed)).as_deref());
+            accepted_as("id");
             assert_eq!(
-                rx.try_recv().expect("sent once opened").envelope,
+                rx.try_recv().expect("sent once accepted").envelope,
                 Some(Protection::PqHybrid(Kem::MlKem768)),
                 "the weakest layer's set"
             );
@@ -2771,7 +2865,7 @@ mod tests {
 
         // Sealed to a local account: never opened, the outer class stands.
         let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &frame);
-        arrival_scope(Channel::Rest, &arrival, async { envelope_unopened() }).await;
+        arrival_scope(Channel::Rest, &arrival, async { accepted_as("id") }).await;
         assert_eq!(
             rx.try_recv().unwrap().envelope,
             Some(Protection::PqHybrid(Kem::MlKem1024))
@@ -2870,7 +2964,6 @@ mod tests {
                 assert!(tsp_awaits_receiver_key());
                 tsp_receiver_key(Some(false));
                 assert!(!tsp_awaits_receiver_key());
-                envelope_unopened();
             })
             .await;
             assert_eq!(rx.try_recv().unwrap().envelope, Some(Protection::Classical));
@@ -2878,7 +2971,6 @@ mod tests {
             let arrival = monitor.received("a", Channel::Rest, Protocol::Tsp, &frame);
             arrival_scope(Channel::Rest, &arrival, async {
                 tsp_receiver_key(Some(true));
-                envelope_unopened();
             })
             .await;
             assert_eq!(
@@ -2891,8 +2983,8 @@ mod tests {
             arrival_scope(Channel::Rest, &arrival, async { tsp_receiver_key(None) }).await;
             assert_eq!(rx.try_recv().unwrap().envelope, None);
 
-            // A short one is classified on arrival and not held.
-            let _arrival = monitor.received("a", Channel::Rest, Protocol::Tsp, &hpke(16));
+            // A short one is classified on arrival.
+            drop(monitor.received("a", Channel::Rest, Protocol::Tsp, &hpke(16)));
             assert_eq!(rx.try_recv().unwrap().envelope, Some(Protection::Classical));
         }
 
@@ -2936,11 +3028,11 @@ mod tests {
         assert!(!transit(&arrival), "handled by the mediator for itself");
 
         let arrival = monitor.received("a", Channel::Rest, Protocol::DidComm, &jwe(&[CLASSICAL]));
-        arrival_scope(Channel::Rest, &arrival, async { accepted_for_delivery() }).await;
+        arrival_scope(Channel::Rest, &arrival, async { accepted_as("id") }).await;
         assert!(transit(&arrival));
 
         // Outside an arrival it does nothing.
-        accepted_for_delivery();
+        accepted_as("id");
     }
 
     #[cfg(feature = "didcomm")]

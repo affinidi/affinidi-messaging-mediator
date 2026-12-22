@@ -21,12 +21,23 @@ use http::StatusCode;
 #[cfg(feature = "didcomm")]
 use tracing::{Instrument, span, trace};
 
+/// Whose message [`_store_message`] stores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carries {
+    /// The message of the inbound frame being handled, for another party.
+    Arrival,
+    /// One the mediator wrote (a reply, a notice), or carries outside any
+    /// arrival.
+    Own,
+}
+
 /// Store `data` for `to_did_hash`, then publish the live notification.
 ///
 /// The order matters: a raw-TSP socket answers the notification by draining
 /// the inbox, so a notification that beats the store wakes a drain that finds
 /// nothing and strands the message. Every path that stores into a local inbox
 /// and notifies goes through here so the order can't drift between them.
+#[allow(clippy::too_many_arguments)]
 async fn _store_message(
     state: &SharedData,
     session_id: &str,
@@ -35,6 +46,7 @@ async fn _store_message(
     to_did_hash: &str,
     from_did_hash: Option<&str>,
     expiry: u64,
+    carries: Carries,
 ) -> Result<String, MediatorError> {
     let msg_id = state
         .database
@@ -48,6 +60,9 @@ async fn _store_message(
         )
         .await?;
 
+    if carries == Carries::Arrival {
+        crate::monitor::accepted_as(&msg_id);
+    }
     state
         .monitor
         .stored(&msg_id, from_did_hash, to_did_hash, data);
@@ -97,6 +112,7 @@ pub(crate) async fn store_system_message(
         to_did_hash,
         Some(&state.config.mediator_did_hash),
         expiry,
+        Carries::Own,
     )
     .await
 }
@@ -122,6 +138,7 @@ pub(crate) async fn store_loopback_message(
         to_did_hash,
         Some(from_did_hash),
         expiry,
+        Carries::Own,
     )
     .await
 }
@@ -306,6 +323,7 @@ async fn store_reply(
             &affinidi_messaging_mediator_common::did_identity::did_hash(recipient),
             Some(&state.config.mediator_did_hash),
             expires_at,
+            Carries::Own,
         )
         .await
         {
@@ -382,6 +400,7 @@ pub(crate) async fn store_envelope(
         &to_hash,
         Some(from_did_hash),
         expiry,
+        Carries::Arrival,
     )
     .await
     {
@@ -391,7 +410,6 @@ pub(crate) async fn store_envelope(
                 msg_id,
                 crate::log_events::did_log(to_did)
             );
-            crate::monitor::accepted_for_delivery();
             Ok(msg_id)
         }
         Err(e) => {
@@ -498,6 +516,7 @@ pub(crate) async fn store_forwarded_message(
             &recipient_did_hash,
             sender_hash,
             expires_at,
+            Carries::Arrival,
         )
         .await
         {
@@ -507,7 +526,6 @@ pub(crate) async fn store_forwarded_message(
                     "message id({}) stored successfully",
                     msg_id
                 );
-                crate::monitor::accepted_for_delivery();
             }
             // Not swallowed: the caller answers the sender from this result,
             // and a message that was not stored must not be reported as
