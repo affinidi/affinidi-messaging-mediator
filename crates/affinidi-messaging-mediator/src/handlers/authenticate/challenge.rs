@@ -153,8 +153,9 @@ pub async fn authentication_challenge(
 /// The longest DID `/authenticate/challenge` accepts, in bytes: the Trust
 /// Tasks framework's own bound. A `did:peer:2` holding ML-DSA-65 and
 /// ML-KEM-1024 keys beside its classical ones and a DIDComm service, as `pnm`
-/// uses for its post-quantum identity, is about 5,100. The DID resolver
-/// refuses anything over 1000 bytes besides its post-quantum keys.
+/// uses for its post-quantum identity, is about 5,100, and about 6,800 with
+/// an `MLKEM768-X25519` key for TSP. The DID resolver then bounds what it
+/// decodes (`MAX_COUNTED_DID_BYTES`).
 pub(crate) const MAX_CHALLENGE_DID_LEN: usize = 8192;
 
 /// `did:<method>:<method-specific-id>` with a lowercase-alphanumeric method,

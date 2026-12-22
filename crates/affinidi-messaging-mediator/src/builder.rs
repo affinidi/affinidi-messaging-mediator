@@ -579,6 +579,7 @@ impl MediatorBuilder {
             .with_cache_ttl(300)
             .with_network_timeout(5)
             .with_network_cache_limit_count(100)
+            .with_max_did_size_in_bytes(crate::common::config::MAX_COUNTED_DID_BYTES)
             .with_network_mode(url.into().as_str())
             .build();
         self.did_resolver(cfg)
