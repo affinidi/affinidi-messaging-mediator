@@ -11,7 +11,7 @@ pub trait SessionStore: Send + Sync + std::fmt::Debug {
     /// Upsert a session record with an explicit TTL.
     ///
     /// Covers all session writes: initial challenge creation (typical TTL
-    /// 900s), promotion to authenticated (TTL 86400s, written under a new
+    /// 180s), promotion to authenticated (TTL 86400s, written under a new
     /// `session_id`), and refresh-token rotation (write back the same
     /// session with a new `refresh_token_hash`).
     ///

@@ -880,14 +880,15 @@ fn spawn_background(
     // Session expiry sweep — non-load-bearing housekeeping. Reclaims
     // expired session records on backends without native TTL (Fjall,
     // memory). On Redis the trait default is a no-op, so this loop just
-    // ticks and finds nothing. Sessions expire over 15-minute / 24-hour
-    // horizons, so a coarse cadence is plenty.
+    // ticks and finds nothing. Unanswered sign-in challenges expire
+    // after 3 minutes and anyone can create them, so they are cleared soon
+    // after rather than left to pile up.
     if config.processors.session_expiry_cleanup.enabled {
         let store = store.clone();
         supervisor.spawn::<_, _, String>("session_expiry_sweep", false, move || {
             let store = store.clone();
             async move {
-                const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+                const SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
                 let mut tick = tokio::time::interval(SESSION_SWEEP_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
