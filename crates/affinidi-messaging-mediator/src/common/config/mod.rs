@@ -1842,7 +1842,9 @@ pub async fn init(config_file: &str, with_ansi: bool) -> Result<Config, Mediator
     }
 }
 
-#[cfg(test)]
+// The ML-DSA key is left uncounted only with `post-quantum`; a build without it
+// has no use for such a client's post-quantum keys and still refuses it by size.
+#[cfg(all(test, feature = "post-quantum"))]
 mod did_resolver_tests {
     use super::*;
     use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
