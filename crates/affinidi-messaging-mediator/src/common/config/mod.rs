@@ -1101,6 +1101,7 @@ impl ValidatedConfig {
                 r.bundle
                     .secrets
                     .iter()
+                    .filter(|entry| !security::is_did_update_key(entry))
                     .map(|entry| {
                         OperatingSecret::from_vta_entry(entry).map_err(|e| {
                             MediatorError::ConfigError(

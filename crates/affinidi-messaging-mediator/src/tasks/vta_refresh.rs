@@ -23,7 +23,9 @@
 //! - On failure: log a warning, wait the next interval. No exponential
 //!   backoff — the cadence is already conservative.
 
-use crate::common::config::{OperatingSecret, key_binding, vta_cache::MediatorSecretCache};
+use crate::common::config::{
+    OperatingSecret, is_did_update_key, key_binding, vta_cache::MediatorSecretCache,
+};
 use crate::common::metrics::names;
 use affinidi_messaging_mediator_common::MediatorSecrets;
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver, secrets::Secret};
@@ -519,10 +521,11 @@ fn warn_loopback_unavailable(context: &str, why: &str) {
 /// way boot does: through [`OperatingSecret`], so the TSP MLKEM768-X25519
 /// key is loaded from its seed by its key type rather than decoded as a
 /// multicodec key it is not. A build without `post-quantum` skips that key,
-/// as boot does, rather than failing the whole refresh.
+/// as boot does, rather than failing the whole refresh. A DID update key is
+/// left out ([`is_did_update_key`]).
 fn convert_secrets(entries: &[vta_sdk::did_secrets::SecretEntry]) -> Result<Vec<Secret>, String> {
     let mut converted = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for entry in entries.iter().filter(|e| !is_did_update_key(e)) {
         let decoded = OperatingSecret::from_vta_entry(entry).and_then(|op| op.to_secret());
         match decoded {
             Ok(Some(secret)) => converted.push(secret),
@@ -541,6 +544,20 @@ fn convert_secrets(entries: &[vta_sdk::did_secrets::SecretEntry]) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A VTA before the fix sends its `did:webvh`'s pre-rotated key along.
+    #[test]
+    fn a_did_update_key_is_not_installed() {
+        let secret = Secret::generate_ed25519(None, None);
+        let entry = |fragment: &str| vta_sdk::did_secrets::SecretEntry {
+            key_id: format!("did:webvh:QmScid:mediator.example:med#{fragment}"),
+            key_type: vta_sdk::keys::KeyType::Ed25519,
+            private_key_multibase: secret.get_private_keymultibase().unwrap(),
+        };
+        let installed = convert_secrets(&[entry("key-0"), entry("pre-rotation-0")]).unwrap();
+        let ids: Vec<&str> = installed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["did:webvh:QmScid:mediator.example:med#key-0"]);
+    }
 
     /// The refresh loads a bundle carrying the TSP MLKEM768-X25519 key, as
     /// boot does. It used to decode every entry by its multibase prefix, so a

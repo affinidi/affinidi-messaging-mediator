@@ -6,6 +6,7 @@
 //! lives in `mediator-common`; this file just bridges the vta-sdk
 //! [`SecretCache`] trait to `MediatorSecrets::{load,store}_vta_cached_bundle`.
 
+use super::is_did_update_key;
 use affinidi_messaging_mediator_common::{MediatorSecrets, VtaCacheRead};
 use tracing::{debug, warn};
 use vta_sdk::did_secrets::DidSecretsBundle;
@@ -88,7 +89,9 @@ impl SecretCache for MediatorSecretCache {
         &self,
         bundle: &DidSecretsBundle,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let value = serde_json::to_value(bundle)?;
+        let mut bundle = bundle.clone();
+        bundle.secrets.retain(|entry| !is_did_update_key(entry));
+        let value = serde_json::to_value(&bundle)?;
         self.secrets
             .store_vta_cached_bundle(value, self.ttl_secs)
             .await
@@ -123,6 +126,27 @@ mod tests {
             .await
             .unwrap();
         secrets
+    }
+
+    /// A DID update key from an older VTA is not kept in the secret backend.
+    #[tokio::test]
+    async fn a_did_update_key_is_not_cached() {
+        let cache = MediatorSecretCache::new(secrets_with_entry(0).await, 0);
+        let entry = |fragment: &str| vta_sdk::did_secrets::SecretEntry {
+            key_id: format!("did:webvh:QmScid:mediator.example:med#{fragment}"),
+            key_type: vta_sdk::keys::KeyType::Ed25519,
+            private_key_multibase: "zNotUnderTest".into(),
+        };
+        cache
+            .store(&DidSecretsBundle {
+                did: "did:webvh:QmScid:mediator.example:med".into(),
+                secrets: vec![entry("key-0"), entry("pre-rotation-0")],
+            })
+            .await
+            .unwrap();
+        let loaded = cache.load().await.unwrap().expect("cached");
+        assert_eq!(loaded.secrets.len(), 1);
+        assert!(loaded.secrets[0].key_id.ends_with("#key-0"));
     }
 
     /// #438: `cache_ttl = "0"` (or a longer TTL) loads an entry whose written
