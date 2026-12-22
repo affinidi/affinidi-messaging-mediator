@@ -6,6 +6,10 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
+## 0.70.3 (2026-12-22)
+
+- fix(mediator): re-resolve a TSP sender that signs with a scheme its cached document lacks (#476)
+
 ## 0.70.2 (2026-12-21)
 
 - fix(mediator): derive the TSP identity again after a VTA refresh installs keys (#472)
