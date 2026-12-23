@@ -347,10 +347,7 @@ pub(crate) async fn mint_did_material(
                 &service_url,
                 &config.key_suite,
                 config.tsp_enabled,
-                generators::did_webvh::WebvhIdentity {
-                    present_as_scid: config.present_as_scid,
-                    scid_also_known_as: config.scid_also_known_as,
-                },
+                config.webvh_identity(),
             )
             .await?;
             webvh_update_keys = Some(result.update_keys);

@@ -95,6 +95,14 @@ public_url = "https://mediator.example.com"
 # present_as = "webvh"
 # did:webvh only: list the did:scid alias in alsoKnownAs. Default true.
 # scid_also_known_as = true
+# did:webvh only: the log's witnesses from version 1 (did:key DIDs of nodes
+# you do not control), how many must approve each version, and the log's
+# resolution validity period in seconds. present_as = "scid" requires all
+# three, with ttl at most 86400 (VTI-KEY-165). Publish the witnesses'
+# approvals as /.well-known/did-witness.json beside did.jsonl.
+# witnesses = ["did:key:z6Mk...", "did:key:z6Mk..."]
+# witness_threshold = 2
+# ttl = 3600
 
 # did:peer / did:webvh only: key suites minted alongside Ed25519 + X25519.
 # "ml-kem-768" (did:webvh only) opts in to hybrid post-quantum DIDComm;

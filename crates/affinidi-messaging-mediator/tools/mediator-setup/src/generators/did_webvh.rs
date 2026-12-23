@@ -18,8 +18,12 @@ use std::sync::Arc;
 
 use affinidi_secrets_resolver::secrets::Secret;
 use didwebvh_rs::{
-    create::{CreateDIDConfig, create_did},
+    DIDWebVHState, Multibase,
+    create::{CreateDIDConfig, add_scid_also_known_as, create_did},
+    log_entry::LogEntry,
     parameters::Parameters,
+    url::WebVHURL,
+    witness::Witnesses,
 };
 use serde_json::json;
 #[cfg(feature = "vta")]
@@ -27,8 +31,15 @@ use vta_sdk::did_templates::{TemplateVars, load_embedded};
 
 use crate::cli::KeySuite;
 
+/// The longest resolution validity period (`ttl`) a log presented as did:scid
+/// may state, in seconds. VTI-KEY-165 requires a bounded one; 24 hours is the
+/// most a verifier may rely on a resolved document for a key-role decision
+/// (VTI-KEY-134), so a longer one only invites first-contact replay
+/// (VTI-KEY-162).
+pub const MAX_SCID_TTL_SECS: u32 = 86_400;
+
 /// How a generated did:webvh log is presented (VTI-KEY-165, VTI-KEY-166).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebvhIdentity {
     /// Present the identity as the log's `did:scid:vh:1` DID rather than its
     /// did:webvh DID. The log is the same either way.
@@ -36,6 +47,15 @@ pub struct WebvhIdentity {
     /// List the `did:scid:vh:1:<scid>?src=…` DID URL in the first log entry's
     /// `alsoKnownAs`. Required when `present_as_scid`.
     pub scid_also_known_as: bool,
+    /// The log's witnesses from its first version: `did:key` DIDs (or bare
+    /// multibase keys) of nodes the operator does not control. Required when
+    /// `present_as_scid` (VTI-KEY-165).
+    pub witnesses: Vec<String>,
+    /// How many of `witnesses` must approve each version. `0` when unset.
+    pub witness_threshold: u32,
+    /// The log's resolution validity period (`ttl`), in seconds. Required, and
+    /// at most [`MAX_SCID_TTL_SECS`], when `present_as_scid`.
+    pub ttl: Option<u32>,
 }
 
 impl Default for WebvhIdentity {
@@ -44,7 +64,89 @@ impl Default for WebvhIdentity {
         Self {
             present_as_scid: false,
             scid_also_known_as: true,
+            witnesses: Vec::new(),
+            witness_threshold: 0,
+            ttl: None,
         }
+    }
+}
+
+impl WebvhIdentity {
+    /// Refuse an identity this generator must not create.
+    ///
+    /// VTI-KEY-165: a node MUST NOT create or present an identity in the
+    /// did:scid form unless its log is witnessed from its first version and
+    /// states a bounded resolution validity period. Without a witness the
+    /// `src` locator lets anyone holding a leaked update key serve a fork,
+    /// and without a `ttl` a stranger can be handed a stale snapshot from an
+    /// abandoned host indefinitely.
+    pub fn check(&self) -> anyhow::Result<()> {
+        if self.present_as_scid && !self.scid_also_known_as {
+            anyhow::bail!(
+                "a mediator presented as did:scid must list its did:scid alias in alsoKnownAs"
+            );
+        }
+        if self.present_as_scid {
+            if self.witnesses.is_empty() {
+                anyhow::bail!(
+                    "a mediator presented as did:scid needs a witnessed log (VTI-KEY-165): \
+                     name at least one witness the operator does not control \
+                     (--webvh-witness did:key:..., recipe identity.witnesses) and a \
+                     threshold (--webvh-witness-threshold, identity.witness_threshold)"
+                );
+            }
+            match self.ttl {
+                None => anyhow::bail!(
+                    "a mediator presented as did:scid needs a bounded resolution validity \
+                     period (VTI-KEY-165): set --webvh-ttl (recipe identity.ttl) to at most \
+                     {MAX_SCID_TTL_SECS} seconds"
+                ),
+                Some(0) => anyhow::bail!("the did:webvh ttl must be at least 1 second"),
+                Some(ttl) if ttl > MAX_SCID_TTL_SECS => anyhow::bail!(
+                    "a did:scid identity's ttl must be at most {MAX_SCID_TTL_SECS} seconds \
+                     (got {ttl})"
+                ),
+                Some(_) => {}
+            }
+        }
+        if self.witnesses.is_empty() {
+            if self.witness_threshold != 0 {
+                anyhow::bail!("a witness threshold was set but no witnesses were named");
+            }
+        } else {
+            self.witness_parameter()?;
+        }
+        Ok(())
+    }
+
+    /// The log's `witness` parameter, or `None` when no witness is named.
+    fn witness_parameter(&self) -> anyhow::Result<Option<Witnesses>> {
+        if self.witnesses.is_empty() {
+            return Ok(None);
+        }
+        for id in &self.witnesses {
+            let key = id.strip_prefix("did:key:").unwrap_or(id);
+            let well_formed = key.len() > 1
+                && (key.starts_with('z') || key.starts_with('u'))
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !well_formed {
+                anyhow::bail!("witness '{id}' is not a did:key DID or a multibase key");
+            }
+        }
+        if self.witness_threshold == 0 {
+            anyhow::bail!(
+                "witnesses were named without a threshold: set how many must approve \
+                 each version (--webvh-witness-threshold, identity.witness_threshold)"
+            );
+        }
+        let witnesses = Witnesses::builder()
+            .threshold(self.witness_threshold)
+            .witnesses(self.witnesses.iter().map(|w| Multibase::new(w.clone())))
+            .build()
+            .map_err(|e| anyhow::anyhow!("invalid witness configuration: {e}"))?;
+        Ok(Some(witnesses))
     }
 }
 
@@ -263,11 +365,8 @@ pub async fn generate_did_webvh_as(
     tsp_enabled: bool,
     identity: WebvhIdentity,
 ) -> anyhow::Result<DidWebvhResult> {
-    if identity.present_as_scid && !identity.scid_also_known_as {
-        anyhow::bail!(
-            "a mediator presented as did:scid must list its did:scid alias in alsoKnownAs"
-        );
-    }
+    identity.check()?;
+    let witness = identity.witness_parameter()?;
     let address = if address.starts_with("http://") || address.starts_with("https://") {
         address.to_string()
     } else {
@@ -450,23 +549,35 @@ pub async fn generate_did_webvh_as(
         update_keys: Some(Arc::new(vec![auth_pubkey.into()])),
         portable: Some(true),
         next_key_hashes: Some(Arc::new(vec![next_auth_hash.into()])),
+        witness: witness.map(Arc::new),
+        ttl: identity.ttl,
         ..Default::default()
     };
 
-    let config = CreateDIDConfig::builder()
-        .address(address)
-        .authorization_key(auth_key.clone())
-        .did_document(did_document)
-        .parameters(parameters)
-        .also_known_as_scid(identity.scid_also_known_as)
-        .build()
-        .map_err(|e| anyhow::anyhow!("Failed to build webvh config: {e}"))?;
+    let (webvh_did, log_entry) = if parameters.witness.is_some() {
+        create_witnessed_first_entry(
+            &address,
+            &auth_key,
+            did_document,
+            &parameters,
+            identity.scid_also_known_as,
+        )
+        .await?
+    } else {
+        let config = CreateDIDConfig::builder()
+            .address(address)
+            .authorization_key(auth_key.clone())
+            .did_document(did_document)
+            .parameters(parameters)
+            .also_known_as_scid(identity.scid_also_known_as)
+            .build()
+            .map_err(|e| anyhow::anyhow!("Failed to build webvh config: {e}"))?;
+        let result = create_did(config)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create did:webvh: {e}"))?;
+        (result.did().to_string(), result.log_entry().clone())
+    };
 
-    let result = create_did(config)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to create did:webvh: {e}"))?;
-
-    let webvh_did = result.did().to_string();
     let scid_url = didwebvh_rs::DIDWebVHState::convert_webvh_id_to_scid_id(&webvh_did);
     // The DID the runtime secrets are keyed under: the one whose document
     // lists these keys.
@@ -515,7 +626,7 @@ pub async fn generate_did_webvh_as(
         secrets.push(key);
     }
 
-    let did_doc = serde_json::to_string(result.log_entry())?;
+    let did_doc = serde_json::to_string(&log_entry)?;
 
     Ok(DidWebvhResult {
         did: presented_did,
@@ -526,6 +637,65 @@ pub async fn generate_did_webvh_as(
             next_key: next_auth_key,
         },
     })
+}
+
+/// Create the first entry of a witnessed log, without its witness proofs.
+///
+/// `create_did` signs each witness's proof itself and so needs every witness's
+/// secret; a witness the operator holds the key of would defeat VTI-KEY-165,
+/// which requires a threshold met only by witnesses the update-key holder
+/// does not control. This builds the same entry as `create_did`, leaving the
+/// approvals (`did-witness.json`) to be collected from the witnesses before
+/// the log is published.
+async fn create_witnessed_first_entry(
+    address: &str,
+    auth_key: &Secret,
+    mut did_document: serde_json::Value,
+    parameters: &Parameters,
+    also_known_as_scid: bool,
+) -> anyhow::Result<(String, LogEntry)> {
+    let url = url::Url::parse(address)
+        .map_err(|e| anyhow::anyhow!("Invalid did:webvh address ({address}): {e}"))?;
+    let webvh_did = WebVHURL::parse_url(&url)
+        .map_err(|e| anyhow::anyhow!("Invalid did:webvh address ({address}): {e}"))?
+        .to_string();
+    if also_known_as_scid {
+        add_scid_also_known_as(&mut did_document, &webvh_did)
+            .map_err(|e| anyhow::anyhow!("Failed to list the did:scid alias: {e}"))?;
+    }
+    replace_did_sentinel(&mut did_document, &webvh_did);
+
+    let mut state = DIDWebVHState::default();
+    let entry = state
+        .create_log_entry(None, &did_document, parameters, auth_key)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to create did:webvh: {e}"))?;
+    entry
+        .log_entry
+        .verify_log_entry(None, None)
+        .map_err(|e| anyhow::anyhow!("The created did:webvh log entry does not verify: {e}"))?;
+    let did = entry
+        .get_state()
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("The created did:webvh log entry has no DID"))?
+        .to_string();
+    Ok((did, entry.log_entry.clone()))
+}
+
+/// Replace every `{DID}` in the document's strings with `did`, as `create_did`
+/// does before it computes the SCID.
+fn replace_did_sentinel(value: &mut serde_json::Value, did: &str) {
+    match value {
+        serde_json::Value::String(s) if s.contains("{DID}") => *s = s.replace("{DID}", did),
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(|v| replace_did_sentinel(v, did))
+        }
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(|v| replace_did_sentinel(v, did))
+        }
+        _ => {}
+    }
 }
 
 /// The did:webvh DID of a generated log (`did.jsonl` content): the `state.id`
@@ -887,6 +1057,7 @@ mod tests {
             WebvhIdentity {
                 present_as_scid: false,
                 scid_also_known_as: false,
+                ..Default::default()
             },
         )
         .await
@@ -904,10 +1075,7 @@ mod tests {
             "https://mediator.example.com/mediator/v1",
             &[KeySuite::P256],
             false,
-            WebvhIdentity {
-                present_as_scid: true,
-                scid_also_known_as: true,
-            },
+            witnessed_scid(),
         )
         .await
         .unwrap();
@@ -937,6 +1105,123 @@ mod tests {
         assert_eq!(vm_ids, ids);
     }
 
+    /// A did:scid presentation that VTI-KEY-165 allows: two witnesses, both
+    /// needed, and an hour's ttl.
+    fn witnessed_scid() -> WebvhIdentity {
+        WebvhIdentity {
+            present_as_scid: true,
+            scid_also_known_as: true,
+            witnesses: vec![
+                webvh_signing_key("w1")
+                    .unwrap()
+                    .id
+                    .split('#')
+                    .next()
+                    .unwrap()
+                    .to_string(),
+                webvh_signing_key("w2")
+                    .unwrap()
+                    .id
+                    .split('#')
+                    .next()
+                    .unwrap()
+                    .to_string(),
+            ],
+            witness_threshold: 2,
+            ttl: Some(3600),
+        }
+    }
+
+    /// VTI-KEY-165: no did:scid identity without witnesses from version 1
+    /// and a bounded ttl.
+    #[tokio::test]
+    async fn presenting_as_did_scid_needs_witnesses_and_a_bounded_ttl() {
+        let refused = [
+            WebvhIdentity {
+                witnesses: vec![],
+                witness_threshold: 0,
+                ..witnessed_scid()
+            },
+            WebvhIdentity {
+                witness_threshold: 0,
+                ..witnessed_scid()
+            },
+            WebvhIdentity {
+                witness_threshold: 3,
+                ..witnessed_scid()
+            },
+            WebvhIdentity {
+                ttl: None,
+                ..witnessed_scid()
+            },
+            WebvhIdentity {
+                ttl: Some(0),
+                ..witnessed_scid()
+            },
+            WebvhIdentity {
+                ttl: Some(MAX_SCID_TTL_SECS + 1),
+                ..witnessed_scid()
+            },
+            WebvhIdentity {
+                witnesses: vec!["https://witness.example.com".into()],
+                witness_threshold: 1,
+                ..witnessed_scid()
+            },
+        ];
+        for identity in refused {
+            assert!(identity.check().is_err(), "{identity:?}");
+            assert!(
+                generate_did_webvh_as(
+                    "https://mediator.example.com",
+                    "https://mediator.example.com/mediator/v1",
+                    &[],
+                    false,
+                    identity.clone(),
+                )
+                .await
+                .is_err(),
+                "{identity:?}"
+            );
+        }
+        // A plain did:webvh needs neither.
+        assert!(WebvhIdentity::default().check().is_ok());
+    }
+
+    /// The witnessed log states its witnesses and ttl from version 1, keeps
+    /// its did:scid alias, and verifies as a did:webvh log entry.
+    #[tokio::test]
+    async fn a_did_scid_log_is_witnessed_from_its_first_version() {
+        let identity = witnessed_scid();
+        let result = generate_did_webvh_as(
+            "https://mediator.example.com",
+            "https://mediator.example.com/mediator/v1",
+            &[],
+            false,
+            identity.clone(),
+        )
+        .await
+        .unwrap();
+        let entry: Value = serde_json::from_str(&result.did_doc).unwrap();
+        let params = &entry["parameters"];
+        assert_eq!(params["ttl"], 3600);
+        assert_eq!(params["witness"]["threshold"], 2);
+        let ids: Vec<&str> = params["witness"]["witnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, identity.witnesses);
+        assert!(aliases(&result.did_doc).contains(&result.did));
+        assert!(result.did.starts_with("did:scid:vh:1:"));
+        // No `{DID}` sentinel survives.
+        assert!(!result.did_doc.contains("{DID}"));
+        LogEntry::deserialize_string(&result.did_doc, None)
+            .unwrap()
+            .verify_log_entry(None, None)
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn presenting_as_did_scid_needs_the_alias() {
         assert!(
@@ -946,8 +1231,8 @@ mod tests {
                 &[],
                 false,
                 WebvhIdentity {
-                    present_as_scid: true,
                     scid_also_known_as: false,
+                    ..witnessed_scid()
                 },
             )
             .await

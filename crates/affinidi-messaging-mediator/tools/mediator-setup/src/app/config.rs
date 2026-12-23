@@ -270,6 +270,15 @@ pub struct WizardConfig {
     /// recipe's `scid_also_known_as = false` turns it off. Required when
     /// `present_as_scid`.
     pub scid_also_known_as: bool,
+    /// Witnesses of a locally generated did:webvh log (`did:key` DIDs), from
+    /// `--webvh-witness` or the recipe's `identity.witnesses`. Required when
+    /// `present_as_scid` (VTI-KEY-165).
+    pub webvh_witnesses: Vec<String>,
+    /// How many of `webvh_witnesses` must approve each version; `0` unset.
+    pub webvh_witness_threshold: u32,
+    /// The log's resolution validity period in seconds (`--webvh-ttl`,
+    /// `identity.ttl`). Required when `present_as_scid` (VTI-KEY-165).
+    pub webvh_ttl: Option<u32>,
     /// Extra key suites (beyond the mandatory Ed25519 + X25519 pair) to mint
     /// for the mediator identity. Empty by default. Only consulted by the
     /// local generators (`did:peer`, `did:webvh`); VTA-managed DIDs derive
@@ -412,6 +421,17 @@ pub struct WizardConfig {
 pub const ML_KEM_NEEDS_DIDCOMM_WEBVH: &str = "an ML-KEM key suite (ml-kem-768, ml-kem-1024) needs did_method = 'did:webvh' with DIDComm enabled";
 
 impl WizardConfig {
+    /// How a locally generated did:webvh log is to be presented and witnessed.
+    pub fn webvh_identity(&self) -> crate::generators::did_webvh::WebvhIdentity {
+        crate::generators::did_webvh::WebvhIdentity {
+            present_as_scid: self.present_as_scid,
+            scid_also_known_as: self.scid_also_known_as,
+            witnesses: self.webvh_witnesses.clone(),
+            witness_threshold: self.webvh_witness_threshold,
+            ttl: self.webvh_ttl,
+        }
+    }
+
     /// Refuse an ML-KEM suite where it would be dropped or unusable: only a
     /// locally generated did:webvh carries the key, and only a DIDComm build
     /// has the `post-quantum` feature to load it.
@@ -540,6 +560,9 @@ impl Default for WizardConfig {
             save_did_web: false,
             present_as_scid: false,
             scid_also_known_as: true,
+            webvh_witnesses: Vec::new(),
+            webvh_witness_threshold: 0,
+            webvh_ttl: None,
             key_suite: Vec::new(),
             secret_storage: None,
             secret_file_path: DEFAULT_SECRET_FILE_PATH.into(),

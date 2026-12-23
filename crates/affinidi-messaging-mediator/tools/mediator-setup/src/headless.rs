@@ -142,6 +142,38 @@ pub fn build(args: &Args, mode: Mode) -> anyhow::Result<HeadlessRecipe> {
             &mut notes,
         )?;
     }
+    if !args.webvh_witness.is_empty() {
+        set(
+            &mut table,
+            "identity.witnesses",
+            Value::Array(
+                args.webvh_witness
+                    .iter()
+                    .map(|w| Value::from(w.as_str()))
+                    .collect(),
+            ),
+            Some("--webvh-witness"),
+            &mut notes,
+        )?;
+    }
+    if let Some(threshold) = args.webvh_witness_threshold {
+        set(
+            &mut table,
+            "identity.witness_threshold",
+            i64::from(threshold).into(),
+            Some("--webvh-witness-threshold"),
+            &mut notes,
+        )?;
+    }
+    if let Some(ttl) = args.webvh_ttl {
+        set(
+            &mut table,
+            "identity.ttl",
+            i64::from(ttl).into(),
+            Some("--webvh-ttl"),
+            &mut notes,
+        )?;
+    }
     if args.no_scid_alias {
         set(
             &mut table,
@@ -412,6 +444,33 @@ mod tests {
                 built.notes
             );
         }
+    }
+
+    #[test]
+    fn witness_and_ttl_flags_map_onto_recipe_keys() {
+        let built = build(
+            &args(&[
+                "--non-interactive",
+                "--did-method",
+                "webvh",
+                "--public-url",
+                "https://mediator.example.com",
+                "--present-as-scid",
+                "--webvh-witness",
+                "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "--webvh-witness-threshold",
+                "1",
+                "--webvh-ttl",
+                "3600",
+            ]),
+            Mode::Flags,
+        )
+        .unwrap();
+        let identity = &built.recipe.identity;
+        assert_eq!(identity.present_as.as_deref(), Some("scid"));
+        assert_eq!(identity.witnesses.len(), 1);
+        assert_eq!(identity.witness_threshold, Some(1));
+        assert_eq!(identity.ttl, Some(3600));
     }
 
     #[test]

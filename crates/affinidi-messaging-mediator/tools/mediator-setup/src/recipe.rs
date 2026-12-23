@@ -151,6 +151,18 @@ pub struct IdentitySection {
     /// `true`; `false` is refused with `present_as = "scid"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scid_also_known_as: Option<bool>,
+    /// The generated log's witnesses from its first version: `did:key` DIDs
+    /// of nodes the operator does not control. Required with
+    /// `present_as = "scid"` (VTI-KEY-165).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witnesses: Vec<String>,
+    /// How many of `witnesses` must approve each log version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_threshold: Option<u32>,
+    /// The generated log's resolution validity period, in seconds. Required,
+    /// and at most 86400, with `present_as = "scid"` (VTI-KEY-165).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u32>,
     /// Extra key suites to mint alongside the mandatory Ed25519 + X25519
     /// pair, e.g. `["p256"]`. Empty by default (Curve25519 only). Applies
     /// to the local `did:peer` / `did:webvh` generators.
@@ -188,6 +200,9 @@ impl Default for IdentitySection {
             save_did_web: false,
             present_as: None,
             scid_also_known_as: None,
+            witnesses: Vec::new(),
+            witness_threshold: None,
+            ttl: None,
             extra_key_suites: Vec::new(),
         }
     }
@@ -639,6 +654,19 @@ pub fn to_wizard_config(recipe: &BuildRecipe) -> anyhow::Result<WizardConfig> {
              scid_also_known_as cannot be false"
         );
     }
+    config.webvh_witnesses = recipe.identity.witnesses.clone();
+    config.webvh_witness_threshold = recipe.identity.witness_threshold.unwrap_or(0);
+    config.webvh_ttl = recipe.identity.ttl;
+    if config.did_method == Some(DidMethod::Webvh) {
+        // Refused here as well as at generation, so a headless run stops
+        // before it touches a secret store.
+        config.webvh_identity().check()?;
+    } else if !config.webvh_witnesses.is_empty() || config.webvh_ttl.is_some() {
+        anyhow::bail!(
+            "identity.witnesses / identity.ttl apply to did_method = 'did:webvh' \
+             (a locally generated log)"
+        );
+    }
     config.key_suite = parse_extra_key_suites(&recipe.identity.extra_key_suites)?;
     // Here as well as at generation: a headless run must refuse the suite
     // before it contacts the VTA or consumes a sealed bundle.
@@ -960,6 +988,10 @@ pub fn to_recipe(config: &WizardConfig) -> BuildRecipe {
             save_did_web: config.save_did_web,
             present_as: config.present_as_scid.then(|| "scid".to_string()),
             scid_also_known_as: (!config.scid_also_known_as).then_some(false),
+            witnesses: config.webvh_witnesses.clone(),
+            witness_threshold: (config.webvh_witness_threshold != 0)
+                .then_some(config.webvh_witness_threshold),
+            ttl: config.webvh_ttl,
             extra_key_suites: config.key_suite.iter().map(|s| s.to_string()).collect(),
         },
         secrets: SecretsSection {
@@ -1523,10 +1555,24 @@ ssl = "none"
         assert!(config.scid_also_known_as);
     }
 
+    /// A did:webvh recipe presented as did:scid, with the witnesses and
+    /// bounded ttl VTI-KEY-165 requires.
+    fn scid_recipe() -> BuildRecipe {
+        let mut recipe = webvh_recipe();
+        recipe.identity.present_as = Some("scid".into());
+        recipe.identity.witnesses = vec![
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
+            "did:key:z6MkjchhfUsD6mmvni8mCdXHw216Xrm9bQe2mBH1P5RDjVJG".into(),
+        ];
+        recipe.identity.witness_threshold = Some(2);
+        recipe.identity.ttl = Some(3600);
+        recipe
+    }
+
     #[test]
     fn present_as_scid_is_read() {
         for value in ["scid", "did:scid"] {
-            let mut recipe = webvh_recipe();
+            let mut recipe = scid_recipe();
             recipe.identity.present_as = Some(value.into());
             let config = to_wizard_config(&recipe).unwrap();
             assert!(config.present_as_scid, "{value}");
@@ -1543,12 +1589,14 @@ ssl = "none"
 
     #[test]
     fn present_as_scid_and_alias_round_trip() {
-        let mut recipe = webvh_recipe();
-        recipe.identity.present_as = Some("scid".into());
+        let recipe = scid_recipe();
         let toml = from_wizard_config(&to_wizard_config(&recipe).unwrap());
         assert!(toml.contains("present_as = \"scid\""));
         let replayed = to_wizard_config(&toml::from_str::<BuildRecipe>(&toml).unwrap()).unwrap();
         assert!(replayed.present_as_scid);
+        assert_eq!(replayed.webvh_witnesses, recipe.identity.witnesses);
+        assert_eq!(replayed.webvh_witness_threshold, 2);
+        assert_eq!(replayed.webvh_ttl, Some(3600));
 
         let mut recipe = webvh_recipe();
         recipe.identity.scid_also_known_as = Some(false);
@@ -1562,8 +1610,7 @@ ssl = "none"
 
     #[test]
     fn present_as_scid_is_refused_without_the_alias_or_off_webvh() {
-        let mut recipe = webvh_recipe();
-        recipe.identity.present_as = Some("scid".into());
+        let mut recipe = scid_recipe();
         recipe.identity.scid_also_known_as = Some(false);
         assert!(to_wizard_config(&recipe).is_err());
 
@@ -1574,6 +1621,36 @@ ssl = "none"
 
         let mut recipe = webvh_recipe();
         recipe.identity.present_as = Some("web".into());
+        assert!(to_wizard_config(&recipe).is_err());
+    }
+
+    /// VTI-KEY-165: a recipe presenting as did:scid without witnesses or a
+    /// bounded ttl is refused before anything is minted.
+    #[test]
+    fn present_as_scid_is_refused_without_witnesses_or_a_bounded_ttl() {
+        assert!(to_wizard_config(&scid_recipe()).is_ok());
+
+        let mut recipe = scid_recipe();
+        recipe.identity.witnesses.clear();
+        recipe.identity.witness_threshold = None;
+        assert!(to_wizard_config(&recipe).is_err());
+
+        let mut recipe = scid_recipe();
+        recipe.identity.witness_threshold = None;
+        assert!(to_wizard_config(&recipe).is_err());
+
+        let mut recipe = scid_recipe();
+        recipe.identity.ttl = None;
+        assert!(to_wizard_config(&recipe).is_err());
+
+        let mut recipe = scid_recipe();
+        recipe.identity.ttl = Some(86_401);
+        assert!(to_wizard_config(&recipe).is_err());
+
+        // Witnesses mean nothing off a locally generated log.
+        let mut recipe = minimal_recipe();
+        recipe.identity.did_method = "did:peer".into();
+        recipe.identity.ttl = Some(3600);
         assert!(to_wizard_config(&recipe).is_err());
     }
 
@@ -1967,6 +2044,9 @@ did_method = "did:webvh"
 public_url = "https://mediator.example.com/a \"quoted\" \\ path"
 save_did_web = true
 present_as = "scid"
+witnesses = ["did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "did:key:z6MkjchhfUsD6mmvni8mCdXHw216Xrm9bQe2mBH1P5RDjVJG"]
+witness_threshold = 2
+ttl = 3600
 extra_key_suites = ["p256", "secp256k1"]
 
 [secrets]

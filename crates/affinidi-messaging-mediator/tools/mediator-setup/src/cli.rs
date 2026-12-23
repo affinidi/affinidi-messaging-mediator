@@ -68,6 +68,25 @@ pub struct Args {
     #[arg(long)]
     pub no_scid_alias: bool,
 
+    /// A witness of a locally generated did:webvh log, from its first
+    /// version: a `did:key` DID of a node the operator does not control.
+    /// Repeatable. Required with `--present-as-scid` (VTI-KEY-165); the
+    /// witnesses' approvals (`did-witness.json`) must be collected and
+    /// published before the log is. Recipe key: `identity.witnesses`.
+    #[arg(long = "webvh-witness", value_name = "DID_KEY")]
+    pub webvh_witness: Vec<String>,
+
+    /// How many `--webvh-witness` witnesses must approve each log version.
+    /// Recipe key: `identity.witness_threshold`.
+    #[arg(long, value_name = "N", requires = "webvh_witness")]
+    pub webvh_witness_threshold: Option<u32>,
+
+    /// The did:webvh log's resolution validity period (`ttl`), in seconds.
+    /// Required, and at most 86400, with `--present-as-scid` (VTI-KEY-165).
+    /// Recipe key: `identity.ttl`.
+    #[arg(long, value_name = "SECONDS")]
+    pub webvh_ttl: Option<u32>,
+
     /// Extra cryptographic key suite(s) to provision *in addition to* the
     /// mandatory Ed25519 (signing) + X25519 (key-agreement) pair.
     /// Repeatable: `--key-suite p256`. Counterparties that can't speak
@@ -452,6 +471,7 @@ mod tests {
             &["--wait-for-acl", "5"],
             &["--admin", "skip", "--admin-did", "did:key:z6Mk"],
             &["--present-as-scid", "--no-scid-alias"],
+            &["--webvh-witness-threshold", "1"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} should be rejected");
         }
