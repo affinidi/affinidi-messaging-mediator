@@ -41,7 +41,7 @@ const SESSION_ID_HEX_LEN: usize = 2 * NONCE_LEN + 16;
 /// the DID's account hash and `session_id`, so it is bound to its subject
 /// (VTI-SES-002) and expires (VTI-SES-003). A record is written only when an
 /// answer verifies, and kept until the expiry, so a challenge is redeemed at
-/// most once (VTI-SES-004; [`redeem`]). Issuance stays charged to the per-IP
+/// most once (VTI-SES-004; see `redeem`). Issuance stays charged to the per-IP
 /// limit on unauthenticated callers (VTI-TRN-029).
 pub async fn authentication_challenge(
     State(state): State<SharedData>,
