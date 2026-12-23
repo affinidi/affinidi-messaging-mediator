@@ -1,39 +1,54 @@
-use super::helpers::create_random_string;
 use super::{AuthenticationChallenge, ChallengeBody};
 use crate::error_codes;
 use crate::{
     SharedData,
-    common::authz,
     common::session::{Session, SessionState},
 };
 use affinidi_messaging_mediator_common::errors::{AppError, MediatorError, SuccessResponse};
-use affinidi_messaging_mediator_common::store::MediatorStoreExt;
+use affinidi_messaging_mediator_common::store::{StatCounter, TrustTaskClaim};
 use affinidi_messaging_sdk::{
     messages::problem_report::{ProblemReportScope, ProblemReportSorter},
-    protocols::mediator::{
-        accounts::AccountType,
-        acls::{AccessListModeType, MediatorACLSet},
-    },
+    protocols::mediator::{accounts::AccountType, acls::MediatorACLSet},
 };
 use axum::{Json, extract::State};
 use http::StatusCode;
-use tracing::{Instrument, Level, debug, info, span};
+use rand::RngExt;
+use ring::hmac;
+use std::time::Duration;
+use tracing::{Instrument, Level, debug, span};
+
+/// How long a challenge may be answered, in seconds.
+pub(crate) const CHALLENGE_TTL_SECS: u64 = 180;
+
+/// Random bytes in a challenge's nonce: VTI-SES-001's 128 bits.
+const NONCE_LEN: usize = 16;
+
+/// Hex digits in a challenge `session_id`: the nonce, then the expiry (unix
+/// seconds, 16 hex digits).
+const SESSION_ID_HEX_LEN: usize = 2 * NONCE_LEN + 16;
 
 /// POST /authenticate/challenge
-/// Request from client to get the challenge
-/// This is the first step in the authentication process
-/// Creates a new sessionID and a random challenge string to the client
+///
+/// Step one of authentication. Every syntactically valid request gets a
+/// challenge of the same form, by the same computation, whatever the DID —
+/// enrolled, unknown or blocked — and nothing is read or written for it
+/// (VTI-SES-007). Whether the DID may log in is decided once it has answered
+/// with a signature that verifies (`helpers::register_account_after_proof`),
+/// so the refusal is never visible to a caller that does not hold its key.
+///
+/// The challenge is stateless (VTI-SES-005 with a per-subject limit of zero):
+/// `session_id` carries a nonce and the expiry, and the challenge is a MAC over
+/// the DID's account hash and `session_id`, so it is bound to its subject
+/// (VTI-SES-002) and expires (VTI-SES-003). A record is written only when an
+/// answer verifies, and kept until the expiry, so a challenge is redeemed at
+/// most once (VTI-SES-004; [`redeem`]). Issuance stays charged to the per-IP
+/// limit on unauthenticated callers (VTI-TRN-029).
 pub async fn authentication_challenge(
     State(state): State<SharedData>,
     Json(body): Json<ChallengeBody>,
 ) -> Result<(StatusCode, Json<SuccessResponse<AuthenticationChallenge>>), AppError> {
-    // Reject empty / non-DID-shaped requests up-front. An empty `did`
-    // would otherwise be persisted into a SESSION record, propagate
-    // through the JWT, and surface downstream as
-    // `e.p.authorization.did.session_mismatch` on the WebSocket — by
-    // which point it's hard to localise. The length bound matters because
-    // this endpoint is unauthenticated and the DID is stored with the
-    // session until it expires.
+    // Reject empty / non-DID-shaped requests up-front: the DID is what the
+    // challenge is bound to, and it must survive into the session it opens.
     if !is_acceptable_challenge_did(&body.did) {
         return Err(MediatorError::problem(
             error_codes::AUTH_INVALID_DID,
@@ -49,105 +64,163 @@ pub async fn authentication_challenge(
         .into());
     }
 
-    let session = Session {
-        session_id: create_random_string(12),
-        challenge: create_random_string(32),
-        state: SessionState::ChallengeSent,
-        did: body.did.clone(),
-        did_hash: affinidi_messaging_mediator_common::did_identity::did_hash(&body.did),
-        authenticated: false,
-        acls: MediatorACLSet::default(), // this will be updated later
-        account_type: AccountType::Standard,
-        expires_at: 0,
-        refresh_token_hash: None,
-    };
+    let did_hash = affinidi_messaging_mediator_common::did_identity::did_hash(&body.did);
+    let (session_id, challenge) = issue(
+        state.config.security.challenge_key(),
+        &did_hash,
+        state.clock.unix_secs(),
+    );
     let _span = span!(
         Level::DEBUG,
         "authentication_challenge",
-        session_id = session.session_id,
-        did = %affinidi_messaging_mediator_common::log_pseudonym::of_hash(&session.did_hash)
+        session_id = session_id,
+        did = %affinidi_messaging_mediator_common::log_pseudonym::of_hash(&did_hash)
     );
     async move {
-        // ACL checks at the door:
-        // 1. Do we know this DID? If so, is it blocked?
-        // 2. If we don't know it, `mediator_acl_mode` decides:
-        //    - `explicit_allow`: reject. Only DIDs pre-registered by an
-        //      admin (via `account_add`) may authenticate.
-        //    - `explicit_deny`: issue the challenge. Nothing is written for
-        //      the DID here: its account is created only once it answers
-        //      (`helpers::register_account_after_proof`), with
-        //      `global_acl_default`.
-        //
-        // The unknown-DID rejection reuses the `authentication.blocked`
-        // problem report verbatim: this endpoint is unauthenticated, and a
-        // distinguishable error would let anyone probe whether an arbitrary
-        // DID holds an account here. See docs/acls.md §2.
-
-        // Check if DID is allowed to connect
-        let (allowed, known) = authz::authentication_check(&state, &session.did_hash, None).await?;
-
-        if !allowed {
-            info!(did = %crate::log_events::hash_log(&session.did_hash), "DID is blocked from connecting");
-            return Err(MediatorError::problem(
-                error_codes::AUTH_DID_BLOCKED,
-                session.session_id,
-                None,
-                ProblemReportSorter::Error,
-                ProblemReportScope::Protocol,
-                "authentication.blocked",
-                "DID is blocked",
-                vec![],
-                StatusCode::FORBIDDEN,
-            )
-            .into());
-        } else if !known
-            && state.config.security.mediator_acl_mode == AccessListModeType::ExplicitAllow
-        {
-            info!(
-                did = %crate::log_events::hash_log(&session.did_hash),
-                "DID is unknown and mediator_acl_mode is explicit_allow — rejecting"
-            );
-            return Err(MediatorError::problem(
-                error_codes::AUTH_DID_BLOCKED,
-                session.session_id,
-                None,
-                ProblemReportSorter::Error,
-                ProblemReportScope::Protocol,
-                "authentication.blocked",
-                "DID is blocked",
-                vec![],
-                StatusCode::FORBIDDEN,
-            )
-            .into());
-        }
-
-        state
+        // Counted for every DID alike, so it says nothing about any one.
+        if let Err(e) = state
             .database
-            .create_session(&session.to_store_session())
+            .stats_increment(StatCounter::SessionsCreated, 1)
             .await
-            // Unauthenticated: say nothing of storage capacity.
-            .map_err(MediatorError::opaque_storage)?;
-
+        {
+            debug!("couldn't count the challenge: {e}");
+        }
         metrics::counter!(crate::common::metrics::names::AUTH_CHALLENGES_TOTAL).increment(1);
-        debug!(did = %crate::log_events::hash_log(&session.did_hash), "Challenge sent");
+        debug!(did = %crate::log_events::hash_log(&did_hash), "Challenge sent");
 
         Ok((
             StatusCode::OK,
             Json(SuccessResponse {
-                session_id: session.session_id.clone(),
+                session_id: session_id.clone(),
                 http_code: StatusCode::OK.as_u16(),
                 error_code: 0,
                 error_code_str: "NA".to_string(),
                 message: "Success".to_string(),
                 data: Some(AuthenticationChallenge {
-                    challenge: session.challenge,
-                    session_id: session.session_id.clone(),
+                    challenge,
+                    session_id,
                 }),
             }),
         ))
     }
     .instrument(_span)
     .await
+}
+
+/// A new challenge for the account `did_hash`: `(session_id, challenge)`.
+fn issue(key: &hmac::Key, did_hash: &str, now: u64) -> (String, String) {
+    let nonce: [u8; NONCE_LEN] = rand::rng().random();
+    let expires = now.saturating_add(CHALLENGE_TTL_SECS);
+    let session_id = format!("{}{expires:016x}", to_hex(&nonce));
+    let challenge = challenge_for(key, did_hash, &session_id);
+    (session_id, challenge)
+}
+
+/// The challenge `session_id` carries for the account `did_hash`.
+fn challenge_for(key: &hmac::Key, did_hash: &str, session_id: &str) -> String {
+    let tag = hmac::sign(key, format!("{did_hash}\n{session_id}").as_bytes());
+    to_hex(tag.as_ref())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
+
+/// When `session_id` expires, if it is one [`issue`] makes.
+fn expiry_of(session_id: &str) -> Option<u64> {
+    if session_id.len() != SESSION_ID_HEX_LEN
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    u64::from_str_radix(&session_id[2 * NONCE_LEN..], 16).ok()
+}
+
+/// The challenge session an answer names: `session_id`, issued to `did`.
+///
+/// Fails, as a session that does not exist, when `session_id` is not one this
+/// mediator issued, or has expired. A `session_id` issued to another DID is
+/// not refused here: its challenge is computed for `did`, so the answer does
+/// not carry it and the caller's constant-time comparison (or signature check)
+/// refuses it (VTI-SES-010).
+pub(super) fn challenge_session(
+    state: &SharedData,
+    session_id: &str,
+    did: &str,
+) -> Result<Session, MediatorError> {
+    let now = state.clock.unix_secs();
+    let not_found = || affinidi_messaging_mediator_common::store::session_not_found(session_id);
+    let expires = expiry_of(session_id).ok_or_else(not_found)?;
+    // Past its expiry, or further ahead than one is ever issued.
+    if expires <= now || expires > now.saturating_add(CHALLENGE_TTL_SECS) {
+        return Err(not_found());
+    }
+    let did_hash = affinidi_messaging_mediator_common::did_identity::did_hash(did);
+    Ok(Session {
+        session_id: session_id.to_string(),
+        challenge: challenge_for(state.config.security.challenge_key(), &did_hash, session_id),
+        state: SessionState::ChallengeSent,
+        did: did.to_string(),
+        did_hash,
+        authenticated: false,
+        acls: MediatorACLSet::default(),
+        account_type: AccountType::Standard,
+        expires_at: 0,
+        refresh_token_hash: None,
+    })
+}
+
+/// Record that `session`'s challenge has been answered by a response that
+/// verifies, and open the challenge session the login promotes.
+///
+/// The claim is one atomic store step keyed on `session_id`, kept until the
+/// challenge expires: a second answer to the same challenge — a replay, or a
+/// race — finds it and is refused (VTI-SES-004). Call it only once the answer
+/// has been verified, so an unverified one leaves nothing behind.
+pub(super) async fn redeem(state: &SharedData, session: &Session) -> Result<(), MediatorError> {
+    let now = state.clock.unix_secs();
+    let expires = expiry_of(&session.session_id)
+        .filter(|&e| e > now)
+        .ok_or_else(|| {
+            affinidi_messaging_mediator_common::store::session_not_found(&session.session_id)
+        })?;
+    // The trust-task claim record is the store's one atomic claim-once
+    // primitive; the key's prefix keeps challenges apart from tasks.
+    let key = sha256::digest(format!("authentication-challenge\n{}", session.session_id));
+    let verdict = state
+        .database
+        .trust_task_claim(&key, &session.did_hash, expires, now)
+        .await
+        .map_err(MediatorError::opaque_storage)?;
+    if verdict != TrustTaskClaim::Fresh {
+        return Err(MediatorError::problem(
+            error_codes::AUTH_SESSION_INVALID,
+            "",
+            None,
+            ProblemReportSorter::Error,
+            ProblemReportScope::Protocol,
+            "authentication.session.invalid",
+            "Session is in an invalid state to complete authentication",
+            vec![],
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    state
+        .database
+        .put_session(
+            &session.to_store_session(),
+            Duration::from_secs(expires - now),
+        )
+        .await
+        .map_err(MediatorError::opaque_storage)
 }
 
 /// The longest DID `/authenticate/challenge` accepts, in bytes: the Trust
@@ -209,6 +282,53 @@ pub(crate) fn is_acceptable_challenge_did(did: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(seed: u8) -> hmac::Key {
+        hmac::Key::new(hmac::HMAC_SHA256, &[seed; 32])
+    }
+
+    /// Every challenge has one form: a 48-hex-digit session id carrying a
+    /// 128-bit nonce and the expiry, and a 64-hex-digit challenge.
+    #[test]
+    fn a_challenge_has_one_form_and_expires() {
+        let (sid, challenge) = issue(&key(1), "hash-a", 1_000);
+        assert_eq!(sid.len(), SESSION_ID_HEX_LEN);
+        assert_eq!(challenge.len(), 64);
+        assert!(
+            sid.bytes()
+                .chain(challenge.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+        );
+        assert_eq!(expiry_of(&sid), Some(1_000 + CHALLENGE_TTL_SECS));
+        // Fresh randomness each time.
+        assert_ne!(issue(&key(1), "hash-a", 1_000).0, sid);
+    }
+
+    /// VTI-SES-002: the challenge is bound to its account, the session id and
+    /// the mediator's key.
+    #[test]
+    fn a_challenge_is_bound_to_its_subject_and_key() {
+        let (sid, challenge) = issue(&key(1), "hash-a", 1_000);
+        assert_eq!(challenge_for(&key(1), "hash-a", &sid), challenge);
+        assert_ne!(challenge_for(&key(1), "hash-b", &sid), challenge);
+        assert_ne!(challenge_for(&key(2), "hash-a", &sid), challenge);
+        let mut other = sid.clone();
+        other.replace_range(0..1, if sid.starts_with('0') { "1" } else { "0" });
+        assert_ne!(challenge_for(&key(1), "hash-a", &other), challenge);
+    }
+
+    #[test]
+    fn only_issued_session_ids_carry_an_expiry() {
+        for sid in [
+            "",
+            "Ab3dEf6hIj9k",
+            &"g".repeat(SESSION_ID_HEX_LEN),
+            &"A".repeat(SESSION_ID_HEX_LEN),
+            &"0".repeat(SESSION_ID_HEX_LEN + 1),
+        ] {
+            assert_eq!(expiry_of(sid), None, "{sid}");
+        }
+    }
 
     #[test]
     fn accepts_dids_clients_send() {

@@ -335,14 +335,10 @@ pub async fn tsp_authentication_response(
         )
         .map_err(|refusal| refusal.into_error(&body.session_id))?;
 
-        // Load the challenge session and check it is awaiting a response.
-        let mut session: Session = state
-            .database
-            .get_session(&body.session_id, &body.vid)
-            .await
-            // Unauthenticated: say nothing of storage capacity.
-            .map_err(MediatorError::opaque_storage)?
-            .into();
+        // The challenge session this answer names: nothing is stored for it
+        // until the signature verifies (`challenge::redeem`).
+        let mut session: Session =
+            super::challenge::challenge_session(&state, &body.session_id, &body.vid)?;
         if session.state != SessionState::ChallengeSent {
             return Err(MediatorError::problem(
                 error_codes::AUTH_SESSION_INVALID,
@@ -446,6 +442,9 @@ pub async fn tsp_authentication_response(
                 StatusCode::UNAUTHORIZED,
             )
         })?;
+
+        // The subject signed its challenge: redeem it, once.
+        super::challenge::redeem(&state, &session).await?;
 
         if form == Form::Unbound {
             warn!(

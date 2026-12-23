@@ -4,21 +4,18 @@
 //! Until mediator 0.18.0 the mode never gated authentication: any DID that
 //! completed `/authenticate/challenge` was auto-registered with
 //! `global_acl_default` and issued a session, in *either* mode. The mode now
-//! closes the mediator — an unknown DID is rejected at the challenge step and
-//! no account record is created for it.
+//! closes the mediator: an unknown DID is refused when it answers its
+//! challenge, and no account record is created for it.
 //!
-//! Both directions are covered deliberately. The rejection test alone would
-//! pass against a mediator that rejects everyone, so
+//! The challenge step itself answers every DID alike — enrolled, unknown or
+//! blocked — so the unauthenticated endpoint cannot be used to probe which
+//! DIDs hold accounts (VTI-SES-007); the refusal comes only once the DID has
+//! signed its answer (see `authentication_session.rs`).
+//!
 //! [`preregistered_did_authenticates_in_explicit_allow_mode`] is the control
 //! proving the gate admits known DIDs through the *full* auth flow, and
-//! [`unknown_did_gets_a_challenge_in_explicit_deny_mode`] pins
-//! the open behaviour of `explicit_deny` so the gate cannot silently widen
-//! to both modes.
-//!
-//! The rejection is also asserted to be byte-indistinguishable (modulo the
-//! per-request session id) from the blocked-DID rejection:
-//! `/authenticate/challenge` is unauthenticated, and a distinguishable error
-//! would let anyone probe whether an arbitrary DID holds an account here.
+//! [`unknown_did_gets_a_challenge_in_explicit_deny_mode`] pins the open
+//! behaviour of `explicit_deny`.
 
 use crate::common;
 
@@ -80,33 +77,23 @@ async fn spawn_explicit_allow() -> (TestMediatorHandle, Arc<MemoryStore>) {
     (mediator, store)
 }
 
-/// An unknown DID must be rejected at the challenge step with 403, and —
-/// just as importantly — must NOT leave an account record behind. Before
-/// 0.18.0 this request auto-registered the DID with `global_acl_default`.
+/// An unknown DID gets a challenge like any other — the refusal waits for
+/// its signed answer — and asking for one registers nothing.
 #[tokio::test]
-async fn unknown_did_challenge_rejected_in_explicit_allow_mode() {
+async fn unknown_did_gets_a_challenge_but_no_account_in_explicit_allow_mode() {
     init_tracing();
 
     let (mediator, store) = spawn_explicit_allow().await;
     let did = unknown_did(&mediator);
 
     let (status, body) = challenge(&mediator, &did).await;
-    assert_eq!(
-        status, 403,
-        "unknown DID must be rejected in explicit_allow mode, got {status}: {body}"
-    );
-    assert_eq!(
-        body["errorCode"].as_u64(),
-        Some(25),
-        "rejection must carry the authentication.blocked error code: {body}"
-    );
-
+    assert_eq!(status, 200, "{body}");
     assert!(
         !store
             .account_exists(&sha256::digest(&did))
             .await
             .expect("account_exists"),
-        "a rejected DID must not be auto-registered"
+        "asking for a challenge must not register the DID"
     );
 
     mediator.shutdown();
@@ -141,17 +128,20 @@ async fn preregistered_did_authenticates_in_explicit_allow_mode() {
     env.shutdown().await.expect("env shutdown");
 }
 
-/// The unknown-DID rejection must be indistinguishable from the blocked-DID
-/// rejection (same status, error code, and problem report), so the
-/// unauthenticated challenge endpoint cannot be used to probe which DIDs
-/// hold accounts. Only the per-request `sessionId` may differ.
+/// VTI-SES-007: an enrolled, an unknown and a blocked DID get answers of the
+/// same form — status, members and the length of every value — so the
+/// unauthenticated challenge endpoint discloses nothing about accounts.
 #[tokio::test]
-async fn unknown_did_rejection_indistinguishable_from_blocked() {
+async fn challenge_answers_enrolled_unknown_and_blocked_dids_alike() {
     init_tracing();
 
     let (mediator, store) = spawn_explicit_allow().await;
 
-    // A registered-but-blocked DID.
+    let enrolled_did = unknown_did(&mediator);
+    store
+        .account_add(&sha256::digest(&enrolled_did), &acl::allow_all(), None)
+        .await
+        .expect("register DID");
     let blocked_did = unknown_did(&mediator);
     let mut blocked_acls = acl::allow_all();
     blocked_acls.set_blocked(true);
@@ -160,22 +150,26 @@ async fn unknown_did_rejection_indistinguishable_from_blocked() {
         .await
         .expect("register blocked DID");
 
-    let (blocked_status, mut blocked_body) = challenge(&mediator, &blocked_did).await;
-    let (unknown_status, mut unknown_body) = challenge(&mediator, &unknown_did(&mediator)).await;
-
-    assert_eq!(blocked_status, 403);
-    assert_eq!(unknown_status, 403);
-
-    // The session id is random per request; everything else must match.
-    for body in [&mut blocked_body, &mut unknown_body] {
-        body.as_object_mut()
-            .expect("error body is an object")
-            .remove("sessionId");
+    /// The answer with every string replaced by its length.
+    fn shape(body: &JsonValue) -> JsonValue {
+        match body {
+            JsonValue::String(s) => JsonValue::from(s.len()),
+            JsonValue::Object(map) => map.iter().map(|(k, v)| (k.clone(), shape(v))).collect(),
+            other => other.clone(),
+        }
     }
-    assert_eq!(
-        blocked_body, unknown_body,
-        "blocked and unknown DIDs must receive identical rejections"
-    );
+
+    let mut shapes = Vec::new();
+    for did in [&enrolled_did, &unknown_did(&mediator), &blocked_did] {
+        let (status, body) = challenge(&mediator, did).await;
+        assert_eq!(status, 200, "{body}");
+        // Nothing is held for an unanswered challenge.
+        let session_id = body["data"]["session_id"].as_str().unwrap();
+        assert!(store.get_session(session_id, did).await.is_err());
+        shapes.push(shape(&body));
+    }
+    assert_eq!(shapes[0], shapes[1], "enrolled and unknown differ");
+    assert_eq!(shapes[0], shapes[2], "enrolled and blocked differ");
 
     mediator.shutdown();
     let _ = mediator.join().await;
