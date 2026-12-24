@@ -373,6 +373,11 @@ pub struct SecurityConfig {
     jwt_encoding_key: EncodingKey,
     #[serde(skip_serializing)]
     jwt_decoding_key: DecodingKey,
+    /// Keys the MAC that binds a stateless authentication challenge to its
+    /// subject and expiry. Derived from the JWT signing secret, so every
+    /// instance that can verify a session's tokens can redeem its challenges.
+    #[serde(skip_serializing)]
+    challenge_key: ring::hmac::Key,
     /// Access-token lifetime in seconds. At least 10 and below
     /// `jwt_refresh_expiry`.
     pub jwt_access_expiry: u64,
@@ -674,7 +679,13 @@ impl SecurityConfig {
         })?;
         self.jwt_encoding_key = EncodingKey::from_ed_der(pkcs8);
         self.jwt_decoding_key = DecodingKey::from_ed_der(pair.public_key().as_ref());
+        self.challenge_key = challenge_key_from(pkcs8);
         Ok(())
+    }
+
+    /// The key of the authentication challenge MAC (VTI-SES-005, VTI-SES-007).
+    pub(crate) fn challenge_key(&self) -> &ring::hmac::Key {
+        &self.challenge_key
     }
 
     /// The JWT signing key, for this crate's authentication handlers.
@@ -701,7 +712,7 @@ impl SecurityConfig {
 
     pub(crate) fn default(secrets_resolver: Arc<ThreadedSecretsResolver>) -> Self {
         use affinidi_messaging_mediator_config::defaults::security as defaults;
-        let (jwt_encoding_key, jwt_decoding_key) = ephemeral_jwt_keys();
+        let (jwt_encoding_key, jwt_decoding_key, challenge_key) = ephemeral_jwt_keys();
         SecurityConfig {
             mediator_acl_mode: AccessListModeType::ExplicitDeny,
             global_acl_default: MediatorACLSet::default(),
@@ -713,6 +724,7 @@ impl SecurityConfig {
             ssl_key_file: None,
             jwt_encoding_key,
             jwt_decoding_key,
+            challenge_key,
             jwt_access_expiry: defaults::JWT_ACCESS_EXPIRY,
             jwt_refresh_expiry: defaults::JWT_REFRESH_EXPIRY,
             cors_allow_origin: build_cors_layer(&CorsOriginPolicy::None),
@@ -1196,7 +1208,7 @@ impl SecurityConfigRawExt for SecurityConfigRaw {
 /// A JWT key pair generated for this process. The default until a real key
 /// is set with [`SecurityConfig::set_jwt_keys_from_pkcs8`]: tokens it signs
 /// verify only in this process, and stop verifying when it restarts.
-fn ephemeral_jwt_keys() -> (EncodingKey, DecodingKey) {
+fn ephemeral_jwt_keys() -> (EncodingKey, DecodingKey, ring::hmac::Key) {
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
         .expect("the system random number generator is available");
@@ -1205,7 +1217,22 @@ fn ephemeral_jwt_keys() -> (EncodingKey, DecodingKey) {
     (
         EncodingKey::from_ed_der(pkcs8.as_ref()),
         DecodingKey::from_ed_der(pair.public_key().as_ref()),
+        challenge_key_from(pkcs8.as_ref()),
     )
+}
+
+/// The challenge MAC key, derived (HKDF-SHA256) from the JWT signing secret
+/// under its own label, so the two keys are independent of each other.
+fn challenge_key_from(jwt_pkcs8: &[u8]) -> ring::hmac::Key {
+    use ring::hkdf;
+    hkdf::Salt::new(hkdf::HKDF_SHA256, b"affinidi-messaging-mediator")
+        .extract(jwt_pkcs8)
+        .expand(
+            &[b"authentication-challenge-mac/v1"],
+            ring::hmac::HMAC_SHA256,
+        )
+        .expect("HMAC-SHA256 key length is within HKDF-SHA256's output limit")
+        .into()
 }
 
 #[cfg(test)]
@@ -1257,8 +1284,8 @@ mod tests {
             sub: "did:example:alice".into(),
             exp: u64::MAX / 2,
         };
-        let (enc, dec) = super::ephemeral_jwt_keys();
-        let (_, other_dec) = super::ephemeral_jwt_keys();
+        let (enc, dec, _) = super::ephemeral_jwt_keys();
+        let (_, other_dec, _) = super::ephemeral_jwt_keys();
         let token = encode(&Header::new(Algorithm::EdDSA), &claims, &enc).expect("signs");
         let validation = Validation::new(Algorithm::EdDSA);
         assert!(decode::<Claims>(&token, &dec, &validation).is_ok());

@@ -702,6 +702,10 @@ fn identity_form_choice_scid_presents_as_did_scid() {
     let mut app = WizardApp::new("test.toml".into());
     app.config.use_vta = false;
     app.config.scid_also_known_as = false;
+    app.config.webvh_witnesses =
+        vec!["did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()];
+    app.config.webvh_witness_threshold = 1;
+    app.config.webvh_ttl = Some(3600);
     app.current_step = WizardStep::Did;
     app.mode = InputMode::Selecting;
     app.selection_index = 0;
@@ -3155,4 +3159,32 @@ fn ml_kem_suites_are_refused_outside_a_didcomm_webvh_mediator() {
         app.config.didcomm_enabled = true;
         assert!(app.config.check_key_suites().is_ok(), "{suite}");
     }
+}
+
+/// VTI-KEY-165: without witnesses and a bounded ttl (only the flags or a
+/// recipe set them) the wizard refuses the did:scid form and stays put.
+#[test]
+fn identity_form_choice_scid_is_refused_without_witnesses() {
+    let mut app = WizardApp::new("test.toml".into());
+    app.config.use_vta = false;
+    app.current_step = WizardStep::Did;
+    app.mode = InputMode::Selecting;
+    app.selection_index = 0;
+    app.select_current();
+    app.text_input = tui_input::Input::new("https://mediator.example.com".into());
+    app.confirm_text_input();
+
+    assert_eq!(app.did_phase, Some(DidPhase::IdentityFormChoice));
+    app.selection_index = 1;
+    app.select_current();
+
+    assert!(!app.config.present_as_scid);
+    assert_eq!(app.did_phase, Some(DidPhase::IdentityFormChoice));
+    assert!(app.input_error.as_deref().unwrap().contains("VTI-KEY-165"));
+
+    // did:webvh is still available.
+    app.selection_index = 0;
+    app.select_current();
+    assert!(app.input_error.is_none());
+    assert_eq!(app.did_phase, Some(DidPhase::SaveDidWebChoice));
 }

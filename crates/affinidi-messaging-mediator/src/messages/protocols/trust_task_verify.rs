@@ -299,8 +299,9 @@ fn is_consequential(policy: SpecPolicy) -> bool {
 
 /// The acceptance window: bounded for a consequential task (`issuedAt`
 /// required; 5 minutes after it, or a stated `expiresAt` clamped to 30 days
-/// after it), the framework default otherwise.
-fn freshness_for(policy: SpecPolicy) -> FreshnessPolicy {
+/// after it), the framework default otherwise. Discovery advertises what this
+/// returns (VTI-TRN-047), so the two cannot drift.
+pub(crate) fn freshness_for(policy: SpecPolicy) -> FreshnessPolicy {
     if is_consequential(policy) {
         FreshnessPolicy::consequential()
     } else {

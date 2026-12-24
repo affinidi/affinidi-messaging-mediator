@@ -268,6 +268,24 @@ pub(crate) fn write_config_artefacts(
         }
     }
 
+    // A witnessed log is created without its witnesses' approvals: the
+    // generator never holds a witness key (VTI-KEY-165). Resolvers refuse the
+    // log until enough approvals are published beside it, and the mediator
+    // serves only `did.jsonl`.
+    if artefacts.did_doc.is_some()
+        && config.did_method == Some(crate::app::DidMethod::Webvh)
+        && !config.webvh_witnesses.is_empty()
+    {
+        err!(
+            "  \x1b[33mNote:\x1b[0m the did:webvh log names {} witness(es) (threshold {}). \
+             Collect their approvals of version 1 and publish them as \
+             /.well-known/did-witness.json beside did.jsonl before peers resolve this DID; \
+             the mediator does not serve that file.",
+            config.webvh_witnesses.len(),
+            config.webvh_witness_threshold
+        );
+    }
+
     // Authorization VC archive (DidMethod::Vta Full path only). Short-lived
     // (~1h validity) audit trail; a failure is reported but not fatal.
     if let Some(ref vc_text) = artefacts.authorization_vc {

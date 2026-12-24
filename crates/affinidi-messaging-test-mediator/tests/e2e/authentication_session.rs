@@ -265,6 +265,134 @@ async fn account_removed_before_the_response_is_not_recreated_in_explicit_allow_
     env.shutdown().await.unwrap();
 }
 
+/// VTI-SES-007: in `explicit_allow` an unknown DID is refused only once it has
+/// answered its challenge with a signature that verifies, and the refusal is
+/// the one a blocked DID gets.
+#[tokio::test]
+async fn unknown_did_is_refused_only_after_it_answers_in_explicit_allow_mode() {
+    init_tracing();
+    let store = Arc::new(MemoryStore::new());
+    let env = spawn_env(store.clone(), AccessListModeType::ExplicitAllow).await;
+    let did = unregistered_did(&env).await;
+
+    let (status, body) = challenge(&env.mediator, &did).await;
+    assert_eq!(status, 200, "{body}");
+    let data = &body["data"];
+    let response = packed(
+        &env,
+        &did,
+        "https://affinidi.com/atm/1.0/authenticate",
+        json!({ "challenge": data["challenge"], "session_id": data["session_id"] }),
+    )
+    .await;
+    let (status, refused) = post(&env.mediator, "authenticate", response).await;
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["errorCode"].as_u64(), Some(25), "{refused}");
+    assert!(!store.account_exists(&sha256::digest(&did)).await.unwrap());
+
+    env.shutdown().await.unwrap();
+}
+
+/// A blocked DID, in either mode, also gets its challenge and is refused when
+/// it answers.
+#[tokio::test]
+async fn blocked_did_is_refused_only_after_it_answers() {
+    init_tracing();
+    for mode in [
+        AccessListModeType::ExplicitDeny,
+        AccessListModeType::ExplicitAllow,
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        let env = spawn_env(store.clone(), mode.clone()).await;
+        let did = unregistered_did(&env).await;
+        let mut blocked = acl::allow_all();
+        blocked.set_blocked(true);
+        store
+            .account_add(&sha256::digest(&did), &blocked, None)
+            .await
+            .unwrap();
+
+        let (status, _) = try_login(&env, &did).await;
+        assert_eq!(status, 403, "{mode:?}");
+
+        env.shutdown().await.unwrap();
+    }
+}
+
+/// VTI-SES-004: an answer is accepted once; the same answer again is refused.
+#[tokio::test]
+async fn a_challenge_is_redeemed_at_most_once() {
+    init_tracing();
+    let store = Arc::new(MemoryStore::new());
+    let env = spawn_env(store, AccessListModeType::ExplicitDeny).await;
+    let did = unregistered_did(&env).await;
+
+    let (_, body) = challenge(&env.mediator, &did).await;
+    let data = &body["data"];
+    let response = packed(
+        &env,
+        &did,
+        "https://affinidi.com/atm/1.0/authenticate",
+        json!({ "challenge": data["challenge"], "session_id": data["session_id"] }),
+    )
+    .await;
+    let (status, body) = post(&env.mediator, "authenticate", response.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&env.mediator, "authenticate", response).await;
+    assert_ne!(status, 200, "a replayed answer must be refused: {body}");
+
+    env.shutdown().await.unwrap();
+}
+
+/// VTI-SES-002, VTI-SES-010: a challenge issued for one DID cannot be
+/// answered by another, nor can its `session_id` be paired with a forged
+/// challenge.
+#[tokio::test]
+async fn a_challenge_is_bound_to_its_did() {
+    init_tracing();
+    let store = Arc::new(MemoryStore::new());
+    let env = spawn_env(store.clone(), AccessListModeType::ExplicitDeny).await;
+    let alice = unregistered_did(&env).await;
+    let mallory = unregistered_did(&env).await;
+
+    // Mallory answers, under her own signature, a challenge issued to Alice.
+    let (_, body) = challenge(&env.mediator, &alice).await;
+    let data = &body["data"];
+    let response = packed(
+        &env,
+        &mallory,
+        "https://affinidi.com/atm/1.0/authenticate",
+        json!({ "challenge": data["challenge"], "session_id": data["session_id"] }),
+    )
+    .await;
+    let (status, body) = post(&env.mediator, "authenticate", response).await;
+    assert_ne!(status, 200, "{body}");
+
+    // A made-up challenge for a session id she was issued.
+    let (_, body) = challenge(&env.mediator, &mallory).await;
+    let forged = "0".repeat(body["data"]["challenge"].as_str().unwrap().len());
+    let response = packed(
+        &env,
+        &mallory,
+        "https://affinidi.com/atm/1.0/authenticate",
+        json!({ "challenge": forged, "session_id": body["data"]["session_id"] }),
+    )
+    .await;
+    let (status, body) = post(&env.mediator, "authenticate", response).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(
+        !store
+            .account_exists(&sha256::digest(&mallory))
+            .await
+            .unwrap()
+    );
+
+    // Her own challenge still works.
+    login(&env, &mallory).await;
+
+    env.shutdown().await.unwrap();
+}
+
 /// Input that is not a bounded, DID-shaped string gets no challenge, no
 /// session and no account.
 #[tokio::test]

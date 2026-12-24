@@ -135,6 +135,15 @@ fn vid_form<'a>(discovered: &'a Value, type_uri: &str) -> Option<&'a str> {
     panic!("{type_uri} is not listed: {discovered:#}");
 }
 
+/// The `acceptanceWindow` discovery states for `type_uri`, if any.
+fn acceptance_window<'a>(discovered: &'a Value, type_uri: &str) -> Option<&'a Value> {
+    discovered["payload"]["supportedTypes"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["type"] == type_uri)?
+        .get("acceptanceWindow")
+}
+
 fn refused_as_malformed(body: &Value) {
     assert_eq!(body["type"], ERROR_TYPE, "{body:#}");
     assert_eq!(body["payload"]["code"], "malformedRequest", "{body:#}");
@@ -154,6 +163,11 @@ async fn a_strict_mediator_carries_hashes_and_says_so() {
     assert_eq!(vid_form(&found, MESSAGE_LIST), Some("sha256"));
     assert_eq!(vid_form(&found, PING), None);
     assert_eq!(vid_form(&found, DISCOVERY), None);
+    // VTI-TRN-047: the window a consequential task is held to is stated.
+    let window = acceptance_window(&found, ACCOUNT_UPDATE_V0_3).expect("a window");
+    assert_eq!(window["maxAgeSeconds"], 300, "{found:#}");
+    assert_eq!(window["clockSkewSeconds"], 60, "{found:#}");
+    assert!(acceptance_window(&found, PING).is_none(), "{found:#}");
 
     let got = task(
         &env,

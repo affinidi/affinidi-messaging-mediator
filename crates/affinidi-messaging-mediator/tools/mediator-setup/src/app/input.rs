@@ -174,6 +174,21 @@ impl WizardApp {
                 if self.did_phase == Some(DidPhase::IdentityFormChoice) {
                     // Index 0 = did:webvh, index 1 = did:scid (which needs
                     // the alias listed).
+                    if self.selection_index == 1 {
+                        let mut scid = self.config.webvh_identity();
+                        scid.present_as_scid = true;
+                        scid.scid_also_known_as = true;
+                        // VTI-KEY-165: no did:scid without witnesses and a
+                        // bounded ttl, which only the flags or a recipe set.
+                        if let Err(e) = scid.check() {
+                            self.input_error = Some(format!(
+                                "did:scid not selected: {e}. Re-run with --webvh-witness, \
+                                 --webvh-witness-threshold and --webvh-ttl."
+                            ));
+                            return;
+                        }
+                    }
+                    self.input_error = None;
                     self.config.present_as_scid = self.selection_index == 1;
                     if self.config.present_as_scid {
                         self.config.scid_also_known_as = true;

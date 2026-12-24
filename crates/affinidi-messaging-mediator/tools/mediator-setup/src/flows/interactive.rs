@@ -178,6 +178,15 @@ pub(crate) fn apply_tui_prefill(args: &Args, config: &mut WizardConfig) {
     if args.no_scid_alias {
         config.scid_also_known_as = false;
     }
+    if !args.webvh_witness.is_empty() {
+        config.webvh_witnesses = args.webvh_witness.clone();
+    }
+    if let Some(threshold) = args.webvh_witness_threshold {
+        config.webvh_witness_threshold = threshold;
+    }
+    if args.webvh_ttl.is_some() {
+        config.webvh_ttl = args.webvh_ttl;
+    }
     if !args.key_suite.is_empty() {
         config.key_suite = args.key_suite.clone();
     }

@@ -225,24 +225,21 @@ pub async fn authentication_response(
             )
         })?;
 
-        // Retrieve the session info from the database. Convert from
-        // the trait-layer Session to the local Session shape.
-        let mut session: Session = match state
-            .database
-            .get_session(&challenge.session_id, &from_did)
-            .await
-        {
-            Ok(session) => session.into(),
-            // The caller has no session yet: the cause stays in the log.
-            Err(e) => {
-                return Err(MediatorError::storage_error_opaque(
-                    error_codes::DB_OPERATION_ERROR,
-                    "",
-                    e,
-                )
-                .into());
-            }
-        };
+        // The challenge session this answer names: nothing is stored for it
+        // until the answer verifies (`challenge::redeem`).
+        let mut session: Session =
+            match super::challenge::challenge_session(&state, &challenge.session_id, &from_did) {
+                Ok(session) => session,
+                // The caller has no session yet: the cause stays in the log.
+                Err(e) => {
+                    return Err(MediatorError::storage_error_opaque(
+                        error_codes::DB_OPERATION_ERROR,
+                        "",
+                        e,
+                    )
+                    .into());
+                }
+            };
 
         // check that the DID matches from what was given for the initial challenge request to what was used for the message response
         if let Some(from_did) = &msg.from
@@ -308,6 +305,8 @@ pub async fn authentication_response(
             )
             .into());
         }
+        // Signed by the subject and carrying its challenge: redeem it, once.
+        super::challenge::redeem(&state, &session).await?;
         // The mux unknown-key rule on the authcrypt sender key, before any
         // token is issued: a login that cannot be checked fails (fail closed).
         let mux_suspended = if state.config.limits.mux.enabled && state.database.supports_mux() {

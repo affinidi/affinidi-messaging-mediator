@@ -10,9 +10,6 @@
 //!   recipient, under that recipient's allowlist/denylist mode?
 //! - `effective_acls` — the ACL set governing a DID: its stored ACLs, or
 //!   the configured `global_acl_default` when it has no account record.
-//! - `authentication_check` — the pre-auth "can this DID connect?" check
-//!   (resolves the ACL set from the session, the store, or the configured
-//!   default, then applies the blocked gate).
 //! - `check_permissions` — may this session act on these DIDs (admin, or
 //!   its own DID only), with the admin-signature check where configured?
 //!
@@ -28,7 +25,6 @@ use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_mediator_common::store::prelude::*;
 use affinidi_messaging_sdk::protocols::mediator::acls::MediatorACLSet;
 use subtle::ConstantTimeEq;
-use tracing::debug;
 
 use crate::{SharedData, common::session::Session};
 
@@ -142,47 +138,6 @@ pub(crate) async fn effective_acls(
         .get_did_acl(did_hash)
         .await?
         .unwrap_or_else(|| shared.config.security.global_acl_default.clone()))
-}
-
-/// Pre-authentication check: is `did_hash` allowed to connect to the
-/// mediator, and is it already known?
-///
-/// Resolves the ACL set from the provided `session` if any, else from the
-/// store, else the configured `global_acl_default`, then applies the
-/// blocked gate. Returns `(allowed, known)`:
-/// - `allowed` is `true` when the DID is not blocked;
-/// - `known` is `true` when the DID already had a session or stored ACL.
-///
-/// (Relocated from the former `acl_checks::ACLCheck` trait so all auth-time
-/// permission logic lives in one module.)
-pub(crate) async fn authentication_check(
-    shared: &SharedData,
-    did_hash: &str,
-    session: Option<&Session>,
-) -> Result<(bool, bool), MediatorError> {
-    let mut known = false;
-    let acls = if let Some(session) = session {
-        known = true;
-        session.acls.clone()
-    } else {
-        let acls = shared
-            .database
-            .get_did_acls(
-                &[did_hash.to_string()],
-                shared.config.security.mediator_acl_mode.clone(),
-            )
-            .await?;
-        if let Some(acl) = acls.acl_response.first() {
-            debug!(did = %crate::log_events::hash_log(did_hash), acl = acl.acls.to_hex_string(), "ACL found");
-            known = true;
-            acl.acls.clone()
-        } else {
-            debug!(did = %crate::log_events::hash_log(did_hash), "No ACL set, using default");
-            shared.config.security.global_acl_default.clone()
-        }
-    };
-
-    Ok((grants(&acls, Capability::NotBlocked), known))
 }
 
 /// Check that the sender (identified by JWS signature or authcrypt key ID)

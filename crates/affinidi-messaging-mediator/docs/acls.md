@@ -50,17 +50,22 @@ It decides who may authenticate.
 
 | Mode | Authentication |
 |------|----------------|
-| `explicit_allow` | **Closed.** Only DIDs that already hold an account record may authenticate. An unknown DID is rejected at `/authenticate/challenge` with `403 authentication.blocked` and no account is created for it. |
+| `explicit_allow` | **Closed.** Only DIDs that already hold an account record may authenticate. An unknown DID gets a challenge like any other, and is refused with `403 authentication.blocked` when it answers it (`/authenticate`, `/tsp/authenticate`); no account is created for it. |
 | `explicit_deny` | **Open.** Any DID may authenticate; an unknown DID is registered with `global_acl_default` once it answers the challenge (`/authenticate` or `/tsp/authenticate`). Requesting a challenge creates no account. |
 
 `messaging/account/add` is admin-only (`Admin` / `RootAdmin`) in both modes.
 
-In `explicit_allow`, the unknown-DID rejection is deliberately identical to
-the blocked-DID rejection (same status, error code, and problem report):
-`/authenticate/challenge` is unauthenticated, and a distinguishable error
-would let anyone probe which DIDs hold accounts. The response step applies
-the same policy — an account deleted between the challenge and the response
-is treated as a revocation, not re-registered.
+`/authenticate/challenge` is unauthenticated, so it answers every DID-shaped
+request alike — enrolled, unknown or blocked — with a challenge of the same
+form, computed the same way, and reads or writes nothing for it (VTI-SES-007).
+The challenge is stateless: a MAC, under a key derived from the JWT secret,
+over the DID and a session id that carries a nonce and the expiry (180 s). It
+is recorded only once a signed answer verifies, and kept until it expires, so
+it is redeemed at most once. A DID is refused — unknown in `explicit_allow`,
+or blocked in either mode — only after it has answered with a signature that
+verifies, and the refusal is the same `403 authentication.blocked` in every
+case. An account deleted between the challenge and the response is treated as
+a revocation, not re-registered.
 
 **It does not affect message delivery.** No send, receive, forward, or
 pickup decision reads it, and no delivery path creates an account, so it is
@@ -140,7 +145,7 @@ Two paths, and they do **not** grant the same ACLs:
 
 | Path | Trigger | ACLs granted |
 |------|---------|--------------|
-| Login | A DID answering its challenge (`/authenticate`, `/tsp/authenticate`) — `explicit_deny` mode only (`explicit_allow` rejects unknown DIDs instead). An existing account is used as it is. | `global_acl_default` |
+| Login | A DID answering its challenge (`/authenticate`, `/tsp/authenticate`) — `explicit_deny` mode only (`explicit_allow` refuses an unknown DID's answer instead). An existing account is used as it is. | `global_acl_default` |
 | `messaging/account/add` by an admin | Trust Task | The admin's ACL applied onto `global_acl_default`, else `global_acl_default` |
 
 DIDComm v1 mediation registers a client the same way as authentication,
@@ -222,12 +227,17 @@ it.
 ```
 /authenticate/challenge
   ├─ DID is `did:`-shaped?                      else 400
-  ├─ resolve ACLs: stored, else global_acl_default
-  ├─ blocked?                                   else 403 authentication.blocked
+  └─ issue a stateless challenge (same for every DID; nothing stored)
+
+/authenticate, /tsp/authenticate
+  ├─ signed by the DID the challenge was issued to, over that challenge,
+  │  before it expired?                         else refused
+  ├─ challenge already redeemed?                then refused
   ├─ unknown?
   │    ├─ explicit_allow → reject               403 authentication.blocked
   │    └─ explicit_deny  → register with global_acl_default
-  └─ issue challenge
+  ├─ blocked?                                   then 403 authentication.blocked
+  └─ issue tokens
 ```
 
 No capability bit other than `blocked` is consulted. The two 403s are
