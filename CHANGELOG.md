@@ -6,9 +6,71 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.72.0 (2026-12-26)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Breaking — `mediator-setup` presents a mediator as did:scid only with witnesses and a bounded ttl
+
+- `--present-as-scid` (recipe `identity.present_as = "scid"`, and the
+  wizard's did:scid choice) is now refused unless the did:webvh log names its
+  witnesses and threshold from version 1 and states a `ttl` of at most 86400
+  seconds (VTI-KEY-165). New flags `--webvh-witness` (repeatable),
+  `--webvh-witness-threshold` and `--webvh-ttl`, and recipe keys
+  `identity.witnesses`, `identity.witness_threshold` and `identity.ttl`, set
+  them; they also apply to a plain did:webvh log.
+- The generator never holds a witness key, so the log is written without the
+  witnesses' approvals: collect them and publish
+  `/.well-known/did-witness.json` beside `did.jsonl` before peers resolve the
+  DID. The mediator does not serve that file.
+- A recipe that set `present_as = "scid"` without these keys now fails.
+
+### Breaking — `/authenticate/challenge` answers every DID alike; refusal moves to the answer
+
+- The challenge endpoint no longer refuses an unknown DID under
+  `explicit_allow`, or a blocked DID, with `403 authentication.blocked`: it
+  answered those with a refusal and everyone else with a challenge, which let
+  an unauthenticated caller tell which DIDs hold accounts (VTI-SES-007). Every
+  DID-shaped request now gets a challenge of the same form, and the same
+  `403 authentication.blocked` comes from `/authenticate` or
+  `/tsp/authenticate`, once the DID has answered with a signature that
+  verifies. A client that treated a 403 from the challenge as final now sees
+  it one step later.
+- Challenges are stateless (VTI-SES-005, VTI-SES-007): nothing is read or
+  written for an unanswered one. The `session_id` (now 48 hex digits) carries
+  a 128-bit nonce and the expiry, and the challenge (now 64 hex digits) is an
+  HMAC over the DID's account hash and the `session_id`, keyed from the JWT
+  secret, so every instance sharing that secret can redeem it. A challenge is
+  recorded when its answer verifies and kept until it expires (180 s), so it
+  is redeemed at most once. Clients that treat both values as opaque strings,
+  as the SDK does, are unaffected.
+- The per-IP rate limit on the endpoint is unchanged.
+
+### Changed — on affinidi-messaging-sdk 0.60 and affinidi-tdk 0.62
+
+- The workspace moves to `affinidi-messaging-sdk` 0.60 and `affinidi-tdk` 0.62
+  (and `affinidi-messaging-didcomm` 0.17.4; the test mediator to
+  `affinidi-messaging-didcomm-service` 0.48), the generation the VTI services
+  move to for VTI-KEY-152 (signed-anoncrypt senders) and delivery receipts under
+  a receipt policy (`affinidi-messaging-delivery` 0.4, VTI-TRN-061). The
+  mediator's own forwarding, storage and authentication are unchanged.
+- `vta-sdk` 0.116 is still on the SDK 0.58 / affinidi-tdk 0.60 generation, so
+  the `vta` feature brings a second SDK, affinidi-tdk and delivery copy until
+  `vta-sdk` releases on SDK 0.60; the three are allow-listed with a review-by
+  date.
+
+### Fixed — using the mediator as a library no longer locks an unused `vta-sdk`
+
+- With the `tsp` feature on and `vta` off, a consumer's `Cargo.lock` still
+  recorded `vta-sdk` and its `vti-specs*` crates, because the `tsp` feature
+  named it as `vta-sdk?/tsp`. The feature is now set on the dependency itself.
+  The mediator binary is unchanged.
+
+### Added — Trust Task discovery states each type's acceptance window
+
+- `trust-task-discovery` 0.4 and 0.5 responses now carry an
+  `acceptanceWindow` (`maxAgeSeconds`, `clockSkewSeconds`) on each
+  consequential type's entry: the window the mediator enforces (5 minutes,
+  60 seconds of skew), never a wider one (VTI-TRN-047). Types held to no
+  maximum age, and `ping`, carry none; there is no response-level window.
 
 ## 0.71.0 (release/0.71)
 
