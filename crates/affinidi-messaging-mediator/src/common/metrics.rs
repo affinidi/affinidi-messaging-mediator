@@ -309,14 +309,15 @@ pub mod names {
     // is a page rather than an alert.
 
     /// counter: Messages refused by a queue-depth gate (label: gate =
-    /// peer|sender|recipient), counted where the gate refuses in
+    /// peer|peer_busy|sender|recipient), counted where the gate refuses in
     /// `messages::queue_limits`.
     ///
     /// `peer` is the per-relationship cap and the one that moves first when a
     /// single peer stops collecting; `sender` and `recipient` are the coarse
     /// per-DID ceilings. A rising `peer` beside flat totals is one stuck
-    /// relationship. Rising `sender` means a DID is at its global ceiling,
-    /// which after the defaults moved to 2000/10000 should be rare enough to
+    /// relationship. `peer_busy` is the lower cap that applies while the
+    /// recipient's inbox is busy. Rising `sender` means a DID is at its global
+    /// ceiling, which after the defaults moved to 2000/10000 should be rare enough to
     /// alert on directly.
     pub const QUEUE_LIMIT_REFUSALS_TOTAL: &str = "queue_limit_refusals_total";
     /// gauge: Messages currently queued across surveyed accounts (label:

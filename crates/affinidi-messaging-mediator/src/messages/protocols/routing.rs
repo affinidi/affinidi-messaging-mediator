@@ -2,7 +2,8 @@ use crate::common::authz::{self, Capability};
 use crate::common::storage_timeout::with_storage_timeout;
 use crate::error_codes;
 use crate::messages::queue_limits::{
-    validate_peer_queue_limit, validate_recipient_queue_limit, validate_sender_queue_limit,
+    validate_busy_queue_limit, validate_peer_queue_limit, validate_recipient_queue_limit,
+    validate_sender_queue_limit,
 };
 // Shared with the TSP relay path in `messages::inbound`, which cannot reach into
 // this module: `protocols` only exists in a `didcomm` build.
@@ -773,7 +774,9 @@ fn unroutable(session: &Session, msg: &Message, reason: &str, retryable: bool) -
 }
 
 /// The recipient checks for a next hop whose inbox is on this mediator: an
-/// account, `RECEIVE_FORWARDED`, its access list and its receive-queue limit.
+/// account, `RECEIVE_FORWARDED`, its access list, its receive-queue limit and
+/// the sender's share of a busy queue.
+/// `from_queued` is what the sender has queued for it already, if read.
 /// Returns its ACLs, which `deliver_forward` still needs for the
 /// `ANON_RECEIVE` check.
 #[allow(clippy::too_many_arguments)]
@@ -783,6 +786,7 @@ async fn check_local_next_hop(
     msg: &Message,
     next_did_hash: &str,
     from_account: &Account,
+    from_queued: Option<u32>,
     attachment_count: usize,
     ephemeral: bool,
 ) -> Result<MediatorACLSet, MediatorError> {
@@ -818,6 +822,16 @@ async fn check_local_next_hop(
         next_did_hash,
         attachment_count,
         ephemeral,
+        state,
+        session,
+    )?;
+    validate_busy_queue_limit(
+        Some(msg.id.as_str()),
+        &from_account.did_hash,
+        from_queued,
+        &next_account,
+        next_did_hash,
+        attachment_count,
         state,
         session,
     )?;
@@ -1098,7 +1112,7 @@ pub(crate) async fn process(
         // Per-relationship first: when a sender is genuinely flooding one peer,
         // both this and the coarse sender total would fire, and `limits.queue.peer`
         // is the one that tells the operator which relationship is at fault.
-        validate_peer_queue_limit(
+        let from_queued = validate_peer_queue_limit(
             Some(msg.id.as_str()),
             &from_account.did_hash,
             &next_did_hash,
@@ -1200,6 +1214,7 @@ pub(crate) async fn process(
                     msg,
                     &next_did_hash,
                     &from_account,
+                    from_queued,
                     attachments.len(),
                     ephemeral,
                 )

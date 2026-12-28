@@ -451,6 +451,10 @@ pub struct TestMediatorBuilder {
         Option<affinidi_messaging_mediator::tasks::websocket_streaming::StreamingLiveness>,
     /// Override for `LimitsConfig.queued_send_messages_per_peer`.
     queue_send_limit_per_peer: Option<i32>,
+    /// See [`TestMediatorBuilder::queue_receive_limit`].
+    queue_receive_limit: Option<i32>,
+    /// See [`TestMediatorBuilder::queue_send_limit_per_peer_busy`].
+    queue_send_limit_per_peer_busy: Option<i32>,
     /// See [`TestMediatorBuilder::message_size`].
     message_size: Option<usize>,
     /// Stable admin identity for the mediator. `None` mints the
@@ -528,6 +532,8 @@ impl Default for TestMediatorBuilder {
             wake_config: None,
             streaming_liveness: None,
             queue_send_limit_per_peer: None,
+            queue_receive_limit: None,
+            queue_send_limit_per_peer_busy: None,
             message_size: None,
             clock: None,
             admin_identity: None,
@@ -935,6 +941,22 @@ impl TestMediatorBuilder {
     /// fifty real messages. `-1` disables the gate.
     pub fn queue_send_limit_per_peer(mut self, limit: i32) -> Self {
         self.queue_send_limit_per_peer = Some(limit);
+        self
+    }
+
+    /// Override `LimitsConfig.queued_receive_messages_soft` — how many
+    /// messages an inbox without its own limit holds. Defaults to the
+    /// production default (200).
+    pub fn queue_receive_limit(mut self, limit: i32) -> Self {
+        self.queue_receive_limit = Some(limit);
+        self
+    }
+
+    /// Override `LimitsConfig.queued_send_messages_per_peer_busy` — the
+    /// per-sender limit once the recipient's inbox is half full. Defaults to
+    /// the production default (10); `0` turns it off.
+    pub fn queue_send_limit_per_peer_busy(mut self, limit: i32) -> Self {
+        self.queue_send_limit_per_peer_busy = Some(limit);
         self
     }
 
@@ -1356,6 +1378,12 @@ impl TestMediatorBuilder {
         }
         if let Some(limit) = self.queue_send_limit_per_peer {
             limits.queued_send_messages_per_peer = limit;
+        }
+        if let Some(limit) = self.queue_receive_limit {
+            limits.queued_receive_messages_soft = limit;
+        }
+        if let Some(limit) = self.queue_send_limit_per_peer_busy {
+            limits.queued_send_messages_per_peer_busy = limit;
         }
         if let Some(bytes) = self.message_size {
             limits.message_size = bytes;

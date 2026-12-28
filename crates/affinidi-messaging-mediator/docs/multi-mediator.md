@@ -277,8 +277,10 @@ checks her against `relay_sender_acls` — `SEND_FORWARDED` **only if B's
 `RECEIVE_*`, no invites, no self-management). B creates no account for her.
 Her queued messages are still counted against her per recipient, so
 `limits.queue.peer` holds her as it holds any sender; those counters alone
-are not an account in any storage backend. A DID that has only ever relayed
-a forward through B gains nothing there.
+are not an account in any storage backend. The lower limit of a busy inbox
+(`limits.queued_send_messages_per_peer_busy`) is for B's own clients: a relayed
+message is held to `limits.queued_send_messages_per_peer` only. A DID that has
+only ever relayed a forward through B gains nothing there.
 
 Consequence worth stating plainly: **the shipped default
 `global_acl_default = "DENY_ALL,LOCAL,SEND_MESSAGES,RECEIVE_MESSAGES"` is not

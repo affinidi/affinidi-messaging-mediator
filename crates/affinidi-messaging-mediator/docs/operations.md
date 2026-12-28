@@ -160,7 +160,7 @@ fixed buckets, so it aggregates across instances.
 | `messages_poison_suspected_total` | counter | | Handovers of a message delivered many times. Classification only; nothing is evicted. |
 | `messages_delivered_expiry_advanced_total` | counter | | Expiries brought forward by `limits.delivered_expiry_seconds`. Absent while that is `0`. |
 | `message_store_duration_seconds` | histogram | | Time to store a message (Redis backend). |
-| `queue_limit_refusals_total` | counter | `gate` (`peer`, `sender`, `recipient`) | Messages refused by a queue-depth limit. |
+| `queue_limit_refusals_total` | counter | `gate` (`peer`, `peer_busy`, `sender`, `recipient`) | Messages refused by a queue-depth limit. `peer_busy` is the lower per-sender limit of a busy inbox (`limits.queued_send_messages_per_peer_busy`). |
 | `queue_depth_messages`, `queue_depth_bytes` | gauge | `folder` (`inbox`, `outbox`) | Queued messages and bytes across surveyed accounts. Inbox and outbox count the same messages from each end; do not add them. |
 | `queue_oldest_age_seconds` | gauge | `folder` | Age of the oldest queued message probed. The signal for a queue that has stopped draining. `NaN` means unknown, not healthy. |
 | `queue_max_saturation_ratio` | gauge | `folder` | Highest used-to-permitted depth on any account; `1.0` is the refusal point. |

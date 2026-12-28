@@ -58,6 +58,13 @@ pub mod limits {
     /// for any one recipient; beyond that it is flooding that peer, not
     /// serving it.
     pub const QUEUED_SEND_MESSAGES_PER_PEER: i32 = 50;
+    /// `queued_send_messages_per_peer_busy`: the per-relationship cap while the
+    /// recipient's inbox is busy, for an inbox of `queued_receive_messages_soft`.
+    /// A tenth of what [`QUEUED_RECEIVE_BUSY_PERCENT`] leaves free by default.
+    pub const QUEUED_SEND_MESSAGES_PER_PEER_BUSY: i32 = 10;
+    /// `queued_receive_busy_percent`: how full an inbox is, in percent of its
+    /// receive limit, when it counts as busy.
+    pub const QUEUED_RECEIVE_BUSY_PERCENT: u32 = 50;
     /// `queued_send_messages_soft`: the outbound queue limit an account starts
     /// on, summed across all its recipients.
     pub const QUEUED_SEND_MESSAGES_SOFT: i32 = 2_000;

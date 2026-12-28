@@ -31,6 +31,7 @@ mod didcomm_v1_mediation;
 mod direct_delivery_queue_limits;
 mod direct_delivery_uniform_refusal;
 mod explicit_allow_auth_gate;
+mod fair_queue_share;
 mod fjall_backend;
 mod forward_egress_refusal;
 mod forward_recipient_admission;

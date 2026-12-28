@@ -202,6 +202,14 @@ pub fn apply_env_overrides(config: &mut ConfigRaw) {
         "LIMIT_QUEUED_SEND_MESSAGES_PER_PEER"
     );
     env_override!(
+        config.limits.queued_send_messages_per_peer_busy,
+        "LIMIT_QUEUED_SEND_MESSAGES_PER_PEER_BUSY"
+    );
+    env_override!(
+        config.limits.queued_receive_busy_percent,
+        "LIMIT_QUEUED_RECEIVE_BUSY_PERCENT"
+    );
+    env_override!(
         config.limits.queued_send_messages_soft,
         "LIMIT_QUEUED_SEND_MESSAGES_SOFT"
     );

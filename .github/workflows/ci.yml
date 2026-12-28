@@ -467,6 +467,7 @@ jobs:
             mux_two_processes:: \
             mux_standing_two_instances:: \
             mux_admin_two_instances:: \
+            fair_queue_share:: \
             monitor_membership_two_instances::
           cargo test \
             -p affinidi-messaging-test-mediator \
@@ -534,6 +535,7 @@ jobs:
             mux_two_processes:: \
             mux_standing_two_instances:: \
             mux_admin_two_instances:: \
+            fair_queue_share:: \
             monitor_membership_two_instances::
           cargo test \
             -p affinidi-messaging-test-mediator \
