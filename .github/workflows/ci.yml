@@ -466,7 +466,8 @@ jobs:
             mux_two_instances:: \
             mux_two_processes:: \
             mux_standing_two_instances:: \
-            mux_admin_two_instances::
+            mux_admin_two_instances:: \
+            fair_queue_share::
           cargo test \
             -p affinidi-messaging-test-mediator \
             --features redis-backend,tsp \
@@ -532,7 +533,8 @@ jobs:
             mux_two_instances:: \
             mux_two_processes:: \
             mux_standing_two_instances:: \
-            mux_admin_two_instances::
+            mux_admin_two_instances:: \
+            fair_queue_share::
           cargo test \
             -p affinidi-messaging-test-mediator \
             --features redis-backend,tsp \

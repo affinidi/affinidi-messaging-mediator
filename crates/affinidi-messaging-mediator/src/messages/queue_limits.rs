@@ -26,12 +26,14 @@ use affinidi_messaging_sdk::protocols::mediator::accounts::Account;
 use http::StatusCode;
 
 use crate::SharedData;
+use crate::common::config::LimitsConfig;
 use crate::common::metrics::names;
 use crate::common::session::Session;
 
-/// Gate label for [`names::QUEUE_LIMIT_REFUSALS_TOTAL`]. Three fixed values,
+/// Gate label for [`names::QUEUE_LIMIT_REFUSALS_TOTAL`]. Four fixed values,
 /// so the label is cardinality-safe: it never carries a DID.
 const GATE_PEER: &str = "peer";
+const GATE_PEER_BUSY: &str = "peer_busy";
 const GATE_SENDER: &str = "sender";
 const GATE_RECIPIENT: &str = "recipient";
 
@@ -77,6 +79,10 @@ pub(crate) fn queue_at_capacity(queued: u32, incoming: usize, limit: i32, epheme
 /// Inert when the backend does not track per-pair counts (the trait default
 /// returns 0) or when the limit is `-1`. `ephemeral` forwards (live-stream
 /// only) bypass queue accounting entirely, as with the other gates.
+///
+/// Returns how many messages the sender has queued for this recipient, or
+/// `None` where the limit does not apply and nothing was read;
+/// [`validate_busy_queue_limit`] takes it.
 pub(crate) async fn validate_peer_queue_limit(
     msg_id: Option<&str>,
     from_did_hash: &str,
@@ -85,10 +91,10 @@ pub(crate) async fn validate_peer_queue_limit(
     ephemeral: bool,
     state: &SharedData,
     session: &Session,
-) -> Result<(), MediatorError> {
+) -> Result<Option<u32>, MediatorError> {
     let limit = state.limits().queued_send_messages_per_peer;
     if limit == -1 || ephemeral {
-        return Ok(());
+        return Ok(None);
     }
     let queued = state
         .database
@@ -105,6 +111,105 @@ pub(crate) async fn validate_peer_queue_limit(
             ProblemReportScope::Protocol,
             "limits.queue.peer",
             "Too many messages already waiting for this recipient",
+            vec![],
+            StatusCode::SERVICE_UNAVAILABLE,
+        ));
+    }
+    Ok(Some(queued))
+}
+
+/// The per-relationship limit for an inbox holding `queued` of `receive_limit`
+/// messages, or `None` while it is not busy or when the limit is off.
+///
+/// `queued_send_messages_per_peer_busy` is stated for an inbox of `inbox_size`
+/// messages, so an account with its own receive limit gets it in proportion:
+/// the same share of its queue, at least one message.
+fn busy_peer_limit(
+    limits: &LimitsConfig,
+    inbox_size: i32,
+    queued: u32,
+    receive_limit: i32,
+) -> Option<i32> {
+    let share = i64::from(limits.queued_send_messages_per_peer_busy);
+    let percent = i64::from(limits.queued_receive_busy_percent);
+    let per_peer = limits.queued_send_messages_per_peer;
+    let receive = i64::from(receive_limit);
+    if share <= 0 || percent == 0 || per_peer < 0 || receive <= 0 {
+        return None;
+    }
+    if i64::from(queued) * 100 < receive * percent {
+        return None;
+    }
+    let scaled = match i64::from(inbox_size) {
+        size if size > 0 => (share * receive / size).max(1),
+        _ => share,
+    };
+    Some(i32::try_from(scaled).unwrap_or(i32::MAX).min(per_peer))
+}
+
+/// Refuse a new message when the recipient's inbox is busy and its sender
+/// already holds its share of it. This shares a recipient's queue fairly
+/// between its senders.
+///
+/// `from_queued` is what [`validate_peer_queue_limit`] read. Both counts cover
+/// what is queued now, whichever mediator instance queued it. Nothing queued is
+/// removed: a sender over its share when the inbox becomes busy keeps its
+/// messages and is refused until enough are collected.
+///
+/// The refusal carries the problem code of a full recipient queue, since it is
+/// the recipient's queue as a whole that is filling, under its own number and
+/// comment. `limits.queue.peer` would be wrong: a sender takes that to mean
+/// that this recipient has stopped collecting.
+///
+/// Not applied to a message this mediator wrote or re-sealed, to one with no
+/// sender, or on a relay session. There a peer mediator may stand for all its
+/// users, and an older one takes a 503 as its next hop failing and holds back
+/// everything it has for this mediator.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_busy_queue_limit(
+    msg_id: Option<&str>,
+    from_did_hash: &str,
+    from_queued: Option<u32>,
+    next_account: &Account,
+    next_did_hash: &str,
+    attachment_count: usize,
+    state: &SharedData,
+    session: &Session,
+) -> Result<(), MediatorError> {
+    let Some(from_queued) = from_queued else {
+        return Ok(());
+    };
+    if !session.authenticated
+        || from_did_hash.is_empty()
+        || from_did_hash == state.config.mediator_did_hash
+    {
+        return Ok(());
+    }
+    let limits = state.limits();
+    let receive_limit = next_account
+        .queue_receive_limit
+        .unwrap_or(limits.queued_receive_messages_soft);
+    let Some(limit) = busy_peer_limit(
+        &limits,
+        // As configured: a `config/patch` of the receive limit changes the
+        // size of the inboxes, not the size the share is stated for.
+        state.config.limits.queued_receive_messages_soft,
+        next_account.receive_queue_count,
+        receive_limit,
+    ) else {
+        return Ok(());
+    };
+    if queue_at_capacity(from_queued, attachment_count, limit, false) {
+        count_refusal(GATE_PEER_BUSY);
+        crate::log_events::queue_refused(GATE_PEER_BUSY, &session.did_hash, next_did_hash);
+        return Err(MediatorError::problem(
+            error_codes::RECIPIENT_QUEUE_BUSY,
+            &session.session_id,
+            msg_id.map(str::to_string),
+            ProblemReportSorter::Error,
+            ProblemReportScope::Protocol,
+            "limits.queue.recipient",
+            "The recipient's queue is busy, and this sender already has its share of it waiting",
             vec![],
             StatusCode::SERVICE_UNAVAILABLE,
         ));
@@ -195,7 +300,7 @@ pub(crate) fn validate_recipient_queue_limit(
 /// Run every queue gate for one `from -> to` store, fetching the two account
 /// records the gates read.
 ///
-/// The forward path calls the three gates directly — it has already resolved
+/// The forward path calls the gates directly — it has already resolved
 /// both accounts and must not re-read them, since resolving the sender there
 /// can auto-register it. This wrapper is for the paths that have only hashes:
 /// direct delivery and the TSP bridge.
@@ -228,7 +333,7 @@ pub(crate) async fn validate_store_queue_limits(
     // bypasses the queue). A stored message is by definition not ephemeral.
     let ephemeral = false;
 
-    validate_peer_queue_limit(
+    let from_queued = validate_peer_queue_limit(
         msg_id,
         from_did_hash,
         to_did_hash,
@@ -255,12 +360,63 @@ pub(crate) async fn validate_store_queue_limits(
         state,
         session,
     )?;
-    Ok(())
+    validate_busy_queue_limit(
+        msg_id,
+        from_did_hash,
+        from_queued,
+        &to_account,
+        to_did_hash,
+        attachment_count,
+        state,
+        session,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_busy_limit_starts_at_the_configured_share_of_the_inbox() {
+        let limits = LimitsConfig::default();
+        assert_eq!(busy_peer_limit(&limits, 200, 99, 200), None);
+        assert_eq!(busy_peer_limit(&limits, 200, 100, 200), Some(10));
+        assert_eq!(busy_peer_limit(&limits, 200, 5_000, 200), Some(10));
+        // An account with its own receive limit: the same share of its queue,
+        // no more than the ordinary limit and no less than one message.
+        assert_eq!(busy_peer_limit(&limits, 200, 199, 400), None);
+        assert_eq!(busy_peer_limit(&limits, 200, 200, 400), Some(20));
+        assert_eq!(busy_peer_limit(&limits, 200, 5_000, 10_000), Some(50));
+        assert_eq!(busy_peer_limit(&limits, 200, 5, 10), Some(1));
+        // An odd limit counts as busy from half, not from just below it.
+        assert_eq!(busy_peer_limit(&limits, 200, 2, 5), None);
+        assert_eq!(busy_peer_limit(&limits, 200, 3, 5), Some(1));
+        // No limit to be a share of, and one that already admits nothing.
+        assert_eq!(busy_peer_limit(&limits, 200, u32::MAX, -1), None);
+        assert_eq!(busy_peer_limit(&limits, 200, u32::MAX, 0), None);
+        // The top of the range.
+        assert_eq!(busy_peer_limit(&limits, 200, u32::MAX, i32::MAX), Some(50));
+    }
+
+    #[test]
+    fn the_busy_limit_can_be_turned_off() {
+        let off = |change: fn(&mut LimitsConfig)| {
+            let mut limits = LimitsConfig::default();
+            change(&mut limits);
+            assert_eq!(busy_peer_limit(&limits, 200, 200, 200), None);
+        };
+        off(|l| l.queued_send_messages_per_peer_busy = 0);
+        off(|l| l.queued_send_messages_per_peer_busy = -1);
+        off(|l| l.queued_receive_busy_percent = 0);
+        // The operator removed the per-sender limit altogether.
+        off(|l| l.queued_send_messages_per_peer = -1);
+    }
+
+    #[test]
+    fn the_busy_limit_without_a_default_inbox_size_is_not_scaled() {
+        let limits = LimitsConfig::default();
+        assert_eq!(busy_peer_limit(&limits, -1, 500, 1_000), Some(10));
+    }
 
     #[test]
     fn queue_at_capacity_logic() {

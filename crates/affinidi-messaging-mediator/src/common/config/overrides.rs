@@ -97,6 +97,15 @@ pub const PATCHABLE: &[Patchable] = &[
         1,
         1_000_000,
     ),
+    // A lower percentage applies the lower limit sooner, so both keys tighten
+    // downwards like the rest.
+    key(
+        "limits.queued_send_messages_per_peer_busy",
+        KeyClass::Live,
+        1,
+        1_000_000,
+    ),
+    key("limits.queued_receive_busy_percent", KeyClass::Live, 1, 100),
     key(
         "limits.queued_receive_messages_soft",
         KeyClass::Live,
@@ -180,6 +189,8 @@ fn field_value(limits: &LimitsConfig, key: &str) -> Option<i64> {
 /// as written, even when it is below the key's floor: a patch must never be
 /// able to raise a limit the operator set low.
 const ZERO_IS_UNLIMITED: &[&str] = &[
+    "limits.queued_send_messages_per_peer_busy",
+    "limits.queued_receive_busy_percent",
     "limits.ws_messages_per_second",
     "limits.ws_message_throttle_close_secs",
     "limits.max_websocket_connections",

@@ -549,6 +549,11 @@ pub const MESSAGE_DELETE_DENIED: u16 = 111;
 /// or unencrypted. Problem code `e.p.trust.crypto.pq-required`.
 pub const PQ_REQUIRED: u16 = 112;
 
+/// The recipient's queue is busy and this sender already has its share of it
+/// waiting. Problem code `e.p.limits.queue.recipient`, as for
+/// [`RECIPIENT_QUEUE_FULL`].
+pub const RECIPIENT_QUEUE_BUSY: u16 = 113;
+
 // ── Trust Task refusals ──────────────────────────────────────────────────
 
 /// Trust Task `malformedRequest`: The document, its payload or a value in it

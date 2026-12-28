@@ -69,6 +69,17 @@ pub struct LimitsConfig {
     /// flooding; `queued_send_messages_soft` below is a coarse ceiling that
     /// cannot tell flooding from fan-out. `-1` disables it.
     pub queued_send_messages_per_peer: i32,
+    /// The per-relationship cap while the recipient's inbox is busy
+    /// ([`queued_receive_busy_percent`](Self::queued_receive_busy_percent)),
+    /// which shares a recipient's queue fairly between its senders. Stated for
+    /// an inbox of the configured `queued_receive_messages_soft` and scaled for
+    /// an account with its own receive limit; never above `queued_send_messages_per_peer`.
+    /// It only refuses new messages. `0` or `-1` turns it off, and so does
+    /// `queued_send_messages_per_peer = -1`.
+    pub queued_send_messages_per_peer_busy: i32,
+    /// How full an inbox is, in percent of its receive limit, when it counts
+    /// as busy. At most 100; `0` turns the lower cap off.
+    pub queued_receive_busy_percent: u32,
     /// Outbound queue limit an account starts on, summed across all its
     /// recipients. `-1` = no limit.
     pub queued_send_messages_soft: i32,
@@ -582,6 +593,14 @@ impl std::convert::TryFrom<LimitsConfigRaw> for LimitsConfig {
                 "queued_send_messages_per_peer",
                 &raw.queued_send_messages_per_peer,
             )?,
+            queued_send_messages_per_peer_busy: queue(
+                "queued_send_messages_per_peer_busy",
+                &raw.queued_send_messages_per_peer_busy,
+            )?,
+            queued_receive_busy_percent: limit(
+                "queued_receive_busy_percent",
+                &raw.queued_receive_busy_percent,
+            )?,
             queued_send_messages_soft: queue(
                 "queued_send_messages_soft",
                 &raw.queued_send_messages_soft,
@@ -691,6 +710,12 @@ impl LimitsConfig {
         if self.message_expiry_seconds == 0 {
             return Err("limits.message_expiry_seconds must be greater than 0".into());
         }
+        if self.queued_receive_busy_percent > 100 {
+            return Err(format!(
+                "limits.queued_receive_busy_percent must be from 0 to 100; got {}",
+                self.queued_receive_busy_percent
+            ));
+        }
         // `-1` means unlimited and `0` and more is a limit; any other negative
         // value has no meaning, and the gates would otherwise have to guess one
         // for it (it used to cast to about four billion).
@@ -698,6 +723,10 @@ impl LimitsConfig {
             (
                 "queued_send_messages_per_peer",
                 self.queued_send_messages_per_peer,
+            ),
+            (
+                "queued_send_messages_per_peer_busy",
+                self.queued_send_messages_per_peer_busy,
             ),
             ("queued_send_messages_soft", self.queued_send_messages_soft),
             ("queued_send_messages_hard", self.queued_send_messages_hard),
@@ -820,6 +849,8 @@ mod tests {
         assert_eq!(limits.message_expiry_seconds, 604_800);
         assert_eq!(limits.message_size, 1_048_576);
         assert_eq!(limits.queued_send_messages_per_peer, 50);
+        assert_eq!(limits.queued_send_messages_per_peer_busy, 10);
+        assert_eq!(limits.queued_receive_busy_percent, 50);
         // Strictly above BOTH hard limits — one value bounds both streams.
         assert!(limits.queue_stream_maxlen() > limits.queued_send_messages_hard as usize);
         assert!(limits.queue_stream_maxlen() > limits.queued_receive_messages_hard as usize);
@@ -868,6 +899,8 @@ mod tests {
             message_expiry_seconds: "3600".to_string(),
             message_size: "2048".to_string(),
             queued_send_messages_per_peer: "50".to_string(),
+            queued_send_messages_per_peer_busy: "0".to_string(),
+            queued_receive_busy_percent: "100".to_string(),
             queued_send_messages_soft: "150".to_string(),
             queued_send_messages_hard: "800".to_string(),
             queued_receive_messages_soft: "150".to_string(),
@@ -1048,6 +1081,7 @@ mod tests {
         let base = default_raw();
         for field in [
             "queued_send_messages_per_peer",
+            "queued_send_messages_per_peer_busy",
             "queued_send_messages_soft",
             "queued_send_messages_hard",
             "queued_receive_messages_soft",
@@ -1061,6 +1095,21 @@ mod tests {
                 .expect_err(field)
                 .to_string();
             assert!(err.contains(&format!("limits.{field}")), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_busy_percentage_is_from_0_to_100() {
+        let base = default_raw();
+        for ok in ["0", "50", "100"] {
+            let raw = with(&base, "queued_receive_busy_percent", ok);
+            assert!(LimitsConfig::try_from(raw).is_ok(), "{ok}");
+        }
+        for bad in ["101", "-1", "half"] {
+            let err = LimitsConfig::try_from(with(&base, "queued_receive_busy_percent", bad))
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("limits.queued_receive_busy_percent"), "{err}");
         }
     }
 

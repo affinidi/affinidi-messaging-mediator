@@ -626,6 +626,30 @@ message_size = "1048576"
 ### the limit to tune, not those.
 queued_send_messages_per_peer = "50"
 
+### Env: LIMIT_QUEUED_SEND_MESSAGES_PER_PEER_BUSY
+### The per-sender limit above while the recipient's inbox is busy, which shares
+### a recipient's queue fairly between its senders (0 = off: the limit above
+### always applies). Only new messages are refused, with the retryable answer of
+### a full inbox (`e.p.limits.queue.recipient`, 503, error 113); messages
+### already queued stay, including those of a sender now over the lower limit.
+### Stated for an inbox of `queued_receive_messages_soft` as set here: an
+### account with its own receive limit gets it in proportion (10 of 200 is 50 of
+### 1000), at least 1, and never more than `queued_send_messages_per_peer`. An
+### account with no receive limit is never busy.
+### One sender alone meets it only where its own `queued_send_messages_per_peer`
+### makes the inbox busy: with the defaults, an account whose receive limit is
+### below 100.
+### Not applied to forwards from other mediators, nor when
+### `queued_send_messages_per_peer` is -1.
+### Scale: raise when a service's inbox is often busy and one peer legitimately
+### sends it bursts; or raise that service's receive limit.
+queued_send_messages_per_peer_busy = "10"
+
+### Env: LIMIT_QUEUED_RECEIVE_BUSY_PERCENT
+### How full an inbox is, in percent of its receive limit, when it counts as
+### busy (0 to 100; 0 = off, as above).
+queued_receive_busy_percent = "50"
+
 ### Env: LIMIT_QUEUED_SEND_MESSAGES_SOFT
 ### Default outbound queue limit per DID, summed across ALL recipients
 ### (-1 = no limit).

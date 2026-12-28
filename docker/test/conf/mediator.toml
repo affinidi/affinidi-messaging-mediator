@@ -381,6 +381,16 @@ message_size = "1048576"
 ### (-1 = no limit). See the template.
 queued_send_messages_per_peer = "50"
 
+### Env: LIMIT_QUEUED_SEND_MESSAGES_PER_PEER_BUSY
+### The limit above while the recipient's inbox is busy (0 = off). See the
+### template.
+queued_send_messages_per_peer_busy = "10"
+
+### Env: LIMIT_QUEUED_RECEIVE_BUSY_PERCENT
+### How full an inbox is, in percent of its receive limit, when it counts as
+### busy (0 = off). See the template.
+queued_receive_busy_percent = "50"
+
 ### Env: LIMIT_QUEUED_SEND_MESSAGES_SOFT
 ### Default outbound queue limit per DID (-1 = no limit).
 ### Scale: the default ceiling a DID gets; raise for senders that burst while a

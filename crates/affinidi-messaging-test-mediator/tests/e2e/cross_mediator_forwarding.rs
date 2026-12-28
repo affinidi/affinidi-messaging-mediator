@@ -1196,6 +1196,10 @@ async fn relayed_sender_without_an_account_is_held_to_the_per_peer_limit() {
         .global_acl_default(acl::allow_all())
         // A limit of N holds N: a limit of 2 holds two.
         .queue_send_limit_per_peer(2)
+        // Busy from the first message, and the lower limit of a busy inbox is
+        // not applied to forwards from another mediator.
+        .queue_receive_limit(2)
+        .queue_send_limit_per_peer_busy(1)
         .spawn()
         .await
         .expect("spawn mediator B");

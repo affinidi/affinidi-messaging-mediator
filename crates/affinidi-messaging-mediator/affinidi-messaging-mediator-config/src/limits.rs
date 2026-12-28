@@ -44,6 +44,14 @@ pub struct LimitsConfigRaw {
     /// (`-1` = no limit).
     #[serde(default = "default_queued_send_messages_per_peer")]
     pub queued_send_messages_per_peer: String,
+    /// Messages one sender may have queued for one recipient whose inbox is
+    /// busy (`0` = no lower limit).
+    #[serde(default = "default_queued_send_messages_per_peer_busy")]
+    pub queued_send_messages_per_peer_busy: String,
+    /// How full an inbox is, in percent of its receive limit, when it counts
+    /// as busy. At most 100 (`0` = never).
+    #[serde(default = "default_queued_receive_busy_percent")]
+    pub queued_receive_busy_percent: String,
     /// Outbound queue limit an account starts on, summed across all its
     /// recipients (`-1` = no limit).
     pub queued_send_messages_soft: String,
@@ -214,6 +222,8 @@ impl Default for LimitsConfigRaw {
             pickup_round_robin: default_pickup_round_robin(),
             message_size: d::MESSAGE_SIZE.to_string(),
             queued_send_messages_per_peer: default_queued_send_messages_per_peer(),
+            queued_send_messages_per_peer_busy: default_queued_send_messages_per_peer_busy(),
+            queued_receive_busy_percent: default_queued_receive_busy_percent(),
             queued_send_messages_soft: d::QUEUED_SEND_MESSAGES_SOFT.to_string(),
             queued_send_messages_hard: d::QUEUED_SEND_MESSAGES_HARD.to_string(),
             queued_receive_messages_soft: d::QUEUED_RECEIVE_MESSAGES_SOFT.to_string(),
@@ -267,6 +277,8 @@ string_defaults! {
     default_delivered_expiry_seconds => DELIVERED_EXPIRY_SECONDS,
     default_pickup_round_robin => PICKUP_ROUND_ROBIN,
     default_queued_send_messages_per_peer => QUEUED_SEND_MESSAGES_PER_PEER,
+    default_queued_send_messages_per_peer_busy => QUEUED_SEND_MESSAGES_PER_PEER_BUSY,
+    default_queued_receive_busy_percent => QUEUED_RECEIVE_BUSY_PERCENT,
     default_rate_limit_per_ip => RATE_LIMIT_PER_IP,
     default_rate_limit_burst => RATE_LIMIT_BURST,
     default_max_websocket_connections => MAX_WEBSOCKET_CONNECTIONS,
