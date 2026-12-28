@@ -15,7 +15,9 @@ use http::StatusCode;
 use super::tsp::{deliver_opaque, resolve_tsp_vid, tsp_problem};
 use crate::messages::delivery_gate::{Ingress, Sender};
 #[cfg(feature = "tsp")]
-use affinidi_messaging_mediator_common::tasks::forwarding::{EgressPolicy, vet_forward_endpoint};
+use affinidi_messaging_mediator_common::tasks::forwarding::{
+    EgressPolicy, peer_text::escape_controls, vet_forward_endpoint,
+};
 
 /// What the mediator does with one step of a routed TSP message addressed to it.
 #[cfg(feature = "tsp")]
@@ -213,7 +215,7 @@ async fn forward_tsp_remote(
         &entry.message,
         crate::monitor::Protocol::Tsp,
     );
-    tracing::info!(next = %crate::log_events::hash_log(&entry.to_did_hash), %endpoint_url, "TSP message enqueued for remote forwarding");
+    tracing::info!(next = %crate::log_events::hash_log(&entry.to_did_hash), endpoint_url = %escape_controls(&endpoint_url), "TSP message enqueued for remote forwarding");
     Ok(InboundMessageResponse::Forwarded)
 }
 
@@ -438,8 +440,9 @@ fn endpoint_not_permitted(session: &Session, next: &str, url: &str, why: &str) -
     )
 }
 
-/// [`tsp_problem`] for a next hop the sender named: the sender is told `message`
-/// as is; the log shows the next hop by its DID hash.
+/// [`tsp_problem`] for a next hop the sender named: the sender is told
+/// `message`; the log shows the next hop by its DID hash. Both have control and
+/// bidirectional characters escaped, since `message` can quote a DID document.
 #[cfg(feature = "tsp")]
 fn next_hop_problem(
     session: &Session,
@@ -449,7 +452,11 @@ fn next_hop_problem(
     message: String,
     status: StatusCode,
 ) -> MediatorError {
-    let log = affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(&message, next);
+    // Redacted before it is escaped, so that `next` is still found in it.
+    let log = escape_controls(
+        &affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(&message, next),
+    );
+    let message = escape_controls(&message);
     MediatorError::problem_with_log(
         code,
         &session.session_id,
@@ -499,6 +506,30 @@ mod tsp_relay_tests {
         let log = err.log_text();
         assert!(!log.contains(next), "{log}");
         assert!(!log.contains(&did_hash(next)), "{log}");
+    }
+
+    /// A mediator DID out of the next hop's document is escaped, both in what
+    /// the sender is told and in the log.
+    #[test]
+    fn next_hop_problem_escapes_control_characters() {
+        use affinidi_messaging_mediator_common::errors::MediatorError;
+        let err = super::next_hop_problem(
+            &crate::common::session::Session::default(),
+            "did:example:bob",
+            crate::error_codes::TSP_NO_ENDPOINT,
+            "message.tsp.no_endpoint",
+            "next hop did:example:bob is mediated by did:web:peer\nnext line\u{202e}".into(),
+            http::StatusCode::NOT_FOUND,
+        );
+        let MediatorError::MediatorError(_, _, _, report, _, _) = &err else {
+            panic!("a next-hop refusal is a problem report: {err:?}");
+        };
+        for text in [report.comment.as_str(), &err.log_text()] {
+            assert!(
+                text.contains("did:web:peer\\nnext line\\u{202e}"),
+                "{text:?}"
+            );
+        }
     }
 
     /// This mediator.
@@ -557,6 +588,22 @@ mod tsp_relay_tests {
         assert_eq!(
             classify_tsp_relay(&mediator, US, &no_authorities(), &egress()),
             TspRelay::Direct(PEER_URL.to_string())
+        );
+    }
+
+    /// A TSP transport URL is parsed before it gets here, so what is relayed
+    /// to, logged and reported never holds a control or bidirectional
+    /// character, whatever the document has.
+    #[test]
+    fn a_transport_url_holds_no_control_or_bidi_characters() {
+        let peer = vid(
+            "did:web:peer.example",
+            &["https://peer.example/\nnext\u{1b}line\u{202e}"],
+            &[],
+        );
+        assert_eq!(
+            classify_tsp_relay(&peer, US, &no_authorities(), &egress()),
+            TspRelay::Direct("https://peer.example/next%1Bline%E2%80%AE".to_string())
         );
     }
 

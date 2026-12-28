@@ -36,7 +36,8 @@ const SUBSCRIBE_V0_2: &str = "https://trusttasks.org/spec/messaging/monitor/subs
 const EVENT_V0_3: &str = "https://trusttasks.org/spec/messaging/monitor/event/0.3";
 const MUX_EVENT: &str = "https://trusttasks.org/spec/messaging/mux/event/0.1";
 
-/// Send one Trust Task document by hand as `user` and return the reply body.
+/// Send one signed Trust Task document by hand as `user` and return the reply
+/// body.
 async fn send_raw_task(
     env: &TestEnvironment,
     user: &TestUser,
@@ -46,6 +47,8 @@ async fn send_raw_task(
     use affinidi_messaging_didcomm::message::Message;
     use affinidi_messaging_sdk::protocols::trust_tasks::ENVELOPE_TYPE;
     use affinidi_messaging_sdk::transports::SendMessageResponse;
+    use affinidi_secrets_resolver::secrets::KeyType;
+    use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
 
     let mediator_did = env.mediator.did().to_string();
     let now = affinidi_time::now();
@@ -57,6 +60,16 @@ async fn send_raw_task(
         "issuedAt": affinidi_time::format_rfc3339_secs(now).unwrap(),
         "payload": payload,
     });
+    // Signed, as the SDK signs: the mediator enforces Trust Task proofs by
+    // default.
+    let key = user
+        .secrets
+        .iter()
+        .find(|s| s.get_key_type() == KeyType::Ed25519)
+        .expect("an Ed25519 signing key");
+    let task = sign_trust_task(&task, key, SignOptions::new())
+        .await
+        .expect("sign the task");
     let secs = affinidi_time::unix_seconds(now) as u64;
     let msg = Message::build(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),

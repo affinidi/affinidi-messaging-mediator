@@ -23,13 +23,15 @@
 //! Error handling:
 //! - Connection failures: the endpoint backs off exponentially, and the
 //!   message is queued again with a not-before at the end of the backoff
+//! - A queue limit at the remote mediator (`limits.queue.*`): only that
+//!   message waits and is tried again; the endpoint does not back off
 //! - Refusal from remote mediator (a 4xx other than 408/425/429): drop the
 //!   message at once and send the sender a problem report; it is not retried
 //! - An endpoint URL that does not parse, or that the egress policy does not
 //!   admit: likewise dropped at once with a problem report of its own
 
 use crate::error_codes;
-use crate::errors::MediatorError;
+use crate::errors::{MediatorError, QUEUE_FULL_RETRY_AFTER_SECS};
 use crate::store::{prelude::*, types::ForwardQueueEntry};
 use crate::tasks::forwarding::config::ForwardingConfig;
 use crate::tasks::forwarding::observer::{ForwardOutcome, ForwardTransport, ForwardingObserver};
@@ -50,6 +52,8 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use super::egress::vet_endpoint;
+use super::peer_text::{bounded_body, escape_controls, sanitize};
 use super::relay_ack::{RELAY_ACK_SUBPROTOCOL, RelayAck, frame_id};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -174,13 +178,56 @@ const ENDPOINT_IDLE_TTL: Duration = Duration::from_secs(300);
 /// which gains the capability (or recovers) is picked up without a restart.
 const WS_SUPPRESSION_WINDOW: Duration = Duration::from_secs(300);
 
+/// The mediator error codes that refuse a message because of a queue limit
+/// (`limits.queue.*`). [`error_codes::FORWARD_QUEUE_FULL`] is not one: the
+/// peer's own forwarding queue is full, so it takes no forward from anybody.
+const QUEUE_FULL_CODES: [u16; 3] = [
+    error_codes::SENDER_QUEUE_FULL,
+    error_codes::RECIPIENT_QUEUE_FULL,
+    error_codes::PEER_QUEUE_FULL,
+];
+
+/// The code of the peer's negative `relay-ack`, if that is what a WebSocket
+/// delivery error is. Matches the text `send_and_await_ack` builds for one.
+fn nack_code(error: &str) -> Option<u16> {
+    error
+        .strip_prefix("peer refused the relayed message:")?
+        .strip_suffix(')')?
+        .rsplit_once("(code ")?
+        .1
+        .parse()
+        .ok()
+}
+
 /// Whether a WebSocket delivery error is the peer's negative `relay-ack` with
 /// code 429: its per-socket frame budget refused that one frame. That says
 /// nothing about the socket or the next frame, so it must not suppress the
-/// WebSocket transport for the whole endpoint. Matches the text
-/// `send_and_await_ack` builds for a negative ack.
+/// WebSocket transport for the whole endpoint.
 fn is_frame_budget_refusal(error: &str) -> bool {
-    error.starts_with("peer refused the relayed message:") && error.ends_with("(code 429)")
+    nack_code(error) == Some(429)
+}
+
+/// Whether `body`, a peer's error response, refuses the message because of a
+/// queue limit: the problem code is `limits.queue.` and the gate. A peer
+/// mediator answers with the report as a JSON string in `message`; the report
+/// alone is read too. The code is read where it belongs rather than searched
+/// for, so an unrelated error that quotes it does not count.
+fn is_queue_refusal(body: &str) -> bool {
+    fn names_a_queue_limit(report: &serde_json::Value) -> bool {
+        report["code"].as_str().is_some_and(|code| {
+            code.strip_prefix("e.p.")
+                .unwrap_or(code)
+                .starts_with("limits.queue.")
+        })
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    names_a_queue_limit(&value)
+        || value["message"]
+            .as_str()
+            .and_then(|report| serde_json::from_str(report).ok())
+            .is_some_and(|report| names_a_queue_limit(&report))
 }
 
 /// State for a connection to a remote mediator endpoint
@@ -329,6 +376,12 @@ enum RelayFailure {
     /// turn into a delivery just because the recipient's policy changed
     /// while we were retrying, so it is dropped at once.
     Refused { status: u16, reason: String },
+    /// The peer has no room in a queue for this message: it already holds too
+    /// many from this sender, or for this recipient. Worth another try later,
+    /// but it says nothing about the peer, which goes on taking messages from
+    /// other senders and for other recipients, so its endpoint does not back
+    /// off.
+    QueueFull(String),
     /// The peer was unreachable, overloaded or failed: worth another try.
     Retryable(String),
     /// The endpoint URL does not parse, or the egress policy does not admit
@@ -341,10 +394,12 @@ enum RelayFailure {
 }
 
 impl RelayFailure {
-    /// Classify a non-2xx answer from the peer.
-    fn from_status(status: u16, reason: String) -> Self {
+    /// Classify a non-2xx answer from the peer, with the error `body` it sent.
+    fn from_status(status: u16, body: &str, reason: String) -> Self {
         let transient = matches!(status, 408 | 425 | 429) || !(400..500).contains(&status);
-        if transient {
+        if transient && is_queue_refusal(body) {
+            RelayFailure::QueueFull(reason)
+        } else if transient {
             RelayFailure::Retryable(reason)
         } else {
             RelayFailure::Refused { status, reason }
@@ -356,6 +411,7 @@ impl std::fmt::Display for RelayFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelayFailure::Refused { reason, .. }
+            | RelayFailure::QueueFull(reason)
             | RelayFailure::Retryable(reason)
             | RelayFailure::NotPermitted(reason)
             | RelayFailure::Deferred(reason) => f.write_str(reason),
@@ -373,6 +429,8 @@ const METRIC_FORWARD_REPORT_LIVE_PUBLISH_FAILED_TOTAL: &str =
 enum ReportReason {
     /// Its retries ran out.
     Abandoned,
+    /// Its retries ran out, the last on a full queue at the peer.
+    QueueFull,
     /// The peer refused it with this HTTP status.
     Refused(u16),
     /// The next-hop endpoint is not one this mediator sends to.
@@ -425,6 +483,11 @@ struct Scheduler {
     /// The most entries one endpoint may hold, so a backlogged endpoint
     /// cannot take the whole budget and stop other endpoints being read.
     max_held_per_endpoint: usize,
+    /// How many of an endpoint's held entries may be ones that are not yet
+    /// due when they arrive (retries, mostly). The rest of its share is for
+    /// entries that can be sent now, so that messages refused for a full
+    /// queue, which wait here while their endpoint goes on, cannot fill it.
+    max_waiting_per_endpoint: usize,
     /// The longest an entry is parked for on arrival. Retries never ask for
     /// more than `max_backoff_ms`; a longer requested delay is left to the
     /// reclaim sweep.
@@ -438,6 +501,7 @@ struct Scheduler {
     backing_off: HashMap<String, u128>,
     /// Entries not yet due, by (due unix ms, arrival order).
     parked: BTreeMap<(u128, u64), ForwardQueueEntry>,
+    parked_by_endpoint: HashMap<String, usize>,
     arrivals: u64,
     queued: HashMap<String, VecDeque<ForwardQueueEntry>>,
     waiting: VecDeque<String>,
@@ -454,11 +518,13 @@ impl Scheduler {
             batch_size,
             max_held,
             max_held_per_endpoint: (max_held / 2).max(batch_size),
+            max_waiting_per_endpoint: ((max_held / 2).max(batch_size) / 2).max(1),
             park_horizon_ms: config.max_backoff_ms.max(config.initial_backoff_ms) as u128,
             held: HashSet::new(),
             held_by_endpoint: HashMap::new(),
             backing_off: HashMap::new(),
             parked: BTreeMap::new(),
+            parked_by_endpoint: HashMap::new(),
             arrivals: 0,
             queued: HashMap::new(),
             waiting: VecDeque::new(),
@@ -488,6 +554,24 @@ impl Scheduler {
             .get(endpoint_url)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// How many of `endpoint_url`'s held entries are parked until due.
+    fn waiting_for(&self, endpoint_url: &str) -> usize {
+        self.parked_by_endpoint
+            .get(endpoint_url)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `entry` is no longer parked.
+    fn unpark(&mut self, endpoint_url: &str) {
+        if let Some(count) = self.parked_by_endpoint.get_mut(endpoint_url) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.parked_by_endpoint.remove(endpoint_url);
+            }
+        }
     }
 
     /// Forget backoffs that have ended.
@@ -543,7 +627,9 @@ impl Scheduler {
             if held_here >= self.endpoint_cap(&entry.endpoint_url, now_ms) {
                 debug!(
                     "Endpoint {} already holds {} entries; leaving {} for the reclaim sweep",
-                    entry.endpoint_url, held_here, entry.stream_id
+                    escape_controls(&entry.endpoint_url),
+                    held_here,
+                    entry.stream_id
                 );
                 continue;
             }
@@ -558,6 +644,13 @@ impl Scheduler {
                     due - now_ms,
                     self.park_horizon_ms
                 );
+            } else if self.waiting_for(&entry.endpoint_url) >= self.max_waiting_per_endpoint {
+                debug!(
+                    "Endpoint {} already holds {} entries that are not due; leaving {} for the reclaim sweep",
+                    escape_controls(&entry.endpoint_url),
+                    self.max_waiting_per_endpoint,
+                    entry.stream_id
+                );
             } else {
                 // A retry's not-before is at most `max_backoff_ms` ahead when
                 // written; the clamp only bites on clock skew between
@@ -570,6 +663,10 @@ impl Scheduler {
 
     fn park(&mut self, until_ms: u128, entry: ForwardQueueEntry) {
         self.arrivals += 1;
+        *self
+            .parked_by_endpoint
+            .entry(entry.endpoint_url.clone())
+            .or_default() += 1;
         self.parked.insert((until_ms, self.arrivals), entry);
     }
 
@@ -580,6 +677,7 @@ impl Scheduler {
                 break;
             }
             let entry = first.remove();
+            self.unpark(&entry.endpoint_url);
             self.enqueue(entry);
         }
     }
@@ -642,7 +740,8 @@ impl Scheduler {
             if self.held_for(endpoint_url) >= cap {
                 debug!(
                     "Endpoint {} is at its hold limit; leaving {} for the reclaim sweep",
-                    endpoint_url, entry.stream_id
+                    escape_controls(endpoint_url),
+                    entry.stream_id
                 );
                 continue;
             }
@@ -669,6 +768,9 @@ impl Scheduler {
             }
             keep
         });
+        for (_, endpoint_url) in &dropped {
+            self.unpark(endpoint_url);
+        }
         for queue in self.queued.values_mut() {
             queue.retain(|entry| {
                 let keep = !lost.contains(entry.stream_id.as_str());
@@ -1264,7 +1366,8 @@ impl ForwardingProcessor {
         let msg_count = messages.len();
         debug!(
             "Processing {} messages for endpoint: {}",
-            msg_count, endpoint_url
+            msg_count,
+            escape_controls(endpoint_url)
         );
 
         // Check if any messages have expired
@@ -1284,7 +1387,7 @@ impl ForwardingProcessor {
                         "FORWARD_EXPIRED: to={} from={} endpoint={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url
+                        escape_controls(endpoint_url)
                     );
                     self.observe(msg, ForwardOutcome::Expired);
                 }
@@ -1312,7 +1415,10 @@ impl ForwardingProcessor {
             let suppressed = state.ws_suppressed(now);
             debug!(
                 "Endpoint {} rate: {:.2} msgs/10s (threshold: {}, ws_suppressed: {})",
-                endpoint_url, rate, self.config.ws_threshold_msgs_per_10s, suppressed
+                escape_controls(endpoint_url),
+                rate,
+                self.config.ws_threshold_msgs_per_10s,
+                suppressed
             );
             rate >= self.config.ws_threshold_msgs_per_10s as f64 && !suppressed
         };
@@ -1329,7 +1435,7 @@ impl ForwardingProcessor {
         debug!(
             "Delivering {} messages to {} via {}",
             ready.len(),
-            endpoint_url,
+            escape_controls(endpoint_url),
             transport
         );
 
@@ -1349,7 +1455,8 @@ impl ForwardingProcessor {
             if let Some(retry_after_ms) = self.endpoint_backing_off(endpoint_url).await {
                 debug!(
                     "Endpoint {} is backing off; holding message {} until it ends",
-                    endpoint_url, msg.stream_id
+                    escape_controls(endpoint_url),
+                    msg.stream_id
                 );
                 outcome.deferred.push((retry_after_ms, msg));
                 continue;
@@ -1360,7 +1467,8 @@ impl ForwardingProcessor {
             if !self.claims_current() {
                 debug!(
                     "Claims not confirmed recently; holding message {} for endpoint {}",
-                    msg.stream_id, endpoint_url
+                    msg.stream_id,
+                    escape_controls(endpoint_url)
                 );
                 outcome
                     .deferred
@@ -1376,7 +1484,8 @@ impl ForwardingProcessor {
             .await
             .unwrap_or_else(|_| {
                 Err(RelayFailure::Retryable(format!(
-                    "no answer from {endpoint_url} within {}s",
+                    "no answer from {} within {}s",
+                    escape_controls(endpoint_url),
                     delivery_timeout.as_secs()
                 )))
             });
@@ -1395,7 +1504,7 @@ impl ForwardingProcessor {
                         "FORWARD_DELIVERED: to={} from={} endpoint={} transport={} forward_time={}ms{}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         transport,
                         forward_time_ms,
                         delay_info,
@@ -1422,21 +1531,41 @@ impl ForwardingProcessor {
                         "FORWARD_REFUSED: to={} from={} endpoint={} status={} error={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         status,
                         reason
                     );
                     self.drop_final(&msg, endpoint_url, ForwardOutcome::Refused { status })
                         .await;
                 }
-                // So is an endpoint we will not send to: no retry changes the
+                // The peer has no room for this one message. It answered, so the
+                // endpoint does not back off and the rest of the batch goes on;
+                // only this message waits, for its own backoff.
+                Err(RelayFailure::QueueFull(reason)) => {
+                    info!(
+                        "FORWARD_QUEUE_FULL: to={} from={} endpoint={} error={} retry_count={}",
+                        crate::log_pseudonym::of_hash(&msg.to_did_hash),
+                        crate::log_pseudonym::of_hash(&msg.from_did_hash),
+                        escape_controls(endpoint_url),
+                        reason,
+                        msg.retry_count
+                    );
+                    self.retry_or_abandon(
+                        &msg,
+                        endpoint_url,
+                        unix_timestamp_millis() + self.queue_full_wait(msg.retry_count).as_millis(),
+                        ReportReason::QueueFull,
+                    )
+                    .await;
+                }
+                // An endpoint we will not send to is final too: no retry changes the
                 // URL or the policy, and nothing was sent.
                 Err(RelayFailure::NotPermitted(reason)) => {
                     warn!(
                         "FORWARD_NOT_PERMITTED: to={} from={} endpoint={} error={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         reason
                     );
                     self.drop_final(&msg, endpoint_url, ForwardOutcome::NotPermitted)
@@ -1458,7 +1587,7 @@ impl ForwardingProcessor {
                         "FORWARD_FAILED: to={} from={} endpoint={} error={} retry_count={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         e,
                         msg.retry_count
                     );
@@ -1468,12 +1597,20 @@ impl ForwardingProcessor {
                     if use_websocket {
                         let mut pool = self.ws_pool.lock().await;
                         if pool.remove(endpoint_url).is_some() {
-                            debug!("Removed failed WebSocket connection for {}", endpoint_url);
+                            debug!(
+                                "Removed failed WebSocket connection for {}",
+                                escape_controls(endpoint_url)
+                            );
                         }
                     }
 
-                    self.retry_or_abandon(&msg, endpoint_url, retry_after_ms)
-                        .await;
+                    self.retry_or_abandon(
+                        &msg,
+                        endpoint_url,
+                        retry_after_ms,
+                        ReportReason::Abandoned,
+                    )
+                    .await;
                 }
             }
         }
@@ -1519,11 +1656,22 @@ impl ForwardingProcessor {
         state.retry_after_ms = unix_timestamp_millis() + backoff.as_millis();
         debug!(
             "Endpoint {} backing off {}ms (failures: {})",
-            endpoint_url,
+            escape_controls(endpoint_url),
             backoff.as_millis(),
             state.consecutive_failures
         );
         state.retry_after_ms
+    }
+
+    /// How long a message the peer had no room for waits before its next
+    /// attempt: its own exponential backoff, and at least the
+    /// [`QUEUE_FULL_RETRY_AFTER_SECS`] a mediator asks for, since the queue
+    /// drains only when the recipient collects. At most `max_backoff_ms`, the
+    /// longest a retry is held for.
+    fn queue_full_wait(&self, retry_count: u32) -> Duration {
+        self.calculate_backoff(retry_count.saturating_add(1))
+            .max(Duration::from_secs(QUEUE_FULL_RETRY_AFTER_SECS))
+            .min(Duration::from_millis(self.config.max_backoff_ms))
     }
 
     /// Drop an entry that no retry can deliver, and tell its sender.
@@ -1555,12 +1703,13 @@ impl ForwardingProcessor {
     }
 
     /// Queue `msg` again for an attempt no earlier than `not_before_ms`, or
-    /// abandon it if its retries are spent.
+    /// abandon it if its retries are spent, reporting that as `reason`.
     async fn retry_or_abandon(
         &self,
         msg: &ForwardQueueEntry,
         endpoint_url: &str,
         not_before_ms: u128,
+        reason: ReportReason,
     ) {
         if msg.retry_count >= self.config.max_retries {
             // Max retries exceeded — drop it if still ours, and report it.
@@ -1576,7 +1725,7 @@ impl ForwardingProcessor {
                 "FORWARD_ABANDONED: to={} from={} endpoint={} retries={}",
                 crate::log_pseudonym::of_hash(&msg.to_did_hash),
                 crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                endpoint_url,
+                escape_controls(endpoint_url),
                 msg.retry_count
             );
             self.observe(
@@ -1588,7 +1737,7 @@ impl ForwardingProcessor {
 
             // Send problem report to the original sender if we know their DID
             if self.config.report_errors && !msg.from_did.is_empty() {
-                self.send_forwarding_failure_report(msg, endpoint_url, ReportReason::Abandoned)
+                self.send_forwarding_failure_report(msg, endpoint_url, reason)
                     .await;
             }
             return;
@@ -1650,19 +1799,27 @@ impl ForwardingProcessor {
         }
     }
 
+    /// `queue_full` when the last attempt found a full queue there, which the
+    /// comment then says: the sender can send again once the recipient collects.
     fn build_problem_report(
         msg: &ForwardQueueEntry,
         endpoint_url: &str,
+        queue_full: bool,
         from: &str,
         now: u64,
     ) -> serde_json::Value {
+        let endpoint_url = escape_controls(endpoint_url);
         let destination = Self::destination_label(msg);
+        let mut comment = format!(
+            "Message forwarding to {} failed after {} retries. Destination endpoint: {}",
+            destination, msg.retry_count, endpoint_url
+        );
+        if queue_full {
+            comment.push_str(". A message queue was full there");
+        }
         let problem_body = serde_json::json!({
             "code": "e.p.me.res.forwarding.abandoned",
-            "comment": format!(
-                "Message forwarding to {} failed after {} retries. Destination endpoint: {}",
-                destination, msg.retry_count, endpoint_url
-            ),
+            "comment": comment,
             "args": [destination, msg.retry_count.to_string(), endpoint_url],
         });
         Self::problem_report_envelope(msg, problem_body, from, now)
@@ -1679,6 +1836,7 @@ impl ForwardingProcessor {
         from: &str,
         now: u64,
     ) -> serde_json::Value {
+        let endpoint_url = escape_controls(endpoint_url);
         let destination = Self::destination_label(msg);
         let problem_body = serde_json::json!({
             "code": "e.p.me.res.forwarding.refused",
@@ -1700,6 +1858,7 @@ impl ForwardingProcessor {
         from: &str,
         now: u64,
     ) -> serde_json::Value {
+        let endpoint_url = escape_controls(endpoint_url);
         let destination = Self::destination_label(msg);
         let problem_body = serde_json::json!({
             "code": "e.p.me.res.forwarding.endpoint-not-permitted",
@@ -1764,7 +1923,7 @@ impl ForwardingProcessor {
                 "FORWARD_PROBLEM_REPORT_UNSENT: the abandoned forward to {} (endpoint {}) has no \
                  sender with an account on this mediator to report to",
                 crate::log_pseudonym::of_hash(&msg.to_did_hash),
-                endpoint_url
+                escape_controls(endpoint_url)
             );
             return;
         }
@@ -1775,7 +1934,7 @@ impl ForwardingProcessor {
                  abandoned forward to {} (sender {}, endpoint {}) cannot be reported to its sender",
                 crate::log_pseudonym::of_hash(&msg.to_did_hash),
                 crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                endpoint_url
+                escape_controls(endpoint_url)
             );
             return;
         };
@@ -1787,9 +1946,13 @@ impl ForwardingProcessor {
             ReportReason::NotPermitted => {
                 Self::build_not_permitted_report(msg, endpoint_url, packer.mediator_did(), now)
             }
-            ReportReason::Abandoned => {
-                Self::build_problem_report(msg, endpoint_url, packer.mediator_did(), now)
-            }
+            ReportReason::Abandoned | ReportReason::QueueFull => Self::build_problem_report(
+                msg,
+                endpoint_url,
+                matches!(reason, ReportReason::QueueFull),
+                packer.mediator_did(),
+                now,
+            ),
         };
 
         let packed = match packer.pack(&report, &msg.from_did).await {
@@ -1800,7 +1963,7 @@ impl ForwardingProcessor {
                      sender {} (abandoned forward to {}, endpoint {}): {}",
                     crate::log_pseudonym::of_hash(&msg.from_did_hash),
                     crate::log_pseudonym::of_hash(&msg.to_did_hash),
-                    endpoint_url,
+                    escape_controls(endpoint_url),
                     crate::log_pseudonym::redact_did_in(&e, &msg.from_did)
                 );
                 return;
@@ -1885,7 +2048,11 @@ impl ForwardingProcessor {
                     // (see `EndpointState::ws_suppressed_until`). A relay-ack
                     // refusal carries a mediator error code, not an HTTP
                     // status, so the REST answer is what classifies it as
-                    // final or retryable.
+                    // final or retryable, except for a full queue: that code
+                    // says it all, and the socket is fine.
+                    if nack_code(&ws_err).is_some_and(|code| QUEUE_FULL_CODES.contains(&code)) {
+                        return Err(RelayFailure::QueueFull(ws_err));
+                    }
                     if is_frame_budget_refusal(&ws_err) {
                         // The peer's per-socket frame budget refused this one
                         // frame. The socket is fine and the next frame may be
@@ -1893,7 +2060,7 @@ impl ForwardingProcessor {
                         // endpoint is not suppressed.
                         debug!(
                             "Relay frame to {} was over the peer's frame budget; sending it over REST",
-                            endpoint_url
+                            escape_controls(endpoint_url)
                         );
                     } else {
                         let until = Instant::now() + WS_SUPPRESSION_WINDOW;
@@ -1902,14 +2069,15 @@ impl ForwardingProcessor {
                             warn!(
                                 "WebSocket delivery to {} failed ({}). Falling back to REST and \
                                  suppressing WebSocket for {}s.",
-                                endpoint_url,
+                                escape_controls(endpoint_url),
                                 ws_err,
                                 WS_SUPPRESSION_WINDOW.as_secs()
                             );
                         } else {
                             debug!(
                                 "WebSocket delivery failed for {}, falling back to REST: {}",
-                                endpoint_url, ws_err
+                                escape_controls(endpoint_url),
+                                ws_err
                             );
                         }
                     }
@@ -1966,9 +2134,10 @@ impl ForwardingProcessor {
         // Every vet error is final: a refusal by address class or scheme, or a
         // URL that does not parse. Retrying would only spend the retry budget
         // and the backoff on an answer that cannot change.
-        self.http_pool.policy.vet(&inbound_url).map_err(|e| {
+        vet_endpoint(&self.http_pool.policy, &inbound_url).map_err(|e| {
             RelayFailure::NotPermitted(format!(
-                "Refusing to forward to {inbound_url}: blocked by egress policy: {e}"
+                "Refusing to forward to {}: blocked by egress policy: {e}",
+                escape_controls(&inbound_url)
             ))
         })?;
 
@@ -1992,7 +2161,10 @@ impl ForwardingProcessor {
             .send()
             .await
             .map_err(|e| {
-                RelayFailure::Retryable(format!("Connection error to {inbound_url}: {e}"))
+                RelayFailure::Retryable(format!(
+                    "Connection error to {}: {e}",
+                    escape_controls(&inbound_url)
+                ))
             })?;
 
         let status = response.status();
@@ -2000,10 +2172,14 @@ impl ForwardingProcessor {
             Ok(())
         } else {
             // Bounded and escaped: the peer is untrusted (#140).
-            let body = super::peer_text::bounded_body(response).await;
+            let body = bounded_body(response).await;
             Err(RelayFailure::from_status(
                 status.as_u16(),
-                format!("Remote mediator {inbound_url} returned HTTP {status}: {body}"),
+                &body,
+                format!(
+                    "Remote mediator {} returned HTTP {status}: {body}",
+                    escape_controls(&inbound_url)
+                ),
             ))
         }
     }
@@ -2040,8 +2216,11 @@ impl ForwardingProcessor {
         // public, globally-routable wss target before dialing — same guarantee
         // the REST path gets, so the WebSocket transport cannot be used to reach
         // a metadata/RFC1918/loopback/link-local literal or a plaintext ws host.
-        let vetted = self.http_pool.policy.vet(&ws_url).map_err(|e| {
-            format!("Refusing to relay via WebSocket to {ws_url}: blocked by egress policy: {e}")
+        let vetted = vet_endpoint(&self.http_pool.policy, &ws_url).map_err(|e| {
+            format!(
+                "Refusing to relay via WebSocket to {}: blocked by egress policy: {e}",
+                escape_controls(&ws_url)
+            )
         })?;
 
         let frame = msg.message.clone();
@@ -2161,7 +2340,10 @@ where
             Ok(()) => {
                 ws.last_used = Instant::now();
                 pool.lock().await.insert(endpoint_url.to_string(), ws);
-                debug!("Relayed via pooled WebSocket to {} (acked)", endpoint_url);
+                debug!(
+                    "Relayed via pooled WebSocket to {} (acked)",
+                    escape_controls(endpoint_url)
+                );
                 return Ok(());
             }
             Err(AckFailure::Rejected(reason)) => {
@@ -2179,7 +2361,8 @@ where
                 }
                 warn!(
                     "Pooled WebSocket relay to {} failed: {}. Reconnecting...",
-                    endpoint_url, e
+                    escape_controls(endpoint_url),
+                    e
                 );
             }
         }
@@ -2196,7 +2379,8 @@ where
     .await
     .map_err(|_| {
         format!(
-            "WebSocket connect to {ws_url} did not complete within the {} ms allowed",
+            "WebSocket connect to {} did not complete within the {} ms allowed",
+            escape_controls(ws_url),
             connect_deadline
                 .saturating_duration_since(connect_started)
                 .as_millis()
@@ -2216,14 +2400,18 @@ where
         .to_string();
     if negotiated != RELAY_ACK_SUBPROTOCOL {
         let reason = format!(
-            "peer at {ws_url} did not negotiate the `{RELAY_ACK_SUBPROTOCOL}` subprotocol \
-             (got {negotiated:?}); relaying over REST instead"
+            "peer at {} did not negotiate the `{RELAY_ACK_SUBPROTOCOL}` subprotocol \
+             (got {negotiated:?}); relaying over REST instead",
+            escape_controls(ws_url)
         );
         discard_socket(stream, endpoint_url, &reason, limits.close);
         return Err(reason);
     }
 
-    info!("WebSocket connected to {} (relay-ack, pool)", endpoint_url);
+    info!(
+        "WebSocket connected to {} (relay-ack, pool)",
+        escape_controls(endpoint_url)
+    );
 
     // A transport failure means the socket is not worth keeping; a rejection
     // is about the message and leaves the connection usable.
@@ -2278,9 +2466,12 @@ where
     F: std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>,
 {
     let request = || {
-        let mut request = ws_url
-            .into_client_request()
-            .map_err(|e| format!("WebSocket request for {ws_url} is not valid: {e}"))?;
+        let mut request = ws_url.into_client_request().map_err(|e| {
+            format!(
+                "WebSocket request for {} is not valid: {e}",
+                escape_controls(ws_url)
+            )
+        })?;
         request.headers_mut().insert(
             tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
             tungstenite::http::HeaderValue::from_static(RELAY_ACK_SUBPROTOCOL),
@@ -2325,10 +2516,14 @@ where
                 last_error = Some(format!("{addr}: no answer within {} ms", share.as_millis()))
             }
         }
-        debug!("WebSocket connect to {ws_url} via {addr} failed; trying the next address");
+        debug!(
+            "WebSocket connect to {} via {addr} failed; trying the next address",
+            escape_controls(ws_url)
+        );
     }
     Err(format!(
-        "WebSocket connect to {ws_url} failed: {}",
+        "WebSocket connect to {} failed: {}",
+        escape_controls(ws_url),
         last_error.unwrap_or_else(|| "no addresses".into())
     ))
 }
@@ -2427,7 +2622,7 @@ async fn send_and_await_ack(
                         "peer refused the relayed message: {} (code {})",
                         ack.reason
                             .as_deref()
-                            .map(super::peer_text::sanitize)
+                            .map(sanitize)
                             .unwrap_or_else(|| "no reason given".into()),
                         ack.code
                             .map(|c| c.to_string())
@@ -2460,7 +2655,10 @@ async fn send_and_await_ack(
 /// Drop a relay socket that is no longer usable, after a bounded close
 /// handshake on a task of its own so the caller never waits on the peer.
 fn discard_socket(mut stream: RelaySocket, endpoint_url: &str, reason: &str, close: Duration) {
-    info!("Discarding WebSocket relay connection to {endpoint_url}: {reason}");
+    info!(
+        "Discarding WebSocket relay connection to {}: {reason}",
+        escape_controls(endpoint_url)
+    );
     tokio::spawn(async move {
         let _ = tokio::time::timeout(close, stream.close(None)).await;
     });
@@ -2488,6 +2686,7 @@ mod tests {
         let report = ForwardingProcessor::build_problem_report(
             &entry,
             "https://example/inbound",
+            false,
             "did:med",
             0,
         );
@@ -2513,6 +2712,7 @@ mod tests {
         let report = ForwardingProcessor::build_problem_report(
             &entry,
             "https://example/inbound",
+            false,
             "did:med",
             0,
         );
@@ -2552,6 +2752,7 @@ mod tests {
         let report = ForwardingProcessor::build_problem_report(
             &abandoned_entry(),
             "https://remote.example.com",
+            false,
             "did:example:mediator",
             1_000,
         );
@@ -2569,6 +2770,7 @@ mod tests {
         let report = ForwardingProcessor::build_problem_report(
             &entry,
             "https://remote.example.com",
+            false,
             "did:example:mediator",
             1_000,
         );
@@ -2599,7 +2801,7 @@ mod tests {
         for status in [400, 401, 403, 404, 413, 422] {
             assert!(
                 matches!(
-                    RelayFailure::from_status(status, String::new()),
+                    RelayFailure::from_status(status, "", String::new()),
                     RelayFailure::Refused { status: s, .. } if s == status
                 ),
                 "{status} is final"
@@ -2608,12 +2810,88 @@ mod tests {
         for status in [408, 425, 429, 500, 502, 503, 504, 302] {
             assert!(
                 matches!(
-                    RelayFailure::from_status(status, String::new()),
+                    RelayFailure::from_status(status, "", String::new()),
                     RelayFailure::Retryable(_)
                 ),
                 "{status} is retried"
             );
         }
+    }
+
+    /// The body of a mediator's error response: the report as a JSON string in
+    /// `message`.
+    fn error_body(code: &str) -> String {
+        let report = serde_json::json!({ "code": code, "comment": "", "args": [] }).to_string();
+        serde_json::json!({ "httpCode": 503, "errorCode": 95, "message": report }).to_string()
+    }
+
+    /// A queue limit concerns one message, so it is told apart from a peer
+    /// that is overloaded; another error that quotes the code is not.
+    #[test]
+    fn a_queue_limit_is_not_a_failure_of_the_endpoint() {
+        for code in [
+            "e.p.limits.queue.peer",
+            "e.p.limits.queue.sender",
+            "e.p.limits.queue.recipient",
+        ] {
+            for body in [
+                error_body(code),
+                serde_json::json!({ "code": code }).to_string(),
+            ] {
+                let failure = RelayFailure::from_status(503, &body, String::new());
+                assert!(matches!(failure, RelayFailure::QueueFull(_)), "{body}");
+            }
+        }
+        for body in [
+            error_body("e.p.me.res.forwarding.queue.limit"),
+            error_body("w.m.me.res.storage.busy"),
+            serde_json::json!({ "message": "see limits.queue.peer" }).to_string(),
+            "limits.queue.peer".to_string(),
+        ] {
+            let failure = RelayFailure::from_status(503, &body, String::new());
+            assert!(matches!(failure, RelayFailure::Retryable(_)), "{body}");
+        }
+        // Still final when the status says so.
+        assert!(matches!(
+            RelayFailure::from_status(403, &error_body("e.p.limits.queue.peer"), String::new()),
+            RelayFailure::Refused { status: 403, .. }
+        ));
+    }
+
+    #[test]
+    fn the_code_of_a_negative_ack_is_read() {
+        assert_eq!(
+            nack_code("peer refused the relayed message: full (soon) (code 95)"),
+            Some(95)
+        );
+        for other in [
+            "peer refused the relayed message: no reason given (code -)",
+            "no relay-ack within 30s (code 95)",
+        ] {
+            assert_eq!(nack_code(other), None, "{other}");
+        }
+        assert!(!QUEUE_FULL_CODES.contains(&error_codes::FORWARD_QUEUE_FULL));
+    }
+
+    /// The sender is told that a full queue is what ended it, under the code
+    /// clients already match on.
+    #[test]
+    fn an_abandonment_report_names_a_full_queue() {
+        let report = |queue_full| {
+            ForwardingProcessor::build_problem_report(
+                &abandoned_entry(),
+                "https://remote.example.com",
+                queue_full,
+                "did:example:mediator",
+                1_000,
+            )["body"]
+                .clone()
+        };
+        let (plain, full) = (report(false), report(true));
+        assert_eq!(full["code"], plain["code"]);
+        assert_eq!(full["args"], plain["args"]);
+        assert!(full["comment"].as_str().unwrap().ends_with("full there"));
+        assert_ne!(full["comment"], plain["comment"]);
     }
 
     /// The refusal report has its own code, and carries the peer's HTTP
@@ -2660,6 +2938,40 @@ mod tests {
         );
         assert_eq!(report["from"], "did:example:mediator");
         assert_eq!(report["to"], serde_json::json!(["did:example:sender"]));
+    }
+
+    /// No report repeats control or bidirectional characters from the
+    /// address, whatever is in the queue; any other address is given as it is.
+    #[test]
+    fn reports_name_the_endpoint_with_control_characters_escaped() {
+        let reports = |url: &str| {
+            let entry = abandoned_entry();
+            let from = "did:example:mediator";
+            [
+                ForwardingProcessor::build_problem_report(&entry, url, false, from, 0),
+                ForwardingProcessor::build_problem_report(&entry, url, true, from, 0),
+                ForwardingProcessor::build_refusal_report(&entry, url, 403, from, 0),
+                ForwardingProcessor::build_not_permitted_report(&entry, url, from, 0),
+            ]
+        };
+        let endpoint_arg = |report: &serde_json::Value| {
+            let args = report["body"]["args"].as_array().expect("args");
+            args.last().and_then(|a| a.as_str()).unwrap().to_string()
+        };
+
+        let raw = "https://peer.example.com/\nnext line\u{202e}";
+        let shown = "https://peer.example.com/\\nnext line\\u{202e}";
+        for report in reports(raw) {
+            assert_eq!(endpoint_arg(&report), shown);
+            let comment = report["body"]["comment"].as_str().unwrap();
+            assert!(comment.contains(shown), "{comment:?}");
+            assert!(!comment.contains(raw), "{comment:?}");
+        }
+
+        let ordinary = "https://b\u{fc}cher.example:8443/v1/?a=b%0A&c=\\d";
+        for report in reports(ordinary) {
+            assert_eq!(endpoint_arg(&report), ordinary);
+        }
     }
 
     // --- Scheduler tests ---
@@ -2735,6 +3047,35 @@ mod tests {
         s.release_due(9_000);
         let (_, batch) = s.next_batch().expect("due now");
         assert_eq!(batch[0].stream_id, "1-0");
+    }
+
+    /// Retries waiting for an endpoint leave room for what can be sent to it
+    /// now, and give it back when they are due or taken over.
+    #[test]
+    fn waiting_retries_take_only_part_of_an_endpoints_share() {
+        // 4 x 4 = 16 held at most; 8 for an endpoint, 4 of them not yet due.
+        let mut s = scheduler(4, 4);
+        let retries = |from: usize| -> Vec<_> {
+            (from..from + 10)
+                .map(|i| {
+                    let mut retry = queued(&format!("{i}-0"), "https://peer");
+                    retry.not_before_ms = 9_000;
+                    retry
+                })
+                .collect()
+        };
+        s.accept(retries(0), 5_000);
+        assert_eq!(s.held_for("https://peer"), 4);
+
+        s.accept(vec![queued("50-0", "https://peer")], 5_000);
+        let (_, batch) = s.next_batch().expect("what is due goes out");
+        assert_eq!(batch[0].stream_id, "50-0");
+
+        assert!(s.forget(&["0-0".to_string()]).is_empty());
+        s.accept(retries(10), 5_000);
+        assert_eq!(s.waiting_for("https://peer"), 4, "one place came free");
+        s.release_due(9_000);
+        assert_eq!(s.waiting_for("https://peer"), 0);
     }
 
     /// An entry read twice is held once, so it cannot be delivered (or

@@ -24,7 +24,7 @@ use affinidi_messaging_didcomm::message::{Attachment, Message};
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_mediator_common::store::types::ForwardQueueEntry;
 use affinidi_messaging_mediator_common::tasks::forwarding::{
-    EgressPolicy, RelayMode, vet_forward_endpoint,
+    EgressPolicy, RelayMode, peer_text::escape_controls, vet_forward_endpoint,
 };
 use affinidi_messaging_sdk::messages::compat::UnpackMetadata;
 use affinidi_messaging_sdk::{
@@ -672,8 +672,9 @@ pub(crate) async fn send_as_mediator(
             crate::error_codes::FORWARD_ENQUEUE_ERROR,
             "mediator".into(),
             format!(
-                "no route to {}: {reason}",
-                affinidi_messaging_mediator_common::did_identity::did_hash(to_did)
+                "no route to {}: {}",
+                affinidi_messaging_mediator_common::did_identity::did_hash(to_did),
+                escape_controls(&reason)
             ),
         )),
     }
@@ -753,7 +754,7 @@ fn unroutable(session: &Session, msg: &Message, reason: &str, retryable: bool) -
     if retryable {
         warn!(
             session = %session.session_id,
-            reason = %reason,
+            reason = %escape_controls(reason),
             "forward refused: the next hop's mediator could not be resolved"
         );
         MediatorError::problem(
@@ -1286,7 +1287,8 @@ enum EndpointHop {
     /// A remote mediator, reachable at this URL — enqueue to `FORWARD_Q`.
     Remote(String),
     /// A URL the forwarding egress policy refuses (an internal address, a
-    /// special-use name, plaintext): `(url, why)`. Refused before queueing.
+    /// special-use name, plaintext, control characters in it): `(url, why)`.
+    /// Refused before queueing.
     NotPermitted(String, String),
     /// The endpoint names a mediator by **DID** rather than by URL. That
     /// mediator's own document carries the transport URL, one resolve away.
@@ -2146,6 +2148,42 @@ mod tests {
                 ),
                 "{uri} is outside the allowed range"
             );
+        }
+    }
+
+    /// An endpoint object's `uri` reaches the classifier as the document has
+    /// it. One with control or bidirectional characters is refused; any other
+    /// is relayed to exactly as written.
+    #[test]
+    fn classify_endpoint_refuses_control_and_bidi_characters() {
+        let classify = |uri: &str| {
+            let doc: Document = serde_json::from_value(serde_json::json!({
+                "id": "did:web:recipient.example.com",
+                "service": [{
+                    "id": "did:web:recipient.example.com#didcomm",
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": [{ "uri": uri, "accept": ["didcomm/v2"] }],
+                }],
+            }))
+            .expect("test DID document should deserialize");
+            let endpoints = didcomm_endpoints(&doc);
+            assert_eq!(endpoints, vec![uri.to_string()]);
+            classify_endpoint(&endpoints[0], US, &no_authorities(), &egress())
+        };
+        for uri in [
+            "https://peer.example.com/\nnext line",
+            "https://peer.example.com/\u{202e}inbound",
+        ] {
+            assert!(
+                matches!(classify(uri), Some(EndpointHop::NotPermitted(..))),
+                "{uri:?} must not be accepted as a relay hop"
+            );
+        }
+        for uri in [
+            "https://peer.example.com",
+            "https://Peer.Example.com:443/mediator/v1/",
+        ] {
+            assert_eq!(classify(uri), Some(EndpointHop::Remote(uri.to_string())));
         }
     }
 

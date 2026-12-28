@@ -346,6 +346,17 @@ Once A classifies a next hop as remote, the forward is enqueued on `FORWARD_Q`
   every processor sharing the queue honours. The rest of that endpoint's
   messages are held until the same time rather than sent into the failure;
   they were not sent, so they keep their retry budget.
+- **Queue limits at the next hop.** A `limits.queue.peer`, `.sender` or
+  `.recipient` refusal (503, or a negative ack on the relay socket) concerns
+  one message: the peer has no room for it, and goes on taking others. Only
+  that message waits, for its own backoff and at least 30 s (never more than
+  `max_backoff_ms`), and the endpoint does not back off. It is tried up to
+  `max_retries` times more, which with the defaults gives the recipient about
+  two and a half minutes to collect, and is then abandoned as below; the
+  report's comment says a queue was full. Messages waiting for a retry take at
+  most half of what an endpoint may hold. A peer whose own forwarding queue is
+  full (`me.res.forwarding.queue.limit`) takes no forward at all, so its endpoint does
+  back off. Test: `cross_mediator_forwarding.rs`.
 - **Claims and recovery.** A processor refreshes the claims on everything it
   holds four times per `reclaim_idle_seconds` (180; keep it at least twice
   `delivery_timeout_seconds`, which the processor warns about at start). An entry whose claim goes
@@ -496,6 +507,7 @@ mediator **DIDs**, not URLs).
 | Error 60 `authorization.relay.untrusted_peer` | B's `relay_trusted_mediators` doesn't name A | add A's DID, or empty the list; confirm both sides run `rewrap` |
 | Error 71 `direct_delivery.denied` at B | a single-forward relay landed as a direct delivery | `local_direct_delivery_allowed = "true"` on B, or send the double forward |
 | Error 94 `loop_detected` | genuine loop, or `max_hops` too low for the topology | inspect the route before raising `max_hops` |
+| `FORWARD_QUEUE_FULL` in A's logs | a queue limit at B: the recipient holds too many uncollected messages, from this sender or in all | the recipient collects its inbox, or raise its limit on B; other messages for B are not affected |
 | `FORWARD_ABANDONED` in A's logs | B unreachable through `max_retries` | check B's endpoint and TLS; the sender receives a problem report |
 | TSP messages never leave A | B advertises no `TSPTransport` service | add it (§8); `did:peer`/`did:webvh` need it at DID-generation time |
 | `peer … did not negotiate the \`relay-ack\` subprotocol` in A's logs | B predates the relay socket, or isn't relay-enabled | expected against an older mediator — delivery continues over REST; if B should accept it, check `enable_inter_mediator_relay` on B |
