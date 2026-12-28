@@ -9,6 +9,10 @@
 //! So at most [`PEER_TEXT_LIMIT`] bytes are read from a refusal body, and any
 //! peer text is cut to that length and has its control and bidirectional
 //! formatting characters escaped before it is used.
+//!
+//! The endpoint address in that DID document is text of the same kind:
+//! [`vet_forward_endpoint`](super::vet_forward_endpoint) refuses one with such
+//! characters, and it goes through [`escape_controls`] wherever it is shown.
 
 /// Most bytes of peer text kept: enough for any error message a mediator
 /// sends, small enough that a hostile peer can't fill memory or the log.
@@ -55,26 +59,41 @@ pub fn sanitize(text: &str) -> String {
     } else {
         (text, false)
     };
-    let mut out = String::with_capacity(kept.len());
-    for c in kept.chars() {
-        if c.is_control() || is_bidi_control(c) {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
+    let mut out = escape_controls(kept);
     if truncated {
         out.push_str(TRUNCATED);
     }
     out
 }
 
-/// Characters that reorder how the text around them is displayed.
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
+/// `text` at its full length, with the characters [`sanitize`] escapes
+/// escaped. For an endpoint address, or a message that quotes a DID document:
+/// text without such characters is returned as it is.
+pub fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if alters_display(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The characters [`escape_controls`] escapes: control characters, the Unicode line
+/// and paragraph separators, and those that reorder how the text around them
+/// is displayed.
+pub(crate) fn alters_display(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 #[cfg(test)]
@@ -88,6 +107,7 @@ mod tests {
             "bad\\nFORWARD_OK fake\\r\\u{1b}[31m\\u{202e}x"
         );
         assert_eq!(sanitize("plain text, ünïcode"), "plain text, ünïcode");
+        assert_eq!(sanitize("a\u{2028}b\u{2029}"), "a\\u{2028}b\\u{2029}");
     }
 
     #[test]
@@ -97,6 +117,8 @@ mod tests {
         assert!(out.ends_with(TRUNCATED));
         assert!(out.len() <= PEER_TEXT_LIMIT + TRUNCATED.len());
         assert!(sanitize(&"a".repeat(PEER_TEXT_LIMIT)).len() == PEER_TEXT_LIMIT);
+        // An address is never cut.
+        assert_eq!(escape_controls(&long), long);
     }
 
     /// A peer's refusal body is read only up to the limit, however much it

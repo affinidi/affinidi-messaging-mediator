@@ -52,6 +52,8 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use super::egress::vet_endpoint;
+use super::peer_text::{bounded_body, escape_controls, sanitize};
 use super::relay_ack::{RELAY_ACK_SUBPROTOCOL, RelayAck, frame_id};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -625,7 +627,9 @@ impl Scheduler {
             if held_here >= self.endpoint_cap(&entry.endpoint_url, now_ms) {
                 debug!(
                     "Endpoint {} already holds {} entries; leaving {} for the reclaim sweep",
-                    entry.endpoint_url, held_here, entry.stream_id
+                    escape_controls(&entry.endpoint_url),
+                    held_here,
+                    entry.stream_id
                 );
                 continue;
             }
@@ -643,7 +647,9 @@ impl Scheduler {
             } else if self.waiting_for(&entry.endpoint_url) >= self.max_waiting_per_endpoint {
                 debug!(
                     "Endpoint {} already holds {} entries that are not due; leaving {} for the reclaim sweep",
-                    entry.endpoint_url, self.max_waiting_per_endpoint, entry.stream_id
+                    escape_controls(&entry.endpoint_url),
+                    self.max_waiting_per_endpoint,
+                    entry.stream_id
                 );
             } else {
                 // A retry's not-before is at most `max_backoff_ms` ahead when
@@ -734,7 +740,8 @@ impl Scheduler {
             if self.held_for(endpoint_url) >= cap {
                 debug!(
                     "Endpoint {} is at its hold limit; leaving {} for the reclaim sweep",
-                    endpoint_url, entry.stream_id
+                    escape_controls(endpoint_url),
+                    entry.stream_id
                 );
                 continue;
             }
@@ -1359,7 +1366,8 @@ impl ForwardingProcessor {
         let msg_count = messages.len();
         debug!(
             "Processing {} messages for endpoint: {}",
-            msg_count, endpoint_url
+            msg_count,
+            escape_controls(endpoint_url)
         );
 
         // Check if any messages have expired
@@ -1379,7 +1387,7 @@ impl ForwardingProcessor {
                         "FORWARD_EXPIRED: to={} from={} endpoint={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url
+                        escape_controls(endpoint_url)
                     );
                     self.observe(msg, ForwardOutcome::Expired);
                 }
@@ -1407,7 +1415,10 @@ impl ForwardingProcessor {
             let suppressed = state.ws_suppressed(now);
             debug!(
                 "Endpoint {} rate: {:.2} msgs/10s (threshold: {}, ws_suppressed: {})",
-                endpoint_url, rate, self.config.ws_threshold_msgs_per_10s, suppressed
+                escape_controls(endpoint_url),
+                rate,
+                self.config.ws_threshold_msgs_per_10s,
+                suppressed
             );
             rate >= self.config.ws_threshold_msgs_per_10s as f64 && !suppressed
         };
@@ -1424,7 +1435,7 @@ impl ForwardingProcessor {
         debug!(
             "Delivering {} messages to {} via {}",
             ready.len(),
-            endpoint_url,
+            escape_controls(endpoint_url),
             transport
         );
 
@@ -1444,7 +1455,8 @@ impl ForwardingProcessor {
             if let Some(retry_after_ms) = self.endpoint_backing_off(endpoint_url).await {
                 debug!(
                     "Endpoint {} is backing off; holding message {} until it ends",
-                    endpoint_url, msg.stream_id
+                    escape_controls(endpoint_url),
+                    msg.stream_id
                 );
                 outcome.deferred.push((retry_after_ms, msg));
                 continue;
@@ -1455,7 +1467,8 @@ impl ForwardingProcessor {
             if !self.claims_current() {
                 debug!(
                     "Claims not confirmed recently; holding message {} for endpoint {}",
-                    msg.stream_id, endpoint_url
+                    msg.stream_id,
+                    escape_controls(endpoint_url)
                 );
                 outcome
                     .deferred
@@ -1471,7 +1484,8 @@ impl ForwardingProcessor {
             .await
             .unwrap_or_else(|_| {
                 Err(RelayFailure::Retryable(format!(
-                    "no answer from {endpoint_url} within {}s",
+                    "no answer from {} within {}s",
+                    escape_controls(endpoint_url),
                     delivery_timeout.as_secs()
                 )))
             });
@@ -1490,7 +1504,7 @@ impl ForwardingProcessor {
                         "FORWARD_DELIVERED: to={} from={} endpoint={} transport={} forward_time={}ms{}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         transport,
                         forward_time_ms,
                         delay_info,
@@ -1517,7 +1531,7 @@ impl ForwardingProcessor {
                         "FORWARD_REFUSED: to={} from={} endpoint={} status={} error={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         status,
                         reason
                     );
@@ -1532,7 +1546,7 @@ impl ForwardingProcessor {
                         "FORWARD_QUEUE_FULL: to={} from={} endpoint={} error={} retry_count={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         reason,
                         msg.retry_count
                     );
@@ -1551,7 +1565,7 @@ impl ForwardingProcessor {
                         "FORWARD_NOT_PERMITTED: to={} from={} endpoint={} error={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         reason
                     );
                     self.drop_final(&msg, endpoint_url, ForwardOutcome::NotPermitted)
@@ -1573,7 +1587,7 @@ impl ForwardingProcessor {
                         "FORWARD_FAILED: to={} from={} endpoint={} error={} retry_count={}",
                         crate::log_pseudonym::of_hash(&msg.to_did_hash),
                         crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                        endpoint_url,
+                        escape_controls(endpoint_url),
                         e,
                         msg.retry_count
                     );
@@ -1583,7 +1597,10 @@ impl ForwardingProcessor {
                     if use_websocket {
                         let mut pool = self.ws_pool.lock().await;
                         if pool.remove(endpoint_url).is_some() {
-                            debug!("Removed failed WebSocket connection for {}", endpoint_url);
+                            debug!(
+                                "Removed failed WebSocket connection for {}",
+                                escape_controls(endpoint_url)
+                            );
                         }
                     }
 
@@ -1639,7 +1656,7 @@ impl ForwardingProcessor {
         state.retry_after_ms = unix_timestamp_millis() + backoff.as_millis();
         debug!(
             "Endpoint {} backing off {}ms (failures: {})",
-            endpoint_url,
+            escape_controls(endpoint_url),
             backoff.as_millis(),
             state.consecutive_failures
         );
@@ -1708,7 +1725,7 @@ impl ForwardingProcessor {
                 "FORWARD_ABANDONED: to={} from={} endpoint={} retries={}",
                 crate::log_pseudonym::of_hash(&msg.to_did_hash),
                 crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                endpoint_url,
+                escape_controls(endpoint_url),
                 msg.retry_count
             );
             self.observe(
@@ -1791,6 +1808,7 @@ impl ForwardingProcessor {
         from: &str,
         now: u64,
     ) -> serde_json::Value {
+        let endpoint_url = escape_controls(endpoint_url);
         let destination = Self::destination_label(msg);
         let mut comment = format!(
             "Message forwarding to {} failed after {} retries. Destination endpoint: {}",
@@ -1818,6 +1836,7 @@ impl ForwardingProcessor {
         from: &str,
         now: u64,
     ) -> serde_json::Value {
+        let endpoint_url = escape_controls(endpoint_url);
         let destination = Self::destination_label(msg);
         let problem_body = serde_json::json!({
             "code": "e.p.me.res.forwarding.refused",
@@ -1839,6 +1858,7 @@ impl ForwardingProcessor {
         from: &str,
         now: u64,
     ) -> serde_json::Value {
+        let endpoint_url = escape_controls(endpoint_url);
         let destination = Self::destination_label(msg);
         let problem_body = serde_json::json!({
             "code": "e.p.me.res.forwarding.endpoint-not-permitted",
@@ -1903,7 +1923,7 @@ impl ForwardingProcessor {
                 "FORWARD_PROBLEM_REPORT_UNSENT: the abandoned forward to {} (endpoint {}) has no \
                  sender with an account on this mediator to report to",
                 crate::log_pseudonym::of_hash(&msg.to_did_hash),
-                endpoint_url
+                escape_controls(endpoint_url)
             );
             return;
         }
@@ -1914,7 +1934,7 @@ impl ForwardingProcessor {
                  abandoned forward to {} (sender {}, endpoint {}) cannot be reported to its sender",
                 crate::log_pseudonym::of_hash(&msg.to_did_hash),
                 crate::log_pseudonym::of_hash(&msg.from_did_hash),
-                endpoint_url
+                escape_controls(endpoint_url)
             );
             return;
         };
@@ -1943,7 +1963,7 @@ impl ForwardingProcessor {
                      sender {} (abandoned forward to {}, endpoint {}): {}",
                     crate::log_pseudonym::of_hash(&msg.from_did_hash),
                     crate::log_pseudonym::of_hash(&msg.to_did_hash),
-                    endpoint_url,
+                    escape_controls(endpoint_url),
                     crate::log_pseudonym::redact_did_in(&e, &msg.from_did)
                 );
                 return;
@@ -2040,7 +2060,7 @@ impl ForwardingProcessor {
                         // endpoint is not suppressed.
                         debug!(
                             "Relay frame to {} was over the peer's frame budget; sending it over REST",
-                            endpoint_url
+                            escape_controls(endpoint_url)
                         );
                     } else {
                         let until = Instant::now() + WS_SUPPRESSION_WINDOW;
@@ -2049,14 +2069,15 @@ impl ForwardingProcessor {
                             warn!(
                                 "WebSocket delivery to {} failed ({}). Falling back to REST and \
                                  suppressing WebSocket for {}s.",
-                                endpoint_url,
+                                escape_controls(endpoint_url),
                                 ws_err,
                                 WS_SUPPRESSION_WINDOW.as_secs()
                             );
                         } else {
                             debug!(
                                 "WebSocket delivery failed for {}, falling back to REST: {}",
-                                endpoint_url, ws_err
+                                escape_controls(endpoint_url),
+                                ws_err
                             );
                         }
                     }
@@ -2113,9 +2134,10 @@ impl ForwardingProcessor {
         // Every vet error is final: a refusal by address class or scheme, or a
         // URL that does not parse. Retrying would only spend the retry budget
         // and the backoff on an answer that cannot change.
-        self.http_pool.policy.vet(&inbound_url).map_err(|e| {
+        vet_endpoint(&self.http_pool.policy, &inbound_url).map_err(|e| {
             RelayFailure::NotPermitted(format!(
-                "Refusing to forward to {inbound_url}: blocked by egress policy: {e}"
+                "Refusing to forward to {}: blocked by egress policy: {e}",
+                escape_controls(&inbound_url)
             ))
         })?;
 
@@ -2139,7 +2161,10 @@ impl ForwardingProcessor {
             .send()
             .await
             .map_err(|e| {
-                RelayFailure::Retryable(format!("Connection error to {inbound_url}: {e}"))
+                RelayFailure::Retryable(format!(
+                    "Connection error to {}: {e}",
+                    escape_controls(&inbound_url)
+                ))
             })?;
 
         let status = response.status();
@@ -2147,11 +2172,14 @@ impl ForwardingProcessor {
             Ok(())
         } else {
             // Bounded and escaped: the peer is untrusted (#140).
-            let body = super::peer_text::bounded_body(response).await;
+            let body = bounded_body(response).await;
             Err(RelayFailure::from_status(
                 status.as_u16(),
                 &body,
-                format!("Remote mediator {inbound_url} returned HTTP {status}: {body}"),
+                format!(
+                    "Remote mediator {} returned HTTP {status}: {body}",
+                    escape_controls(&inbound_url)
+                ),
             ))
         }
     }
@@ -2188,8 +2216,11 @@ impl ForwardingProcessor {
         // public, globally-routable wss target before dialing — same guarantee
         // the REST path gets, so the WebSocket transport cannot be used to reach
         // a metadata/RFC1918/loopback/link-local literal or a plaintext ws host.
-        let vetted = self.http_pool.policy.vet(&ws_url).map_err(|e| {
-            format!("Refusing to relay via WebSocket to {ws_url}: blocked by egress policy: {e}")
+        let vetted = vet_endpoint(&self.http_pool.policy, &ws_url).map_err(|e| {
+            format!(
+                "Refusing to relay via WebSocket to {}: blocked by egress policy: {e}",
+                escape_controls(&ws_url)
+            )
         })?;
 
         let frame = msg.message.clone();
@@ -2309,7 +2340,10 @@ where
             Ok(()) => {
                 ws.last_used = Instant::now();
                 pool.lock().await.insert(endpoint_url.to_string(), ws);
-                debug!("Relayed via pooled WebSocket to {} (acked)", endpoint_url);
+                debug!(
+                    "Relayed via pooled WebSocket to {} (acked)",
+                    escape_controls(endpoint_url)
+                );
                 return Ok(());
             }
             Err(AckFailure::Rejected(reason)) => {
@@ -2327,7 +2361,8 @@ where
                 }
                 warn!(
                     "Pooled WebSocket relay to {} failed: {}. Reconnecting...",
-                    endpoint_url, e
+                    escape_controls(endpoint_url),
+                    e
                 );
             }
         }
@@ -2344,7 +2379,8 @@ where
     .await
     .map_err(|_| {
         format!(
-            "WebSocket connect to {ws_url} did not complete within the {} ms allowed",
+            "WebSocket connect to {} did not complete within the {} ms allowed",
+            escape_controls(ws_url),
             connect_deadline
                 .saturating_duration_since(connect_started)
                 .as_millis()
@@ -2364,14 +2400,18 @@ where
         .to_string();
     if negotiated != RELAY_ACK_SUBPROTOCOL {
         let reason = format!(
-            "peer at {ws_url} did not negotiate the `{RELAY_ACK_SUBPROTOCOL}` subprotocol \
-             (got {negotiated:?}); relaying over REST instead"
+            "peer at {} did not negotiate the `{RELAY_ACK_SUBPROTOCOL}` subprotocol \
+             (got {negotiated:?}); relaying over REST instead",
+            escape_controls(ws_url)
         );
         discard_socket(stream, endpoint_url, &reason, limits.close);
         return Err(reason);
     }
 
-    info!("WebSocket connected to {} (relay-ack, pool)", endpoint_url);
+    info!(
+        "WebSocket connected to {} (relay-ack, pool)",
+        escape_controls(endpoint_url)
+    );
 
     // A transport failure means the socket is not worth keeping; a rejection
     // is about the message and leaves the connection usable.
@@ -2426,9 +2466,12 @@ where
     F: std::future::Future<Output = Result<Vec<std::net::SocketAddr>, String>>,
 {
     let request = || {
-        let mut request = ws_url
-            .into_client_request()
-            .map_err(|e| format!("WebSocket request for {ws_url} is not valid: {e}"))?;
+        let mut request = ws_url.into_client_request().map_err(|e| {
+            format!(
+                "WebSocket request for {} is not valid: {e}",
+                escape_controls(ws_url)
+            )
+        })?;
         request.headers_mut().insert(
             tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
             tungstenite::http::HeaderValue::from_static(RELAY_ACK_SUBPROTOCOL),
@@ -2473,10 +2516,14 @@ where
                 last_error = Some(format!("{addr}: no answer within {} ms", share.as_millis()))
             }
         }
-        debug!("WebSocket connect to {ws_url} via {addr} failed; trying the next address");
+        debug!(
+            "WebSocket connect to {} via {addr} failed; trying the next address",
+            escape_controls(ws_url)
+        );
     }
     Err(format!(
-        "WebSocket connect to {ws_url} failed: {}",
+        "WebSocket connect to {} failed: {}",
+        escape_controls(ws_url),
         last_error.unwrap_or_else(|| "no addresses".into())
     ))
 }
@@ -2575,7 +2622,7 @@ async fn send_and_await_ack(
                         "peer refused the relayed message: {} (code {})",
                         ack.reason
                             .as_deref()
-                            .map(super::peer_text::sanitize)
+                            .map(sanitize)
                             .unwrap_or_else(|| "no reason given".into()),
                         ack.code
                             .map(|c| c.to_string())
@@ -2608,7 +2655,10 @@ async fn send_and_await_ack(
 /// Drop a relay socket that is no longer usable, after a bounded close
 /// handshake on a task of its own so the caller never waits on the peer.
 fn discard_socket(mut stream: RelaySocket, endpoint_url: &str, reason: &str, close: Duration) {
-    info!("Discarding WebSocket relay connection to {endpoint_url}: {reason}");
+    info!(
+        "Discarding WebSocket relay connection to {}: {reason}",
+        escape_controls(endpoint_url)
+    );
     tokio::spawn(async move {
         let _ = tokio::time::timeout(close, stream.close(None)).await;
     });
@@ -2888,6 +2938,40 @@ mod tests {
         );
         assert_eq!(report["from"], "did:example:mediator");
         assert_eq!(report["to"], serde_json::json!(["did:example:sender"]));
+    }
+
+    /// No report repeats control or bidirectional characters from the
+    /// address, whatever is in the queue; any other address is given as it is.
+    #[test]
+    fn reports_name_the_endpoint_with_control_characters_escaped() {
+        let reports = |url: &str| {
+            let entry = abandoned_entry();
+            let from = "did:example:mediator";
+            [
+                ForwardingProcessor::build_problem_report(&entry, url, false, from, 0),
+                ForwardingProcessor::build_problem_report(&entry, url, true, from, 0),
+                ForwardingProcessor::build_refusal_report(&entry, url, 403, from, 0),
+                ForwardingProcessor::build_not_permitted_report(&entry, url, from, 0),
+            ]
+        };
+        let endpoint_arg = |report: &serde_json::Value| {
+            let args = report["body"]["args"].as_array().expect("args");
+            args.last().and_then(|a| a.as_str()).unwrap().to_string()
+        };
+
+        let raw = "https://peer.example.com/\nnext line\u{202e}";
+        let shown = "https://peer.example.com/\\nnext line\\u{202e}";
+        for report in reports(raw) {
+            assert_eq!(endpoint_arg(&report), shown);
+            let comment = report["body"]["comment"].as_str().unwrap();
+            assert!(comment.contains(shown), "{comment:?}");
+            assert!(!comment.contains(raw), "{comment:?}");
+        }
+
+        let ordinary = "https://b\u{fc}cher.example:8443/v1/?a=b%0A&c=\\d";
+        for report in reports(ordinary) {
+            assert_eq!(endpoint_arg(&report), ordinary);
+        }
     }
 
     // --- Scheduler tests ---

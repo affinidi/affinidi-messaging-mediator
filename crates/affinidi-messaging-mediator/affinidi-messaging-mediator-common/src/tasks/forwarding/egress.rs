@@ -110,12 +110,31 @@ pub fn forwarding_egress_policy(allowed_cidrs: &[Cidr]) -> EgressPolicy {
 /// without any I/O: scheme, userinfo, literal address class and special-use
 /// names.
 ///
+/// An address holding a control or bidirectional formatting character is
+/// refused too. URL parsing drops or encodes those silently, so the policy
+/// would vet a different address from the one that is queued, used as the
+/// endpoint's key and shown.
+///
 /// # Errors
 ///
 /// The policy's refusal, or [`EgressError::InvalidUrl`] for a URL that does
-/// not parse.
+/// not parse or holds such a character.
 pub fn vet_forward_endpoint(policy: &EgressPolicy, url: &str) -> Result<(), EgressError> {
-    policy.vet(url).map(|_| ())
+    vet_endpoint(policy, url).map(|_| ())
+}
+
+/// [`vet_forward_endpoint`], returning the vetted URL for the processor to
+/// send to.
+pub(crate) fn vet_endpoint(
+    policy: &EgressPolicy,
+    url: &str,
+) -> Result<affinidi_net_guard::VettedUrl, EgressError> {
+    if url.chars().any(super::peer_text::alters_display) {
+        return Err(EgressError::InvalidUrl(
+            "contains a control or bidirectional formatting character".into(),
+        ));
+    }
+    policy.vet(url)
 }
 
 /// Parse a comma-separated CIDR list, as `egress_allowed_cidrs` is written in
@@ -285,6 +304,31 @@ mod tests {
         assert!(err.contains("nonsense"), "{err}");
         assert!(parse_egress_allowed_cidrs("10.0.0.0/33").is_err());
         assert!(parse_egress_allowed_cidrs(" , ").unwrap().is_empty());
+    }
+
+    /// URL parsing drops tabs and line breaks silently, so the address as
+    /// written would not be the one that was vetted.
+    #[test]
+    fn an_address_with_control_or_bidi_characters_is_refused() {
+        for url in [
+            "https://peer.example.com/\ninbound",
+            "https://peer.example.com\r\n",
+            "https://peer.example.com/in\tbound",
+            "https://peer.example.com/\u{1b}[31m",
+            "https://peer.example.com/\u{85}x",
+            "https://peer.example.com/\u{202e}x",
+            "wss://peer.example.com/\u{2066}x",
+            "https://peer.example.com/\u{2028}x",
+        ] {
+            assert!(!vet("", url), "{url:?}");
+        }
+        for url in [
+            "https://peer.example.com",
+            "https://peer.example.com:8443/mediator/v1/?a=b%0A&c=d",
+            "https://b\u{fc}cher.example/m\u{e9}diateur",
+        ] {
+            assert!(vet("", url), "{url}");
+        }
     }
 
     /// Loopback and plaintext are admitted in `test-clock` builds only.
