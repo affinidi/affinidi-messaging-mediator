@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use affinidi_messaging_didcomm::Message;
 use affinidi_messaging_mediator_common::store::MediatorStoreExt;
+use affinidi_messaging_sdk::messages::{FetchDeletePolicy, fetch::FetchOptions};
 use affinidi_messaging_test_mediator::{
     MediatorACLSet, RelayMode, TestEnvironment, TestMediator, TestUser, acl,
 };
@@ -297,6 +298,185 @@ async fn cross_mediator_forward_delivers_over_memory_backend() {
 
     env_a.shutdown().await.expect("shutdown mediator A");
     env_b.shutdown().await.expect("shutdown mediator B");
+}
+
+/// Two mediators for a full queue: A, which forwards with `retries`, and B,
+/// whose users may have one message waiting from each sender. With them Bob
+/// on B, who is offline, and Alice and Carol on A.
+struct FullQueue {
+    env_a: TestEnvironment,
+    env_b: TestEnvironment,
+    alice: TestUser,
+    carol: TestUser,
+    bob: TestUser,
+}
+
+impl FullQueue {
+    async fn spawn(max_retries: u32, initial_backoff: Duration, max_backoff: Duration) -> Self {
+        Self::spawn_with(max_retries, initial_backoff, max_backoff, false).await
+    }
+
+    /// `websocket` for A to relay over the socket from the first message.
+    async fn spawn_with(
+        max_retries: u32,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+        websocket: bool,
+    ) -> Self {
+        let relay = || {
+            TestMediator::builder()
+                .enable_forwarding(true)
+                .enable_external_forwarding(true)
+                .global_acl_default(acl::allow_all())
+                .enable_inter_mediator_relay(true)
+        };
+        let mut a = relay().forwarding_retry_policy(max_retries, initial_backoff, max_backoff);
+        if websocket {
+            a = a.forwarding_ws_threshold(0);
+        }
+        let env_a = TestEnvironment::new(a.spawn().await.expect("spawn A"))
+            .await
+            .expect("wire A");
+        let b = relay().queue_send_limit_per_peer(1);
+        let env_b = TestEnvironment::new(b.spawn().await.expect("spawn B"))
+            .await
+            .expect("wire B");
+        FullQueue {
+            alice: env_a.add_user("Alice").await.expect("add Alice"),
+            carol: env_a.add_user("Carol").await.expect("add Carol"),
+            bob: env_b.add_user("Bob").await.expect("add Bob"),
+            env_a,
+            env_b,
+        }
+    }
+
+    /// Send `text` to Bob through both mediators.
+    async fn send(&self, sender: &TestUser, text: &str) {
+        send_double_forward(
+            &self.env_a,
+            sender,
+            self.env_a.mediator.did(),
+            &self.bob,
+            self.env_b.mediator.did(),
+            text,
+        )
+        .await;
+    }
+
+    /// The messages in Bob's inbox once `text` is one of them, collected (and
+    /// so deleted) if `collect`.
+    async fn bob_has(&self, text: &str, collect: bool) -> Vec<String> {
+        let options = FetchOptions {
+            delete_policy: if collect {
+                FetchDeletePolicy::Optimistic
+            } else {
+                FetchDeletePolicy::DoNotDelete
+            },
+            ..FetchOptions::default()
+        };
+        let mut inbox = Vec::new();
+        for _ in 0..150 {
+            inbox.clear();
+            let fetched = self
+                .env_b
+                .atm
+                .fetch_messages(&self.bob.profile, &options)
+                .await
+                .expect("Bob fetches");
+            for element in fetched.success {
+                let packed = element.msg.expect("a message");
+                let (message, _) = self.env_b.atm.unpack(&packed).await.expect("unpack");
+                inbox.push(message.body["content"].as_str().unwrap_or("").to_string());
+            }
+            if inbox.iter().any(|t| t == text) {
+                return inbox;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("Bob never got {text:?}; he has {inbox:?}");
+    }
+
+    async fn shutdown(self) {
+        self.env_a.shutdown().await.expect("shutdown mediator A");
+        self.env_b.shutdown().await.expect("shutdown mediator B");
+    }
+}
+
+/// A queue limit at B stops the message it refuses and nothing else that A
+/// forwards there: B is not failing, so A does not back off from it.
+#[tokio::test]
+async fn a_full_queue_at_the_next_hop_does_not_hold_up_another_sender() {
+    init_tracing();
+    for websocket in [false, true] {
+        // One failed attempt would hold everything for B longer than this
+        // test waits.
+        let wait = Duration::from_secs(60);
+        let f = FullQueue::spawn_with(5, wait, 2 * wait, websocket).await;
+
+        f.send(&f.alice, "alice 1").await;
+        f.bob_has("alice 1", false).await;
+        // Refused by B. It is tried before Carol's, which A queues after it.
+        f.send(&f.alice, "alice 2").await;
+        f.send(&f.carol, "carol 1").await;
+
+        let mut inbox = f.bob_has("carol 1", false).await;
+        inbox.sort();
+        assert_eq!(inbox, ["alice 1", "carol 1"], "websocket: {websocket}");
+        f.shutdown().await;
+    }
+}
+
+/// The refused message stays with A and is delivered once Bob has collected.
+#[tokio::test]
+async fn a_message_refused_for_a_full_queue_arrives_once_there_is_room() {
+    init_tracing();
+    let wait = Duration::from_millis(500);
+    let f = FullQueue::spawn(20, wait, wait).await;
+
+    f.send(&f.alice, "alice 1").await;
+    f.bob_has("alice 1", false).await;
+    f.send(&f.alice, "alice 2").await;
+    f.send(&f.carol, "carol 1").await;
+    // Carol's went after it, so Alice's second was refused by now.
+    f.bob_has("carol 1", true).await;
+
+    f.bob_has("alice 2", true).await;
+    f.shutdown().await;
+}
+
+/// With its retries spent the message is dropped, and Alice's own mediator
+/// tells her, and why.
+#[tokio::test]
+async fn the_sender_is_told_when_a_queue_stays_full() {
+    init_tracing();
+    let wait = Duration::from_millis(100);
+    let f = FullQueue::spawn(1, wait, wait).await;
+
+    f.send(&f.alice, "alice 1").await;
+    f.bob_has("alice 1", false).await;
+    f.send(&f.alice, "alice 2").await;
+
+    let mut report = None;
+    for _ in 0..150 {
+        let fetched = f
+            .env_a
+            .atm
+            .fetch_messages(&f.alice.profile, &FetchOptions::default())
+            .await
+            .expect("Alice fetches");
+        if let Some(packed) = fetched.success.into_iter().find_map(|e| e.msg) {
+            report = Some(f.env_a.atm.unpack(&packed).await.expect("unpack").0);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let body = report.expect("Alice is sent a report").body;
+    assert_eq!(body["code"], "e.p.me.res.forwarding.abandoned", "{body}");
+    assert!(
+        body["comment"].as_str().unwrap().contains("queue was full"),
+        "{body}"
+    );
+    f.shutdown().await;
 }
 
 /// Negative counterpart of the above + the end-to-end half of T12: a mediator

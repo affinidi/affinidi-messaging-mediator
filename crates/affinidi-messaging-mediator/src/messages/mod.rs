@@ -30,7 +30,8 @@ pub(crate) fn delivery_refused(
 ) -> MediatorError {
     tracing::warn!(
         session = %session.session_id,
-        reason = %reason,
+        // It can quote an address or a DID out of someone's DID document.
+        reason = %affinidi_messaging_mediator_common::tasks::forwarding::peer_text::escape_controls(reason),
         "delivery refused; the sender is told only that it was refused"
     );
     MediatorError::problem(
@@ -600,6 +601,38 @@ mod delivery_refusal_tests {
             session_id: "test-session".to_string(),
             ..Default::default()
         }
+    }
+
+    /// The logged reason can quote a DID document: it stays on one line.
+    #[test]
+    fn a_refusal_reason_is_logged_on_one_line() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            super::delivery_refused(&session(), None, "relays to (https://peer/\nnext line)");
+        });
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(logs.contains("(https://peer/\\nnext line)"), "{logs}");
     }
 
     /// Every reason a delivery is refused must look the same to the sender.
