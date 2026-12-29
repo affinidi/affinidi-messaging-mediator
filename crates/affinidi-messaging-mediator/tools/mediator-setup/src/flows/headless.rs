@@ -199,6 +199,7 @@ pub(crate) async fn run_headless(args: &Args) -> anyhow::Result<()> {
         // run declares the whole setup.
         preserve_existing_config: sealed,
         allow_identity_change: args.allow_identity_change,
+        rotate_jwt_secret: args.rotate_jwt_secret,
     };
 
     #[cfg(not(feature = "vta"))]
@@ -333,6 +334,7 @@ pub(crate) async fn run_setup_key_phase2(args: &Args, key_path: &Path) -> anyhow
         file_passphrase: None,
         preserve_existing_config: true,
         allow_identity_change: args.allow_identity_change,
+        rotate_jwt_secret: args.rotate_jwt_secret,
     };
     let completed = generate_and_write_with(&config, Some(&session), &options).await?;
 

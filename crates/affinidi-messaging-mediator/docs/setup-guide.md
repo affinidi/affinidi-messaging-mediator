@@ -466,6 +466,13 @@ is a terminal.
   refuses (exit 4) unless `--force-reprovision` is given — whichever
   `--config` path is used. A backend that cannot be read is treated the
   same way.
+- Phase 2 of a sealed handoff (`--bundle`) keeps the JWT signing key, so
+  clients stay signed in, when the bundle exports the `mediator_did` that the
+  existing `mediator.toml` names and `[secrets].backend` stays the same. Add
+  `--rotate-jwt-secret` to replace the key as well, for example when someone
+  else may have read the secret backend. Every other run makes a new key, and
+  every client signs in again: `--setup-key-file` and `sealed-mint` create a
+  new DID, and a `mediator_did` given by reference cannot be compared.
 - A `mediator.toml` being replaced is first copied to
   `mediator.toml.bak.<UTC timestamp>`.
 - Every file is written to a temporary name and renamed into place;
@@ -651,7 +658,8 @@ Before production, give the VTA a separate mediator.
 
 Mode-specific problems are in each mode's *Common gotchas* table above.
 `--force-reprovision` overrides the wizard's refusal to overwrite an existing
-setup. It is destructive: it replaces existing keys.
+setup. It is destructive: it replaces existing keys (the JWT signing key only
+as described under [Re-running](#re-running-backups-and-uninstall)).
 
 | Observed | Diagnosis | Remedy |
 |---|---|---|

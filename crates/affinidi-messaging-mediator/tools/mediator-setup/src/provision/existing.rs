@@ -23,6 +23,8 @@ pub(crate) struct ExistingConfig {
     /// `did://` stripped. `None` when absent, empty or a reference (such as
     /// `aws_parameter_store://`), which a re-provision never rewrites.
     pub mediator_did: Option<String>,
+    /// Its `[secrets].backend`, as written.
+    pub backend: Option<String>,
 }
 
 impl ExistingConfig {
@@ -54,10 +56,16 @@ impl ExistingConfig {
             .and_then(|a| a.strip_prefix("did://"))
             .map(|a| a.trim().to_string())
             .filter(|a| !a.is_empty());
+        let backend = doc
+            .get("secrets")
+            .and_then(|s| s.get("backend"))
+            .and_then(|b| b.as_str())
+            .map(str::to_string);
         Ok(Some(Self {
             path: path.to_path_buf(),
             admin_did,
             mediator_did,
+            backend,
         }))
     }
 
@@ -106,6 +114,12 @@ impl ExistingConfig {
         Ok((config, notes))
     }
 
+    /// Whether this config runs as `mediator_did`. A config that names its
+    /// DID by reference cannot be compared, and counts as another mediator.
+    pub fn is_mediator(&self, mediator_did: &str) -> bool {
+        self.mediator_did.as_deref() == Some(mediator_did)
+    }
+
     /// Refuse a re-provision whose minted identity would replace the DIDs
     /// this config already names, unless `allow_identity_change`. Run
     /// before anything is stored, so a refused run leaves the backend and
@@ -144,6 +158,7 @@ mod tests {
             path: PathBuf::from("/etc/mediator/mediator.toml"),
             admin_did: admin.map(str::to_string),
             mediator_did: Some("did:webvh:QmOld:mediator.example.com".into()),
+            backend: None,
         }
     }
 

@@ -78,6 +78,7 @@ pub(crate) async fn run_tui(args: &Args) -> anyhow::Result<()> {
         // The wizard asks for every setting: its answers are the config.
         preserve_existing_config: false,
         allow_identity_change: false,
+        rotate_jwt_secret: args.rotate_jwt_secret,
     };
     match generate_and_write_with(&app.config, app.vta_session.as_ref(), &options).await {
         Ok(completed) => {
@@ -229,6 +230,7 @@ pub(crate) async fn guard_existing_setup(
             &setup.backend_url,
             &setup.provisioned_keys,
             Some(config_path),
+            false,
         ));
     }
     Ok(())

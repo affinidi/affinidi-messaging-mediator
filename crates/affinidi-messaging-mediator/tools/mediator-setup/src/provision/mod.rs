@@ -14,7 +14,9 @@ pub(crate) mod summary;
 
 use crate::app;
 use crate::provision::artefacts::{publish_minted, write_config_artefacts};
-use crate::provision::backend::{open_guarded_backend, provision_secret_backend};
+use crate::provision::backend::{
+    open_guarded_backend, provision_secret_backend, stored_jwt_secret,
+};
 use crate::provision::mint::mint_artefacts;
 use crate::provision::summary::print_completion_summary;
 use crate::{exit, generators, secret_backend, vta};
@@ -85,6 +87,10 @@ pub(crate) struct GenerateOptions {
     /// DID (`--allow-identity-change`). Without it such a run is refused
     /// before anything is stored.
     pub allow_identity_change: bool,
+    /// Re-provision mode only: replace the JWT signing key the backend
+    /// already holds (`--rotate-jwt-secret`). Without it the same mediator
+    /// keeps its key, so the sessions it issued stay valid.
+    pub rotate_jwt_secret: bool,
 }
 
 impl GenerateOptions {
@@ -98,6 +104,7 @@ impl GenerateOptions {
             file_passphrase: None,
             preserve_existing_config: false,
             allow_identity_change: false,
+            rotate_jwt_secret: false,
         }
     }
 }
@@ -166,6 +173,12 @@ pub(crate) async fn generate_and_write_with(
     options: &GenerateOptions,
 ) -> anyhow::Result<Completed> {
     config.check_key_suites()?;
+    if options.rotate_jwt_secret && config.jwt_mode == crate::consts::JWT_MODE_PROVIDE {
+        anyhow::bail!(
+            "--rotate-jwt-secret cannot replace the JWT signing key with jwt_mode = \"provide\": \
+             you store that key yourself. Write a new one to the secret backend instead."
+        );
+    }
     // Read an existing config first: an unparseable one stops the run
     // before anything is minted or stored.
     let existing = if options.preserve_existing_config {
@@ -192,7 +205,7 @@ pub(crate) async fn generate_and_write_with(
         None => config,
     };
     let store = open_guarded_backend(config, vta_session, options).await?;
-    let artefacts = mint_artefacts(config, vta_session).await?;
+    let mut artefacts = mint_artefacts(config, vta_session).await?;
     // Before anything is stored: a re-provision that would answer as a
     // different mediator, or hand it a different admin, stops here.
     if let Some(existing) = &existing {
@@ -201,6 +214,28 @@ pub(crate) async fn generate_and_write_with(
             artefacts.admin_did.as_deref(),
             options.allow_identity_change,
         )?;
+        // The same mediator with fresh keys: its clients hold JWTs signed by
+        // the key in the backend, so keep that one. A new identity gets a new
+        // key: a JWT of the old one must not outlive it. A run into another
+        // backend gets one too: a key that is there already is not the one this
+        // mediator signed with, and may be another mediator's.
+        if artefacts.jwt_secret.is_some()
+            && !options.rotate_jwt_secret
+            && existing.is_mediator(&artefacts.mediator_did)
+        {
+            if existing.backend.as_deref()
+                != Some(crate::config_writer::runtime_backend_url(config).as_str())
+            {
+                out!(
+                    "  {} names another secret backend: a new JWT signing key is made, and \
+                     every client signs in again.",
+                    existing.path.display()
+                );
+            } else if let Some(stored) = stored_jwt_secret(&store).await? {
+                out!("  Keeping the JWT signing key: issued sessions stay valid.");
+                artefacts.jwt_secret = Some(stored);
+            }
+        }
     }
     provision_secret_backend(&store, config, &artefacts, vta_session).await?;
     write_config_artefacts(
@@ -791,6 +826,25 @@ mod generate_and_write_tests {
         assert!(unified_text.contains(affinidi_messaging_mediator_common::ADMIN_CREDENTIAL));
     }
 
+    /// The operator holds that key: a run that cannot rotate it says so rather
+    /// than leave them believing it did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn rotating_a_jwt_secret_the_operator_provides_is_refused() {
+        let cwd = CwdGuard::new();
+        let mut config = did_peer_config(cwd.dir());
+        config.jwt_mode = JWT_MODE_PROVIDE.into();
+        let options = GenerateOptions {
+            rotate_jwt_secret: true,
+            ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+        };
+        let Err(e) = generate_and_write_with(&config, None, &options).await else {
+            panic!("not refused");
+        };
+        assert!(e.to_string().contains("--rotate-jwt-secret"), "{e}");
+        assert!(!cwd.dir().join("unified-secrets.json").exists());
+    }
+
     #[cfg(feature = "vta")]
     fn admin_only_session() -> vta::VtaSession {
         vta::VtaSession::admin_only(
@@ -1079,6 +1133,157 @@ did_privacy_mode = "off"
         // No new admin was minted, and the recipe's default path untouched.
         assert!(!live.parent().unwrap().join("admin-monitor.json").exists());
         assert!(!dir.join("conf").join("mediator.toml").exists());
+    }
+
+    /// A sealed handoff that re-exports the identity `did` with fresh keys.
+    #[cfg(feature = "vta")]
+    fn exported_session(did: &str) -> vta::VtaSession {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vta_sdk::context_provision::{ContextProvisionBundle, ProvisionedDid};
+        use vta_sdk::did_secrets::SecretEntry;
+        use vta_sdk::keys::KeyType;
+
+        let entry = |fragment: &str, key_type, key: Secret| SecretEntry {
+            key_id: format!("{did}#{fragment}"),
+            key_type,
+            private_key_multibase: key.get_private_keymultibase().unwrap(),
+        };
+        let vta_did = "did:webvh:vta.example.com";
+        vta::VtaSession::context_export(
+            "mediator".into(),
+            ContextProvisionBundle {
+                context_id: "mediator".into(),
+                context_name: "Mediator".into(),
+                vta_url: None,
+                vta_did: Some(vta_did.into()),
+                credential: vta_sdk::credentials::CredentialBundle::new(
+                    "did:key:z6MkVtaCredential",
+                    "zVtaCredentialPrivate",
+                    vta_did,
+                ),
+                admin_did: "did:key:z6MkVtaCredential".into(),
+                did: Some(ProvisionedDid {
+                    id: did.into(),
+                    did_document: None,
+                    log_entry: None,
+                    secrets: vec![
+                        entry(
+                            "key-0",
+                            KeyType::Ed25519,
+                            Secret::generate_ed25519(None, None),
+                        ),
+                        entry(
+                            "key-1",
+                            KeyType::X25519,
+                            Secret::generate_x25519(None, None).unwrap(),
+                        ),
+                    ],
+                }),
+            },
+        )
+    }
+
+    /// Re-provisioning the same mediator keeps the JWT key, so its clients stay
+    /// signed in; `--rotate-jwt-secret`, a changed identity and a stored value
+    /// that is no key each get a new one.
+    #[cfg(feature = "vta")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn a_reprovision_of_the_same_mediator_keeps_its_jwt_secret() {
+        let cwd = CwdGuard::new();
+        let mut config = did_peer_config(cwd.dir());
+        config.use_vta = true;
+        config.vta_mode = Some(VtaMode::SealedExport);
+        config.did_method = Some(DidMethod::Vta);
+        config.admin_did_mode = Some(AdminMode::Skip);
+        let backend = config_writer::build_backend_url(&config);
+        let did = "did:webvh:QmScid:mediator.example.com";
+
+        let run = async |did: &str, rotate_jwt_secret, allow_identity_change| {
+            let options = GenerateOptions {
+                force_reprovision: true,
+                preserve_existing_config: true,
+                rotate_jwt_secret,
+                allow_identity_change,
+                ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+            };
+            generate_and_write_with(&config, Some(&exported_session(did)), &options)
+                .await
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let store = secret_backend::open_secret_backend(&backend, None).unwrap();
+            store.load_jwt_secret().await.unwrap().unwrap()
+        };
+
+        let first = run(did, false, false).await;
+        assert!(run(did, false, false).await == first, "kept");
+        let rotated = run(did, true, false).await;
+        assert_ne!(rotated, first, "--rotate-jwt-secret");
+        let other = run("did:webvh:QmOther:mediator.example.com", false, true).await;
+        assert_ne!(other, rotated, "another identity");
+
+        let store = secret_backend::open_secret_backend(&backend, None).unwrap();
+        store.store_jwt_secret(b"not a key").await.unwrap();
+        let repaired = run("did:webvh:QmOther:mediator.example.com", false, false).await;
+        assert!(ring::signature::Ed25519KeyPair::from_pkcs8(&repaired).is_ok());
+
+        // The key published in this repository, which the mediator refuses.
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../docker/test/conf/secrets.json");
+        let Ok(sample) = std::fs::read_to_string(sample) else {
+            eprintln!("skipping: docker/test/conf not present (not a workspace checkout)");
+            return;
+        };
+        use base64::Engine as _;
+        let sample: serde_json::Value = serde_json::from_str(&sample).unwrap();
+        let entry = sample["entries"]["mediator_jwt_secret"].as_str().unwrap();
+        let envelope = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(entry.trim_end_matches('='))
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
+        let sample: Vec<u8> = serde_json::from_value(envelope["data"].clone()).unwrap();
+        store.store_jwt_secret(&sample).await.unwrap();
+        let replaced = run("did:webvh:QmOther:mediator.example.com", false, false).await;
+        assert!(replaced != sample, "a published key is replaced");
+    }
+
+    /// A key that another backend already holds is not the one this mediator's
+    /// clients have tokens from.
+    #[cfg(feature = "vta")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn a_reprovision_into_another_backend_does_not_adopt_its_jwt_secret() {
+        let cwd = CwdGuard::new();
+        let mut config = did_peer_config(cwd.dir());
+        config.use_vta = true;
+        config.vta_mode = Some(VtaMode::SealedExport);
+        config.did_method = Some(DidMethod::Vta);
+        config.admin_did_mode = Some(AdminMode::Skip);
+        let session = exported_session("did:webvh:QmScid:mediator.example.com");
+        let options = GenerateOptions {
+            force_reprovision: true,
+            preserve_existing_config: true,
+            ..GenerateOptions::for_tests(false, secret_backend::ProvisionProbe::ReadWrite)
+        };
+        generate_and_write_with(&config, Some(&session), &options)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+
+        config.secret_file_path = cwd.dir().join("other.json").display().to_string();
+        let backend = config_writer::build_backend_url(&config);
+        let store = secret_backend::open_secret_backend(&backend, None).unwrap();
+        let foreign = generators::jwt::generate_jwt_secret().unwrap();
+        store.store_jwt_secret(&foreign).await.unwrap();
+        generate_and_write_with(&config, Some(&session), &options)
+            .await
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let store = secret_backend::open_secret_backend(&backend, None).unwrap();
+        assert_ne!(store.load_jwt_secret().await.unwrap().unwrap(), foreign);
     }
 
     /// Without an existing file, the same run writes a full config.
