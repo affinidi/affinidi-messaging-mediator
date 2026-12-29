@@ -234,7 +234,8 @@ pub struct Args {
     /// Allow the wizard to write into a secret backend that already holds
     /// a provisioned mediator. Without this flag the wizard refuses —
     /// rotating live secrets can lock the mediator out of the VTA, and
-    /// previously-issued JWTs would stop verifying.
+    /// previously-issued JWTs stop verifying unless the run keeps the JWT
+    /// signing key (see `--rotate-jwt-secret`).
     #[arg(long)]
     pub force_reprovision: bool,
 
@@ -245,6 +246,14 @@ pub struct Args {
     /// re-keys the same mediator and keeps the operator's admin.
     #[arg(long)]
     pub allow_identity_change: bool,
+
+    /// Generate a new JWT signing key where the run would keep the one there
+    /// is: phase 2 of a sealed handoff (`--bundle`) that exports the DID the
+    /// existing `mediator.toml` names, into the same secret backend. Every
+    /// other run makes a new key anyway. Use it when the secret backend may
+    /// have been read by someone else; every client then signs in again.
+    #[arg(long)]
+    pub rotate_jwt_secret: bool,
 
     /// Print the generated admin private key at the end of the run. Only
     /// honoured when stdout is a terminal; the key is always stored in the

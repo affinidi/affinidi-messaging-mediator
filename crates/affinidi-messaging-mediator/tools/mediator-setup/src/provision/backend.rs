@@ -61,7 +61,12 @@ pub(crate) async fn open_guarded_backend(
             });
         }
         if !found.is_empty() {
-            return Err(reprovision::refusal(&backend_url, &found, None));
+            return Err(reprovision::refusal(
+                &backend_url,
+                &found,
+                None,
+                options.preserve_existing_config,
+            ));
         }
     }
     Ok(store)
@@ -108,6 +113,34 @@ pub(crate) fn validate_operating_secrets(
         }
     }
     Ok(())
+}
+
+/// The JWT signing key the backend already holds. `None` when there is none, or
+/// when what is there is not a key the mediator could start with: the run then
+/// repairs it with a new one. A backend that cannot be read is an error.
+pub(crate) async fn stored_jwt_secret(
+    store: &affinidi_messaging_mediator_common::MediatorSecrets,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    use affinidi_messaging_mediator_common::secrets::SecretStoreError as E;
+    use affinidi_messaging_mediator_config::validate::check_not_sample_jwt_key;
+    use ring::signature::KeyPair;
+    let unusable = match store.load_jwt_secret().await {
+        Ok(None) => return Ok(None),
+        Ok(Some(key)) => match ring::signature::Ed25519KeyPair::from_pkcs8(&key) {
+            Ok(pair) => match check_not_sample_jwt_key(pair.public_key().as_ref()) {
+                Ok(()) => return Ok(Some(key)),
+                Err(why) => why,
+            },
+            Err(_) => "it is not an Ed25519 PKCS8 key".to_string(),
+        },
+        Err(
+            e
+            @ (E::InvalidShape { .. } | E::EnvelopeDecode { .. } | E::EnvelopeKindMismatch { .. }),
+        ) => e.to_string(),
+        Err(e) => return Err(anyhow::anyhow!("Failed to read the stored JWT secret: {e}")),
+    };
+    out!("  The stored JWT signing key is unusable and is replaced: {unusable}");
+    Ok(None)
 }
 
 /// Phase 3 — push every well-known entry the mediator runtime expects at

@@ -79,7 +79,10 @@ trust-tasks-rs = { version = "0.48.0", default-features = false }
 # review-by date, in scripts/version-duplicates-allow.txt. No SDK type crosses
 # the vta-sdk API here. Move vta-sdk to the release on SDK 0.61 and drop those
 # entries. scripts/check-workspace-duplicates.sh fails if it drifts further.
-vta-sdk = "0.122"
+#
+# `default-features = false`: the default is every Trust Tasks family; the
+# features each crate names already pull in the ones they need.
+vta-sdk = { version = "0.122", default-features = false }
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────
 aws-config = "1.13"

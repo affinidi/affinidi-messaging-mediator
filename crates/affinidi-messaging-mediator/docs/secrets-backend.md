@@ -462,7 +462,8 @@ mediator won't start without it.
 ```
 
 The bytes are what `ring::signature::Ed25519KeyPair::generate_pkcs8()`
-produces. The wizard generates it in `jwt_mode = "generate"`. With
+produces. The wizard generates it in `jwt_mode = "generate"`; re-provisioning
+the same mediator keeps it, unless `--rotate-jwt-secret` is given. With
 `jwt_mode = "provide"`, write this entry yourself before the first start.
 
 ### `mediator_operating_secrets` (kind `operating-secrets`)

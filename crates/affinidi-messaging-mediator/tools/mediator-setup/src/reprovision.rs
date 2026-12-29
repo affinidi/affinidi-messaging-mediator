@@ -87,8 +87,14 @@ pub async fn inspect_existing(config_path: &Path) -> anyhow::Result<Option<Exist
 }
 
 /// The "refusing to overwrite" error (exit code 4), listing what the
-/// backend holds and how to proceed.
-pub fn refusal(backend_url: &str, keys: &[&str], config_path: Option<&Path>) -> anyhow::Error {
+/// backend holds and how to proceed. `reprovision` is a run that updates an
+/// existing `mediator.toml`: only that can keep the JWT key.
+pub fn refusal(
+    backend_url: &str,
+    keys: &[&str],
+    config_path: Option<&Path>,
+    reprovision: bool,
+) -> anyhow::Error {
     let mut msg = format!(
         "Refusing to overwrite an existing mediator setup{}.\nBackend {} already holds:\n",
         config_path
@@ -101,8 +107,16 @@ pub fn refusal(backend_url: &str, keys: &[&str], config_path: Option<&Path>) -> 
     }
     msg.push_str(
         "Writing a new setup would rotate these: issued JWTs stop verifying, an active VTA \
-         session breaks, and every client must re-authenticate.\n\
-         To proceed anyway:    re-run with --force-reprovision\n\
+         session breaks, and every client must re-authenticate.\n",
+    );
+    if reprovision {
+        msg.push_str(
+            "The JWT key alone is kept when --bundle exports the DID this mediator already \
+             has, unless --rotate-jwt-secret is given.\n",
+        );
+    }
+    msg.push_str(
+        "To proceed anyway:    re-run with --force-reprovision\n\
          To tear down cleanly: mediator-setup --uninstall --config <mediator.toml>",
     );
     crate::exit::error(crate::exit::REFUSED_EXISTING, msg)
@@ -341,9 +355,12 @@ backend = "keyring://test-mediator"
 
     #[test]
     fn refusal_carries_its_exit_code_and_lists_keys() {
-        let e = refusal("keyring://x", &["mediator_jwt_secret"], None);
+        let e = refusal("keyring://x", &["mediator_jwt_secret"], None, false);
         assert_eq!(crate::exit::code_of(&e), crate::exit::REFUSED_EXISTING);
         assert!(e.to_string().contains("mediator_jwt_secret"));
+        assert!(!e.to_string().contains("--rotate-jwt-secret"));
+        let e = refusal("keyring://x", &["mediator_jwt_secret"], None, true);
+        assert!(e.to_string().contains("--rotate-jwt-secret"));
     }
 
     #[test]

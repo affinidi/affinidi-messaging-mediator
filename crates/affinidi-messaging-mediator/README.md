@@ -133,6 +133,8 @@ flag the run does not use.
 | `-c, --config` | file path | `conf/mediator.toml` |
 | `--set` | `section.key=value` (repeatable) | — |
 | `--force-reprovision` | flag | refuse to write into a backend that holds a mediator |
+| `--rotate-jwt-secret` | flag | phase 2 for the same mediator keeps the JWT signing key ([guide](docs/setup-guide.md#re-running-backups-and-uninstall)) |
+| `--allow-identity-change` | flag | refuse a re-provision that changes `mediator_did` or `admin_did` |
 | `--show-admin-key` | flag | the admin key is never printed |
 | `--uninstall` | flag | delete the stored keys and every file the setup wrote |
 | `--add-ml-kem` | flag | add ML-KEM key agreement to a provisioned self-hosted did:webvh ([guide](docs/setup-guide.md#adding-the-keys-to-a-provisioned-mediator)) |
