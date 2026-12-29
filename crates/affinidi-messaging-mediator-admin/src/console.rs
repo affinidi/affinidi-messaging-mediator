@@ -436,13 +436,15 @@ impl MediatorConsole {
         self.request_timeout = timeout;
     }
 
-    /// Send one request for `operation`, bounded by the request timeout.
-    async fn call<T>(
+    /// Send one request for `operation`, bounded by the request timeout. The
+    /// SDK's request futures are large, so the request is boxed: every caller,
+    /// an application's own future too, would hold it inline otherwise.
+    fn call<T>(
         &self,
         operation: &'static str,
         request: impl Future<Output = std::result::Result<T, affinidi_messaging_sdk::errors::ATMError>>,
-    ) -> Result<T> {
-        bounded(operation, self.request_timeout, request).await
+    ) -> impl Future<Output = Result<T>> {
+        bounded(operation, self.request_timeout, Box::pin(request))
     }
 
     /// Whether the mediator serves the operations tasks: statistics, the queue
@@ -1560,17 +1562,21 @@ impl Drop for MediatorConsole {
     }
 }
 
-/// Run a connection, bounded by `after`.
-async fn bounded_connect<T>(
+/// Run a connection, bounded by `after`. Boxed for the same reason as a
+/// request, see [`MediatorConsole::call`].
+fn bounded_connect<T>(
     after: Duration,
     connect: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    match tokio::time::timeout(after, connect).await {
-        Ok(result) => result,
-        Err(_) => Err(ConsoleError::Timeout {
-            operation: "connecting to the mediator",
-            after,
-        }),
+) -> impl Future<Output = Result<T>> {
+    let connect = Box::pin(connect);
+    async move {
+        match tokio::time::timeout(after, connect).await {
+            Ok(result) => result,
+            Err(_) => Err(ConsoleError::Timeout {
+                operation: "connecting to the mediator",
+                after,
+            }),
+        }
     }
 }
 
