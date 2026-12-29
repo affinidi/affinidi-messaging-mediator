@@ -663,10 +663,10 @@ itself:
 
 The mediator recognises its own DID with a fragment or query, and a did:webvh
 together with its did:scid and did:web forms. It does not recognise a name that
-only a DID document connects to it (`alsoKnownAs`), and it cannot compare at a boot
-where its DID is neither in the cache nor in `mediator_did` in `mediator.toml`.
-In these two cases it can still connect to itself, so let the VTA name the
-mediator by the DID in `mediator.toml`.
+only a DID document connects to it (`alsoKnownAs`), nor its did:web form when it is
+configured as did:scid. It cannot compare at a boot where its DID is neither in the
+cache nor in `mediator_did` in `mediator.toml`. In these cases it can still connect
+to itself, so let the VTA name the mediator by the DID in `mediator.toml`.
 
 Before production, give the VTA a separate mediator.
 
