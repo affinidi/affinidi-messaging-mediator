@@ -38,8 +38,8 @@ pub(crate) enum CircularProbe {
     },
     /// Confirmed not circular: none of the VTA's services names us.
     NotCircular,
-    /// The VTA's DID did not resolve, so it may name us.
-    Unresolved,
+    /// The VTA's DID did not resolve, for this reason, so it may name us.
+    Unresolved(String),
     /// Nothing to compare with: neither the cache nor `mediator.toml` names
     /// our DID. Caller should use the default boot path.
     Unknown,
@@ -84,10 +84,7 @@ pub(crate) async fn probe_circular_dependency(
             );
             CircularProbe::NotCircular
         }
-        Err(e) => {
-            debug!("Circular probe: {e}");
-            CircularProbe::Unresolved
-        }
+        Err(e) => CircularProbe::Unresolved(e),
     }
 }
 
@@ -177,13 +174,15 @@ pub(crate) async fn bootstrap_vta(
             let fetched = integration::startup(&cfg, cache).await;
             settle(fetched, routes, &mediator_did, vta_did, cache).await
         }
-        CircularProbe::Unresolved => {
+        CircularProbe::Unresolved(error) => {
             // The SDK resolves the DID again when it dials. If that succeeds,
             // it could lead back here, so no mediator is used for this boot.
             warn!(
                 vta_did = %vta_did,
+                error = %error,
                 "The VTA's DID did not resolve, so its mediators are unknown. Not using \
-                 one for this boot: it could be this mediator."
+                 one for this boot: it could be this mediator. Only REST is left, which \
+                 needs a VTA URL."
             );
             let mut cfg = service_config.clone();
             cfg.context.transport_preference =
