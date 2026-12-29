@@ -26,6 +26,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use affinidi_did_common::Document;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::did_identity::did_hash;
 #[cfg(feature = "tsp")]
@@ -43,6 +44,7 @@ use vta_sdk::did_secrets::DidSecretsBundle;
 
 use crate::SharedData;
 use crate::common::vta_reply_account::{ReplyAccount, ensure_vta_reply_account};
+use crate::common::vta_routes::VtaRoutes;
 
 /// The DIDComm binding's envelope type for a Trust Task
 /// (<https://trusttasks.org/binding/didcomm/0.1>): the body is the document.
@@ -125,22 +127,19 @@ fn failed(e: impl std::fmt::Display) -> LoopbackError {
 /// (`[secrets] vta_loopback_transport`, TSP by default) says which goes first;
 /// the other is the fallback when the first gets no usable answer.
 pub(crate) fn choose_transports(
-    vta_document: &serde_json::Value,
+    vta_document: &Document,
     mediator_did: &str,
     #[cfg_attr(not(feature = "tsp"), allow(unused_variables))] prefers_tsp: bool,
 ) -> Vec<LoopbackTransport> {
-    let caps = vta_sdk::protocol::matching::ServiceCapabilities::from_did_document(vta_document);
-    let through_us = |endpoint: Option<&String>| {
-        endpoint.is_some_and(|e| !mediator_did.is_empty() && e.trim_matches('"') == mediator_did)
-    };
+    let routes = VtaRoutes::from_document(vta_document, mediator_did);
     #[allow(unused_mut)]
     let mut order = Vec::with_capacity(2);
     #[cfg(feature = "didcomm")]
-    if through_us(caps.didcomm.as_ref()) {
+    if routes.didcomm_through_us() {
         order.push(LoopbackTransport::DidComm);
     }
     #[cfg(feature = "tsp")]
-    if through_us(caps.tsp.as_ref()) {
+    if routes.tsp_through_us() {
         if prefers_tsp {
             order.insert(0, LoopbackTransport::Tsp);
         } else {
@@ -1959,18 +1958,20 @@ mod tests {
     }
 
     #[cfg(feature = "didcomm")]
-    fn vta_doc(didcomm: Option<&str>, tsp: Option<&str>) -> Value {
+    fn vta_doc(didcomm: Option<&str>, tsp: Option<&str>) -> Document {
         let mut service = Vec::new();
         if let Some(m) = didcomm {
             service.push(json!({
-                "id": "#didcomm", "type": "DIDCommMessaging",
+                "id": "did:example:vta#didcomm", "type": "DIDCommMessaging",
                 "serviceEndpoint": [{ "uri": m, "accept": ["didcomm/v2"] }],
             }));
         }
         if let Some(m) = tsp {
-            service.push(json!({ "id": "#tsp", "type": "TSPTransport", "serviceEndpoint": m }));
+            service.push(json!({
+                "id": "did:example:vta#tsp", "type": "TSPTransport", "serviceEndpoint": m,
+            }));
         }
-        json!({ "id": "did:example:vta", "service": service })
+        serde_json::from_value(json!({ "id": "did:example:vta", "service": service })).unwrap()
     }
 
     #[cfg(feature = "didcomm")]

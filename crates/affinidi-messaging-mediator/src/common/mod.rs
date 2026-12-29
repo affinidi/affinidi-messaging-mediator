@@ -44,5 +44,7 @@ pub mod storage_timeout;
 pub mod time;
 #[doc(hidden)]
 pub mod vta_reply_account;
+#[cfg(feature = "vta")]
+pub(crate) mod vta_routes;
 #[doc(hidden)]
 pub mod ws_budget;

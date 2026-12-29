@@ -140,33 +140,19 @@ pub async fn run(config_path: &str, dry_run: bool) -> Result<(), Box<dyn std::er
     // vta-sdk 0.6.x split `VtaServiceConfig` into `auth` + `context`.
     //
     // Transport preference is chosen from whether we have a REST URL,
-    // because `PreferRest` unconditionally is a dead end for a VTA that
-    // has no REST endpoint: the SDK maps it to `TransportPlan::RestOnly`
-    // with no DIDComm fallback, so rotation against a DIDComm-only VTA
-    // could not authenticate at all.
+    // because `PreferRest` means REST only: against a VTA that has no REST
+    // endpoint, rotation could not authenticate at all.
     //
-    // The original reason for pinning REST here — that `get_acl` /
-    // `create_acl` needed the synchronous REST API — no longer holds.
-    // Both go through `rpc_tt` -> `dispatch_trust_task`, which is
-    // identical for the REST, DIDComm and TSP transports; REST's bespoke
-    // per-operation routes were removed upstream. The operation is a
-    // Trust Task on every transport, so the wire document is the same.
+    // The ACL calls are Trust Tasks, the same document on every transport,
+    // so the choice is only about reaching the VTA:
     //
-    // - `vta_url` present: keep `PreferRest`. It is known-good for
-    //   existing deployments, and it avoids dialling DIDComm in the
-    //   self-mediated topology, where the VTA's DIDComm mediator is this
-    //   very process — which may not be running when an operator invokes
-    //   `rotate-admin` from the CLI.
-    // - `vta_url` absent: `Auto`. With `mediator_did: None` the SDK
-    //   resolves the VTA's DIDComm mediator from its DID document and
-    //   tries DIDComm with a REST fallback; if the DID document
-    //   advertises no `DIDCommMessaging` service it degrades to
-    //   `RestOnly`, exactly the behaviour this branch had before.
-    //
-    // NOTE: `Auto` cannot select TSP — `decide_transport` has no TSP arm,
-    // and `Transport::Tsp` is only reachable through the explicit
-    // `VtaClient::connect_tsp`. A TSP-only VTA still cannot be rotated
-    // against; that gap has to close in vta-sdk, not here.
+    // - `vta_url` present: `PreferRest`. It is known-good for existing
+    //   deployments, and it avoids dialling a mediator in the self-mediated
+    //   topology, where the VTA's mediator is this very process, which may
+    //   not be running when an operator invokes `rotate-admin` from the CLI.
+    // - `vta_url` absent: `Auto`. With `mediator_did: None` the SDK takes the
+    //   mediators from the VTA's DID document and tries TSP, DIDComm and
+    //   REST, in that order, as far as the document advertises them.
     let transport_preference = transport_preference_for(vta_url.as_deref());
     let svc = VtaServiceConfig {
         auth: vta_sdk::integration::VtaAuthConfig {
@@ -480,8 +466,8 @@ mod tests {
 
     #[test]
     fn a_credential_with_a_rest_url_prefers_rest() {
-        // Known-good for existing deployments, and it avoids dialling
-        // DIDComm in the self-mediated topology where the VTA's mediator
+        // Known-good for existing deployments, and it avoids dialling a
+        // mediator in the self-mediated topology where the VTA's mediator
         // is this very process.
         assert!(matches!(
             transport_preference_for(Some("https://vta.example.com")),
@@ -491,8 +477,8 @@ mod tests {
 
     #[test]
     fn a_credential_without_a_rest_url_uses_auto() {
-        // `PreferRest` here maps to `RestOnly` with no DIDComm fallback,
-        // which cannot authenticate against a DIDComm-only VTA at all.
+        // `PreferRest` means REST only, which cannot authenticate against
+        // a VTA without a REST endpoint at all.
         assert!(matches!(
             transport_preference_for(None),
             TransportPreference::Auto

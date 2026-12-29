@@ -12,7 +12,8 @@
 //! 2. **Circular-bootstrap convergence** — when `vta_bootstrap`
 //!    detected a VTA self-mediation loop and booted from cache without
 //!    contacting the VTA, this task is the path that re-fetches once
-//!    the listener is up (DIDComm to ourselves now resolves cleanly).
+//!    the listener is up, through this mediator's own store
+//!    (`tasks::vta_loopback`) and never by dialling ourselves.
 //!
 //! Behaviour:
 //! - Fire-and-forget: the mediator keeps serving even when refresh
@@ -27,6 +28,7 @@ use crate::common::config::{
     OperatingSecret, is_did_update_key, key_binding, vta_cache::MediatorSecretCache,
 };
 use crate::common::metrics::names;
+use crate::common::vta_routes::VtaRoutes;
 use affinidi_messaging_mediator_common::MediatorSecrets;
 use affinidi_secrets_resolver::{SecretsResolver, ThreadedSecretsResolver, secrets::Secret};
 use std::{
@@ -36,9 +38,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use vta_sdk::integration::{
-    self, FallbackReason, SecretSource, TransportPreference, VtaServiceConfig,
-};
+use vta_sdk::integration::{self, FallbackReason, SecretSource, VtaServiceConfig};
 
 /// Default refresh interval when `cache_ttl == 0` (no-expiry policy).
 /// Picks a sensible cadence so the cache still tracks the latest VTA
@@ -98,8 +98,8 @@ pub struct VtaRefresher {
     pub cache_ttl_secs: u64,
     pub secrets_resolver: Arc<ThreadedSecretsResolver>,
     pub interval: Duration,
-    /// This mediator's own DID. Compared against the VTA's advertised DIDComm
-    /// mediator each tick to detect the self-mediated topology — see
+    /// This mediator's own DID. Compared against the mediators the VTA
+    /// advertises for TSP and DIDComm each tick to detect the self-mediated topology — see
     /// `Self::tick_config`.
     pub mediator_did: String,
     /// With a VTA that advertises both DIDComm and TSP through this mediator,
@@ -159,50 +159,55 @@ impl VtaRefresher {
         self
     }
 
-    /// Pick the transport for one refresh tick.
+    /// Pick the transports for one refresh tick.
     ///
-    /// [`bootstrap_vta`] detects the self-mediated topology at boot, but the
-    /// refresh path used to re-run with `Auto` every time on the assumption that
-    /// "by the time this runs the listener is up, so DIDComm to ourselves
-    /// resolves cleanly". It does connect — and that is the problem. Each tick
-    /// then opens a *client* websocket, authenticated as the mediator's admin
-    /// DID, back into this same mediator. The mediator allows one socket per
-    /// DID, so every such session competes for the admin DID's slot with any
-    /// other session that outlived its owner; the result is an eviction duel
-    /// that saturates the server with connect/close churn.
+    /// The listener is up by now, so TSP or DIDComm to ourselves would connect,
+    /// and that is the problem. Each tick would open a *client* websocket,
+    /// authenticated as the mediator's admin DID, back into this same mediator.
+    /// The mediator allows one socket per DID, so every such session competes
+    /// for the admin DID's slot with any other session that outlived its owner;
+    /// the result is an eviction duel that saturates the server with
+    /// connect/close churn.
     ///
-    /// So: when the VTA routes through us, refresh over REST. Nothing is lost —
-    /// REST is the same authenticated fetch — and the mediator never dials
-    /// itself. Probe failures fall back to the configured preference; a probe
-    /// must never be the reason a refresh doesn't happen.
-    ///
-    /// [`bootstrap_vta`]: crate::common::config::vta_bootstrap::bootstrap_vta
-    async fn tick_config(&self) -> Cow<'_, VtaServiceConfig> {
+    /// So the transports that name us are left out, and the mediator never
+    /// dials itself: what remains is another mediator the VTA names, if any,
+    /// and REST. (A VTA that is a local account here was already asked through
+    /// the store, see [`Self::loopback_tick`].) When the VTA's DID does not
+    /// resolve, only REST is left: the SDK resolves it again when it dials, and
+    /// that could lead back here. The next tick checks again.
+    pub(crate) async fn tick_config(&self) -> Cow<'_, VtaServiceConfig> {
         if self.mediator_did.is_empty() {
             return Cow::Borrowed(&self.service_config);
         }
 
         let vta_did = &self.service_config.auth.credential.vta_did;
-        match vta_sdk::session::resolve_mediator_did(vta_did).await {
-            Ok(Some(vta_mediator)) if vta_mediator == self.mediator_did => {
+        let routes = match VtaRoutes::resolve(vta_did, &self.mediator_did).await {
+            Ok(routes) if routes.any_through_us() => {
                 debug!(
                     mediator_did = %self.mediator_did,
-                    "VTA is self-mediated; refreshing over REST to avoid dialling ourselves"
+                    ?routes,
+                    "VTA is self-mediated; refreshing without the transports to ourselves"
                 );
-                let mut config = self.service_config.clone();
-                config.context.transport_preference = TransportPreference::PreferRest;
-                Cow::Owned(config)
+                routes
             }
-            Ok(_) => Cow::Borrowed(&self.service_config),
+            Ok(_) => return Cow::Borrowed(&self.service_config),
             Err(e) => {
-                debug!("Self-mediation probe failed ({e}); using the configured transport");
-                Cow::Borrowed(&self.service_config)
+                warn!(
+                    "The VTA's mediators are unknown ({e}); this refresh uses REST only, as \
+                     one of them could be this mediator"
+                );
+                VtaRoutes::UNKNOWN
             }
-        }
+        };
+        let mut config = self.service_config.clone();
+        config.context.transport_preference =
+            routes.avoiding_ourselves(config.context.transport_preference);
+        Cow::Owned(config)
     }
 
     /// Run the refresh loop until `shutdown_token` is cancelled, without the
-    /// loopback refresh: a self-mediated VTA is refreshed over REST.
+    /// loopback refresh: a self-mediated VTA is refreshed over REST, or through
+    /// another mediator it names.
     pub async fn run(self, shutdown_token: CancellationToken) {
         self.run_inner(shutdown_token, None).await
     }
@@ -233,7 +238,7 @@ impl VtaRefresher {
         }
         let credential = &self.service_config.auth.credential;
         let document = match state.did_resolver.resolve(&credential.vta_did).await {
-            Ok(r) => serde_json::to_value(&r.doc).ok()?,
+            Ok(r) => r.doc,
             Err(e) => {
                 debug!("VTA loopback: the VTA DID did not resolve ({e}); ordinary refresh");
                 return None;

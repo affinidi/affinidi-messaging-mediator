@@ -15,6 +15,8 @@ pub mod validate;
 pub(crate) mod vta_bootstrap;
 #[cfg(feature = "vta")]
 pub mod vta_cache;
+#[cfg(all(test, feature = "vta"))]
+mod vta_self_mediation_tests;
 
 pub use limits::*;
 pub use processors::*;
@@ -689,20 +691,14 @@ impl Config {
 /// independently of however the calling panic / process exit is
 /// surfaced upstream.
 ///
-/// `NoCachedSecrets` is the most operator-hostile path — the mediator
-/// has never successfully contacted the VTA *and* the wizard didn't
-/// seed the cache (or the cache was wiped). Spell out both remediation
-/// paths so the operator doesn't have to read the SDK source to figure
-/// out which one applies.
+/// `Vta` is the most operator-hostile path — the VTA gave no keys *and*
+/// there is no usable cache (the wizard didn't seed it, it was wiped, or it
+/// expired). Name the cause and spell out both remediation paths so the
+/// operator doesn't have to read the SDK source to figure out which one
+/// applies.
 #[cfg(feature = "vta")]
 fn vta_startup_error(context: &str, err: VtaIntegrationError) -> MediatorError {
     let detail = match &err {
-        VtaIntegrationError::NoCachedSecrets => format!(
-            "VTA is unreachable (or rejected the request) and no cached secrets \
-             exist for context '{context}'. Either (a) restore VTA connectivity \
-             and restart, or (b) re-run the setup wizard so it can seed the \
-             last-known-bundle cache with the mediator's provisioned keys."
-        ),
         VtaIntegrationError::EmptySecretsBundle(ctx) => format!(
             "VTA context '{ctx}' returned an empty secrets bundle. The context \
              must have at least one key provisioned — check the wizard's Vta \
@@ -716,10 +712,11 @@ fn vta_startup_error(context: &str, err: VtaIntegrationError) -> MediatorError {
         ),
         VtaIntegrationError::Vta(e) => format!(
             "VTA call failed for context '{context}' and no usable cache fallback \
-             was available: {e}. If the VTA is reachable, look at the SDK warning \
-             above for the specific error — a `validation error` typically means \
-             the VTA-side context or DID is misconfigured rather than a network \
-             problem."
+             was available: {e}. Either (a) restore VTA connectivity and restart, \
+             or (b) re-run the setup wizard so it can seed the last-known-bundle \
+             cache with the mediator's provisioned keys. If the VTA is reachable, \
+             a `validation error` typically means the VTA-side context or DID is \
+             misconfigured rather than a network problem."
         ),
         // `VtaIntegrationError` is `#[non_exhaustive]` (vta-sdk 0.77+).
         other => format!("VTA integration failed for context '{context}': {other}"),
@@ -729,10 +726,7 @@ fn vta_startup_error(context: &str, err: VtaIntegrationError) -> MediatorError {
         error = %err,
         "VTA startup failed terminally — mediator cannot boot"
     );
-    if matches!(
-        err,
-        VtaIntegrationError::NoCachedSecrets | VtaIntegrationError::Vta(_)
-    ) {
+    if matches!(err, VtaIntegrationError::Vta(_)) {
         print_vta_recovery_playbook(context);
     }
     MediatorError::ConfigError(error_codes::CONFIG_ERROR, "NA".into(), detail)
@@ -984,16 +978,11 @@ impl ValidatedConfig {
                 },
                 context: integration::VtaContextConfig {
                     id: admin.context.clone(),
-                    // DIDComm-first with REST fallback: the mediator
-                    // already speaks DIDComm for its primary workload,
-                    // and the VTA exposes its `DIDCommMessaging`
-                    // service endpoint in its DID doc. Auto-preference
-                    // lets the SDK try DIDComm when `mediator_did` is
-                    // resolvable and fall through to REST otherwise —
-                    // no circular-dependency hazard because
-                    // `integration::startup` resolves the VTA's
-                    // mediator from the VTA's DID doc, not from our
-                    // own config.
+                    // Every transport, in the SDK's order: TSP, DIDComm,
+                    // REST. The mediators come from the VTA's DID
+                    // document, which may name this very mediator;
+                    // `bootstrap_vta` below and each refresh tick leave
+                    // out the transports that do.
                     mediator_did: None,
                     transport_preference: TransportPreference::Auto,
                     // `None` → SDK builds a one-shot resolver on
@@ -1021,9 +1010,15 @@ impl ValidatedConfig {
                 vta_url = %service_config.auth.url_override.as_deref().unwrap_or("(from DID doc)"),
                 "Starting VTA integration — attempting live fetch with cache fallback"
             );
-            let result = vta_bootstrap::bootstrap_vta(&service_config, &cache)
-                .await
-                .map_err(|e| vta_startup_error(&service_config.context.id, e))?;
+            let configured_did = if raw.mediator_did.trim().is_empty() {
+                None
+            } else {
+                Some(read_did_config(&raw.mediator_did, &aws_config, "mediator_did").await?)
+            };
+            let result =
+                vta_bootstrap::bootstrap_vta(&service_config, &cache, configured_did.as_deref())
+                    .await
+                    .map_err(|e| vta_startup_error(&service_config.context.id, e))?;
             match result.source {
                 SecretSource::Vta => info!(
                     context = %service_config.context.id,
@@ -1048,8 +1043,8 @@ impl ValidatedConfig {
                         if health.mediator_did.as_deref() == Some(&result.did) {
                             warn!(
                                 "CIRCULAR DEPENDENCY: This mediator's DID ({}) matches the VTA's \
-                                 configured mediator DID. REST bootstrapping prevents startup deadlock, \
-                                 but both services are interdependent.",
+                                 configured mediator DID. The mediator does not dial itself for its \
+                                 keys, but both services are interdependent.",
                                 result.did
                             );
                         } else if let Some(vta_med_url) = &health.mediator_url
@@ -1087,7 +1082,7 @@ impl ValidatedConfig {
             // soon, so keys the VTA published since are installed promptly.
             .with_booted_from_cache(matches!(result.source, SecretSource::Cache));
 
-            Some((result, refresher))
+            Some((result, refresher, configured_did))
         } else {
             None
         };
@@ -1100,14 +1095,14 @@ impl ValidatedConfig {
         // there is no key authority, and every consumer takes the
         // self-hosted branch it already had.
         #[cfg(feature = "vta")]
-        let authority_did: Option<String> = vta_startup.as_ref().map(|(r, _)| r.did.clone());
+        let authority_did: Option<String> = vta_startup.as_ref().map(|(r, ..)| r.did.clone());
         #[cfg(not(feature = "vta"))]
         let authority_did: Option<String> = None;
 
         #[cfg(feature = "vta")]
         let operating_secrets: Option<Vec<OperatingSecret>> = vta_startup
             .as_ref()
-            .map(|(r, _)| {
+            .map(|(r, ..)| {
                 r.bundle
                     .secrets
                     .iter()
@@ -1166,12 +1161,10 @@ impl ValidatedConfig {
         // In VTA mode the mediator's DID comes from the bundle, so the bundle
         // is pinned to `mediator_did` from mediator.toml when that is set, and
         // its keys are checked against the DID document the mediator publishes.
-        let pinned_did = match &authority_did {
-            Some(_) if !raw.mediator_did.trim().is_empty() => {
-                Some(read_did_config(&raw.mediator_did, &aws_config, "mediator_did").await?)
-            }
-            _ => None,
-        };
+        #[cfg(feature = "vta")]
+        let pinned_did = vta_startup.as_ref().and_then(|(_, _, did)| did.as_deref());
+        #[cfg(not(feature = "vta"))]
+        let pinned_did = None;
         let own_document: Option<Result<Document, String>> = match &authority_did {
             Some(_) => Some(
                 did_resolver
@@ -1187,7 +1180,7 @@ impl ValidatedConfig {
                 .as_deref()
                 .zip(own_document.as_ref())
                 .map(|(bundle_did, document)| key_binding::BundleBinding {
-                    configured_did: pinned_did.as_deref(),
+                    configured_did: pinned_did,
                     bundle_did,
                     document,
                     backend: &mediator_secrets,
@@ -1263,7 +1256,9 @@ impl ValidatedConfig {
             // alongside the StartupResult above so the service config
             // and TTL parsing aren't re-derived here.
             #[cfg(feature = "vta")]
-            vta_refresher: vta_startup.as_ref().map(|(_, refresher)| refresher.clone()),
+            vta_refresher: vta_startup
+                .as_ref()
+                .map(|(_, refresher, _)| refresher.clone()),
             ..Config::default(secrets_resolver)
         };
 
