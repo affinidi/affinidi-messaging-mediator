@@ -473,6 +473,9 @@ is a terminal.
   else may have read the secret backend. Every other run makes a new key, and
   every client signs in again: `--setup-key-file` and `sealed-mint` create a
   new DID, and a `mediator_did` given by reference cannot be compared.
+  In a container, a `file://` secrets file outside the config directory is
+  compared by its file name only: do not point a run at another mediator's file
+  of the same name.
 - A `mediator.toml` being replaced is first copied to
   `mediator.toml.bak.<UTC timestamp>`.
 - Every file is written to a temporary name and renamed into place;
