@@ -215,9 +215,18 @@ pub struct StatementVerifier {
 }
 
 impl StatementVerifier {
+    /// A verifier with a key resolver of its own. A running mediator uses the
+    /// shared one, [`TrustTaskKeys::statements`](crate::messages::protocols::trust_task_sign::TrustTaskKeys::statements).
     pub fn new(resolver: DIDCacheClient) -> Self {
-        let resolver =
-            Arc::new(crate::messages::protocols::trust_task_verify::signing_key_resolver(resolver));
+        Self::with_resolver(
+            crate::messages::protocols::trust_task_verify::signing_key_resolver(resolver),
+        )
+    }
+
+    /// A verifier over `resolver`, whose limit on resolving a DID again it
+    /// shares.
+    pub(crate) fn with_resolver(resolver: CachedDidResolver) -> Self {
+        let resolver = Arc::new(resolver);
         let verifier = Verifier::with_resolver(resolver.clone()).with_options(
             VerifyOptions::new()
                 // JCS only: mux statements carry no `@context`, so RDF
@@ -350,16 +359,22 @@ impl StatementVerifier {
             .resolve(did)
             .await
             .map_err(|e| format!("resolve {did}: {e}"))?;
-        Ok(
-            match self
-                .resolver
-                .resolve_vm_for_purpose(kid, ProofPurpose::Authentication)
-                .await
-            {
-                Ok(key) => fingerprint(&key.public_key_bytes) == key_fp,
-                Err(_) => false,
-            },
-        )
+        if self.listed_now(kid, key_fp).await {
+            return Ok(true);
+        }
+        // The cached document may be older than the grant (another instance
+        // verified it, or the member added the key since): marking a grant
+        // stale is final, so look past the cache before saying so.
+        Ok(self.resolver.refresh(did).await && self.listed_now(kid, key_fp).await)
+    }
+
+    /// Whether the document in the cache lists `kid` for authentication, with
+    /// the public key `key_fp`.
+    async fn listed_now(&self, kid: &str, key_fp: &str) -> bool {
+        self.resolver
+            .resolve_vm_for_purpose(kid, ProofPurpose::Authentication)
+            .await
+            .is_ok_and(|key| fingerprint(&key.public_key_bytes) == key_fp)
     }
 
     /// Fingerprints of `did`'s `keyAgreement` keys as resolved now; empty
@@ -754,5 +769,89 @@ mod tests {
         let g = v.verify_grant(&raw, expect(None)).await.unwrap();
         assert_eq!(v.key_is_current(&g.kid, &g.key_fp).await, Ok(true));
         assert_eq!(v.key_is_current(&g.kid, "0000").await, Ok(false));
+    }
+
+    /// A `did:web` DID and its key `n`.
+    const WEB: &str = "did:web:member.example";
+
+    fn web_key(n: u8) -> Secret {
+        Secret::generate_ed25519(Some(&format!("{WEB}#key-{n}")), Some(&[n; 32]))
+    }
+
+    /// `WEB`'s document, listing `keys` for authentication.
+    fn web_doc(keys: &[u8]) -> Value {
+        let ids: Vec<String> = keys.iter().map(|n| format!("{WEB}#key-{n}")).collect();
+        json!({
+            "id": WEB,
+            "verificationMethod": keys.iter().zip(&ids).map(|(n, id)| json!({
+                "id": id, "type": "Multikey", "controller": WEB,
+                "publicKeyMultibase": web_key(*n).get_public_keymultibase().unwrap(),
+            })).collect::<Vec<_>>(),
+            "authentication": ids,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_key_newer_than_the_cached_document_is_found() {
+        use crate::did_refresh::tests::SwappableWeb;
+        use crate::messages::protocols::trust_task_sign::TrustTaskKeys;
+
+        let web = SwappableWeb::default();
+        web.set(web_doc(&[1]));
+        let client = web.client().await;
+        client.resolve(WEB).await.unwrap();
+        web.set(web_doc(&[1, 2]));
+        let keys = TrustTaskKeys::default();
+
+        // The statement's key is found past the cache, once.
+        let raw = sign(&grant_body(WEB), &web_key(2), None).await;
+        let v = keys.statements(&client);
+        v.verify_grant(&raw, expect(None)).await.unwrap();
+        assert_eq!(web.calls(), 2);
+
+        // A key nobody publishes is refused, and the proof verifier shares the
+        // limit: neither resolves the DID again within the interval.
+        let raw = sign(&grant_body(WEB), &web_key(3), None).await;
+        assert!(v.verify_grant(&raw, expect(None)).await.is_err());
+        assert!(keys.verifier(&client).verify_raw(&raw).await.is_err());
+        assert_eq!(web.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_trust_task_proof_finds_a_key_newer_than_the_cached_document() {
+        use crate::did_refresh::tests::SwappableWeb;
+        use crate::messages::protocols::trust_task_sign::TrustTaskKeys;
+
+        let web = SwappableWeb::default();
+        web.set(web_doc(&[1]));
+        let client = web.client().await;
+        client.resolve(WEB).await.unwrap();
+        web.set(web_doc(&[1, 2]));
+
+        let raw = sign(&grant_body(WEB), &web_key(2), None).await;
+        let keys = TrustTaskKeys::default();
+        keys.verifier(&client).verify_raw(&raw).await.unwrap();
+        assert_eq!(web.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_not_stale_because_the_cached_document_is_old() {
+        use crate::did_refresh::tests::SwappableWeb;
+
+        for (published, current) in [(vec![1, 2], true), (vec![1], false)] {
+            let web = SwappableWeb::default();
+            web.set(web_doc(&[1]));
+            let client = web.client().await;
+            client.resolve(WEB).await.unwrap();
+            web.set(web_doc(&published));
+
+            let key = web_key(2);
+            let fp = fingerprint(key.get_public_bytes());
+            let v = StatementVerifier::new(client);
+            for _ in 0..3 {
+                assert_eq!(v.key_is_current(&key.id, &fp).await, Ok(current));
+            }
+            assert_eq!(web.calls(), 2, "one resolution past the cache");
+        }
     }
 }

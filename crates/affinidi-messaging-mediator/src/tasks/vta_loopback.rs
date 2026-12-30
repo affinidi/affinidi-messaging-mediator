@@ -1161,19 +1161,17 @@ mod tests {
             resp.thread_id = Some("urn:uuid:some-other-request".into());
         }
         let tampered = answer == Answer::Tampered;
-        let key = vta_sdk::trust_task_sign::HolderKey::new(
-            format!(
-                "{}#{}",
-                signer.did,
-                signer.did.trim_start_matches("did:key:")
-            ),
-            signer.seed.clone(),
+        // Signed as JSON: the framework types here may be of another generation
+        // than vta-sdk's.
+        let seed = vta_sdk::did_key::decode_private_key_multibase(&signer.seed).unwrap();
+        let keys = vta_sdk::did_key::secrets_from_did_key(&signer.did, &seed).unwrap();
+        let mut doc = trust_tasks_proof::affinidi::sign_trust_task(
+            &serde_json::to_value(&resp).unwrap(),
+            &keys.signing,
+            trust_tasks_proof::affinidi::SignOptions::new(),
         )
+        .await
         .unwrap();
-        vta_sdk::trust_task_sign::sign_in_place_with(&mut resp, &key)
-            .await
-            .unwrap();
-        let mut doc = serde_json::to_value(&resp).unwrap();
         if tampered {
             // Someone on the path swaps in a key of their own.
             doc["payload"]["secrets"][0]["privateKeyMultibase"] =

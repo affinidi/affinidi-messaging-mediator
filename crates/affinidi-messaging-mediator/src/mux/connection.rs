@@ -438,8 +438,8 @@ pub async fn open(
         &session.session_id,
         limits.max_dids_per_connection,
     );
-    let verifier = StatementVerifier::new(state.did_resolver.clone());
-    let c = ctx(state, &verifier);
+    let verifier = state.trust_task_keys.statements(&state.did_resolver);
+    let c = ctx(state, verifier);
 
     // Loaded before the session is shared, so no lock is held across the DID
     // resolution each grant's key check needs (R1.3).
@@ -916,13 +916,12 @@ pub async fn sweep(state: &SharedData, conn: &MuxConn, revalidate: bool) {
     super::notice::expiring(state, &principal_hash).await;
     // Snapshot, then check without the lock (DID resolution is network I/O).
     let to_check: Vec<MuxMember> = conn.session.lock().await.members().cloned().collect();
-    let verifier = StatementVerifier::new(state.did_resolver.clone());
+    let verifier = state.trust_task_keys.statements(&state.did_resolver);
     // Resolved a few at a time, so one slow `did:web` member holds up its
     // own check rather than every other member's.
-    let verifier_ref = &verifier;
     let checked: Vec<(MuxMember, _)> = futures_util::stream::iter(to_check)
         .map(|m| async move {
-            let current = super::grants::key_is_current(verifier_ref, &m.kid, &m.key_fp).await;
+            let current = super::grants::key_is_current(verifier, &m.kid, &m.key_fp).await;
             (m, current)
         })
         .buffer_unordered(SWEEP_PARALLEL)
@@ -935,7 +934,7 @@ pub async fn sweep(state: &SharedData, conn: &MuxConn, revalidate: bool) {
                 if let MuxSource::Grant { .. } = m.source {
                     // Mark the stored grant stale too, so a reconnect does not
                     // re-admit it.
-                    let c = ctx(state, &verifier);
+                    let c = ctx(state, verifier);
                     let rec = affinidi_messaging_mediator_common::store::mux::load(
                         c.store,
                         &m.did_hash,

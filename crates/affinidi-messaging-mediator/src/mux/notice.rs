@@ -612,7 +612,9 @@ async fn check(
         Ok::<_, String>(match key {
             DirectKey::Authcrypt(None) => None,
             DirectKey::Authcrypt(Some(kid)) => Some(ProvenKey::KeyAgreement(
-                super::proof::StatementVerifier::new(state.did_resolver.clone())
+                state
+                    .trust_task_keys
+                    .statements(&state.did_resolver)
                     .key_agreement_fp(&kid)
                     .await?,
             )),
