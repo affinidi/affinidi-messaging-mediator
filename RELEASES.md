@@ -101,7 +101,8 @@ first lockstep release from this repository.
 | 0.70 | `release/0.70` | 2026-12-20 | 2026-12-21 | `0.70.3` | 2027-03-21 | supported |
 | 0.71 | `release/0.71` | 2026-12-22 | 2026-12-22 | `0.71.1` | 2027-03-22 | supported |
 | 0.72 | `release/0.72` | 2026-12-26 | 2026-12-26 | `0.72.0` | 2027-03-26 | supported |
-| 0.73 | — | TBD | TBD | — | — | in development on `main` |
+| 0.73 | `release/0.73` | 2026-12-30 | 2026-12-30 | `0.73.0` | 2027-03-30 | supported |
+| 0.74 | — | TBD | TBD | — | — | in development on `main` |
 
 ## Support
 
