@@ -1817,7 +1817,7 @@ fn vta_subflow_collects_did_then_context_then_instructions() {
     assert!(acl.starts_with("pnm contexts create"));
     assert!(acl.contains("--id mediator"));
     assert!(acl.contains("--admin-did did:key:z6Mk"));
-    assert!(acl.contains("--admin-expires 1h"));
+    assert!(acl.contains("--admin-claim-by 1h"));
 }
 
 #[cfg(feature = "vta")]
