@@ -6,9 +6,38 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.74.0 (2026-12-30)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Changed — Trust Tasks framework 0.8
+
+- The mediator, console, admin client and test mediator are on
+  `affinidi-messaging-sdk` 0.62, `affinidi-tdk` 0.64 and `trust-tasks-rs` 0.49.
+  A refused Trust Task is answered with `trust-task-error/0.7` instead of
+  `/0.6`. The payload is the same, with two more standard codes defined:
+  `idempotencyKeyReused` and `idempotencyOutcomeUnknown`. A client that compares
+  the whole type with one version must accept any `trust-task-error` version.
+
+### Fixed — A signing key added a moment ago is found at once
+
+- A Trust Task proof or a mux statement signed with a key that the cached DID
+  document does not list yet was refused until the cached copy ran out
+  (`[did_resolver] cache_ttl`, five minutes by default). The mediator now
+  resolves the DID once more before it refuses, at most once every 30 seconds
+  for a DID.
+- The check of a mux member's signing key does the same before it marks the
+  member's grant stale.
+
+### Fixed — mediator-setup prints a grant the VTA accepts
+
+- A full setup printed `--admin-expires 1h` for the setup DID. The VTA replaces
+  that DID with the mediator's administrator, and refuses to when the grant has
+  only an expiry. It prints `--admin-claim-by 1h` now, and the form for a VTA
+  of the Fig release beside it.
+- An admin-only setup keeps the setup DID as the mediator's administrator, so
+  the printed expiry ended the mediator's access to the VTA an hour later. The
+  grant has no time limit now. For a mediator set up that way, grant its
+  administrator DID again after the expiry: `pnm acl create --did <did> --role
+  admin --contexts <context>`.
 
 ## 0.73.0 (release/0.73)
 
