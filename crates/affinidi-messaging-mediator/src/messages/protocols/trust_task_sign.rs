@@ -23,15 +23,17 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use affinidi_did_common::DocumentExt;
+use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_secrets_resolver::SecretsResolver;
 use affinidi_secrets_resolver::secrets::{KeyType, Secret};
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{
-    AffinidiSigner, SignOptions, Verifier, sign_trust_task, sign_trust_task_set,
+    AffinidiSigner, CachedDidResolver, SignOptions, Verifier, sign_trust_task, sign_trust_task_set,
 };
 
 use crate::SharedData;
+use crate::mux::proof::StatementVerifier;
 
 /// How long a signing key found by [`signing_secret`] is reused before the
 /// mediator DID is resolved and its secrets walked again. Bounds how long a
@@ -40,21 +42,38 @@ const SIGNING_KEY_TTL: Duration = Duration::from_secs(300);
 
 /// Per-mediator Trust Task key material, held in `SharedData` so the hot path
 /// neither resolves the mediator's own DID and walks its secrets for every
-/// response, nor builds a fresh proof verifier for every request (#198).
+/// response, nor builds a fresh proof verifier for every request (#198). Every
+/// verifier here uses one key resolver, so they share its limit on resolving a
+/// DID again.
 #[derive(Default)]
 pub(crate) struct TrustTaskKeys {
     /// The last signing keys found, and when. Only keys found are kept: a
     /// failed resolution is retried on the next response rather than leaving
     /// responses unsigned for the TTL.
     signing: Mutex<Option<(Instant, SigningKeys)>>,
+    resolver: OnceLock<CachedDidResolver>,
     verifier: OnceLock<Verifier>,
+    statements: OnceLock<StatementVerifier>,
 }
 
 impl TrustTaskKeys {
     /// The proof verifier, built on first use.
-    pub(crate) fn verifier(&self, state: &SharedData) -> &Verifier {
+    pub(crate) fn verifier(&self, client: &DIDCacheClient) -> &Verifier {
         self.verifier
-            .get_or_init(|| super::trust_task_verify::proof_verifier(state.did_resolver.clone()))
+            .get_or_init(|| super::trust_task_verify::proof_verifier(self.resolver(client)))
+    }
+
+    /// The mux statement verifier, built on first use.
+    pub(crate) fn statements(&self, client: &DIDCacheClient) -> &StatementVerifier {
+        self.statements
+            .get_or_init(|| StatementVerifier::with_resolver(self.resolver(client)))
+    }
+
+    /// The one resolver of signing keys. Its clones share its limit.
+    fn resolver(&self, client: &DIDCacheClient) -> CachedDidResolver {
+        self.resolver
+            .get_or_init(|| super::trust_task_verify::signing_key_resolver(client.clone()))
+            .clone()
     }
 
     fn cached_signing(&self) -> Option<SigningKeys> {

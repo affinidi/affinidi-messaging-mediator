@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
 use uuid::Uuid;
 
-const ERROR_TYPE: &str = "https://trusttasks.org/spec/trust-task-error/0.6";
+const ERROR_TYPE: &str = "https://trusttasks.org/spec/trust-task-error/0.7";
 const REVOKE_ALL: &str = "https://trusttasks.org/spec/messaging/mux/revoke-all/0.1";
 const ADMIN_REVOKE_ALL: &str = "https://trusttasks.org/spec/messaging/mux/admin-revoke-all/0.1";
 const ACK: &str = "https://trusttasks.org/spec/messaging/mux/ack/0.1";

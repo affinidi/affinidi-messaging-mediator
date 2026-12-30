@@ -94,7 +94,7 @@ pub(super) async fn consume_mux(
     mediator_did: &str,
     now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
-    use crate::mux::{grants::Ctx, proof::StatementVerifier, tasks};
+    use crate::mux::{grants::Ctx, tasks};
     use crate::task_specs::messaging::mux;
 
     if !state.config.limits.mux.enabled {
@@ -107,10 +107,10 @@ pub(super) async fn consume_mux(
     }
     validate_tt_basic(doc, session, mediator_did, now)?;
 
-    let verifier = StatementVerifier::new(state.did_resolver.clone());
+    let verifier = state.trust_task_keys.statements(&state.did_resolver);
     let ctx = Ctx {
         store: &*state.database,
-        verifier: &verifier,
+        verifier,
         mediator_did,
         limits: state.config.limits.mux.store_limits(),
         default_acl: &state.config.security.global_acl_default,
@@ -359,7 +359,7 @@ pub(super) async fn consume_mux_admin(
     mediator_did: &str,
     now: std::time::SystemTime,
 ) -> Result<Value, MediatorError> {
-    use crate::mux::{admin_grants, grants::Ctx, proof::StatementVerifier, tasks};
+    use crate::mux::{admin_grants, grants::Ctx, tasks};
     use crate::task_specs::messaging::mux;
 
     if !state.config.limits.mux.enabled {
@@ -389,10 +389,10 @@ pub(super) async fn consume_mux_admin(
         _ => unreachable!("consume_mux_admin is only called for mux admin tasks"),
     }
 
-    let verifier = StatementVerifier::new(state.did_resolver.clone());
+    let verifier = state.trust_task_keys.statements(&state.did_resolver);
     let ctx = Ctx {
         store: &*state.database,
-        verifier: &verifier,
+        verifier,
         mediator_did,
         limits: state.config.limits.mux.store_limits(),
         default_acl: &state.config.security.global_acl_default,

@@ -8,5 +8,7 @@
 # fails once an entry's review-by date has passed: clear the duplicate, or
 # re-date the entry with what changed. It prints entries that match nothing as
 # stale; delete those.
-affinidi-messaging-sdk 2027-01-24 vta-sdk 0.122 requires affinidi-messaging-sdk ^0.60; the workspace is on 0.61 (a message for a key not loaded yet waits for it). No SDK type crosses the vta-sdk API here. Clears when vta-sdk releases on messaging-sdk 0.61 / affinidi-tdk 0.63.
-affinidi-tdk 2027-01-24 vta-sdk 0.122 requires affinidi-tdk ^0.62; the workspace is on 0.63. Clears with the vta-sdk release on affinidi-tdk 0.63.
+affinidi-messaging-sdk 2027-01-24 vta-sdk 0.122 requires affinidi-messaging-sdk ^0.60; the workspace is on 0.62 (trust-tasks-rs 0.49). No SDK type crosses the vta-sdk API here. Clears when vta-sdk releases on messaging-sdk 0.62 / affinidi-tdk 0.64.
+affinidi-tdk 2027-01-24 vta-sdk 0.122 requires affinidi-tdk ^0.62; the workspace is on 0.64. Clears with the vta-sdk release on affinidi-tdk 0.64.
+trust-tasks-rs 2027-01-24 vta-sdk 0.122 requires trust-tasks-rs ^0.48; the workspace is on 0.49. Documents cross the vta-sdk API here as JSON only. Clears with the vta-sdk release on affinidi-tdk 0.64.
+trust-tasks-proof 2027-01-24 vta-sdk 0.122 requires trust-tasks-proof ^0.50; the workspace is on 0.51. Clears with the vta-sdk release on affinidi-tdk 0.64.

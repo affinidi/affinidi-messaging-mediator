@@ -1424,7 +1424,7 @@ async fn an_ack_off_a_mux_connection_is_refused() {
             .expect("unpack the refusal");
         let refusal: serde_json::Value = serde_json::from_slice(&payload).expect("a document");
         assert_eq!(
-            refusal["type"], "https://trusttasks.org/spec/trust-task-error/0.6",
+            refusal["type"], "https://trusttasks.org/spec/trust-task-error/0.7",
             "{refusal:#}"
         );
         assert_eq!(refusal["threadId"], doc["id"], "{refusal:#}");

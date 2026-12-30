@@ -46,6 +46,7 @@ use trust_tasks_rs::{DEFAULT_MAX_AGE, FreshnessPolicy, SpecPolicy, TrustTask, do
 use crate::SharedData;
 use crate::common::config::TrustTaskVerification;
 use crate::common::session::Session;
+use crate::did_refresh::REFRESH_COOLDOWN;
 use crate::messages::protocols::trust_tasks::tt_problem_logged;
 
 /// Why a Trust Task failed acceptance. Each variant maps to one stable
@@ -158,7 +159,7 @@ pub(crate) async fn accept(
 ) -> Result<(), MediatorError> {
     let mode = state.config.security.trust_task_verification;
     // Built once per mediator, not per request (#198).
-    let verifier = state.trust_task_keys.verifier(state);
+    let verifier = state.trust_task_keys.verifier(&state.did_resolver);
     // The duplicate-execution claim runs last, and only once every other
     // check has passed: claiming first would burn the id of a document that
     // was then refused, so its corrected resend could never run.
@@ -219,8 +220,8 @@ pub(crate) async fn accept_strict(
     state: &SharedData,
     session: &Session,
 ) -> Result<(), MediatorError> {
-    let verifier = proof_verifier(state.did_resolver.clone());
-    let outcome = match check(doc, raw, policy, sender_did, now, &verifier).await {
+    let verifier = state.trust_task_keys.verifier(&state.did_resolver);
+    let outcome = match check(doc, raw, policy, sender_did, now, verifier).await {
         Ok(()) => claim(doc, policy, sender_did, now, state).await,
         Err(rejection) => Err(rejection),
     };
@@ -398,8 +399,14 @@ fn retention_end(
 /// network mode (`[did_resolver] address` set) it keeps the mediator from
 /// asking the resolver service to fetch an internal host on an attacker's
 /// behalf, whatever that service's own host policy is.
+///
+/// A key the cached document does not list for the proof's purpose is looked up
+/// once more past the cache, at most once per [`REFRESH_COOLDOWN`] for a DID.
+/// That limit lives in the resolver and its clones, so a running mediator makes
+/// one, kept in [`TrustTaskKeys`](super::trust_task_sign::TrustTaskKeys): one
+/// made for each request would limit nothing.
 pub(crate) fn signing_key_resolver(client: DIDCacheClient) -> CachedDidResolver {
-    CachedDidResolver::new(Arc::new(client))
+    CachedDidResolver::new(Arc::new(client)).with_refresh(REFRESH_COOLDOWN)
 }
 
 /// The suites a request's proof, or each member of its proof set, may use:
@@ -426,8 +433,8 @@ pub(crate) fn allowed_suites() -> Vec<CryptoSuite> {
 /// changes the bytes under the signature. It also binds the proof's
 /// verification method to the in-band `issuer` (§4.7/§4.8), and the resolver
 /// refuses a key listed only under `keyAgreement`.
-pub(crate) fn proof_verifier(resolver: DIDCacheClient) -> Verifier {
-    Verifier::with_resolver(Arc::new(signing_key_resolver(resolver)))
+pub(crate) fn proof_verifier(resolver: CachedDidResolver) -> Verifier {
+    Verifier::with_resolver(Arc::new(resolver))
         .with_options(VerifyOptions::new().with_allowed_suites(allowed_suites()))
 }
 
@@ -533,7 +540,7 @@ mod tests {
             policy_of(&doc),
             sender,
             affinidi_time::now(),
-            &proof_verifier(resolver),
+            &proof_verifier(signing_key_resolver(resolver)),
         )
         .await
     }

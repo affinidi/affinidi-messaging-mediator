@@ -8,6 +8,11 @@
 //! When the key a message names is **absent** from the cached document, the
 //! DID is resolved once more, so the new key is found on the first attempt.
 //!
+//! The signing keys of Trust Task proofs and mux statements have a limit of
+//! their own, in the resolver that looks them up
+//! (`trust_task_verify::signing_key_resolver`), with the same
+//! [`REFRESH_COOLDOWN`]; the rest of this page is about message envelopes.
+//!
 //! # Opt-in only
 //!
 //! Forced re-resolution is off unless the caller turned it on, for one DID,

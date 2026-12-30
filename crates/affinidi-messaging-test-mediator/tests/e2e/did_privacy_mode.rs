@@ -40,7 +40,7 @@ const MESSAGE_LIST: &str = "https://trusttasks.org/spec/messaging/message/list/0
 const PING: &str = "https://trusttasks.org/spec/messaging/ping/0.1";
 const DISCOVERY: &str = "https://trusttasks.org/spec/trust-task-discovery/0.5";
 const DISCOVERY_V0_4: &str = "https://trusttasks.org/spec/trust-task-discovery/0.4";
-const ERROR_TYPE: &str = "https://trusttasks.org/spec/trust-task-error/0.6";
+const ERROR_TYPE: &str = "https://trusttasks.org/spec/trust-task-error/0.7";
 
 const BOB: &str = "did:example:bob";
 
