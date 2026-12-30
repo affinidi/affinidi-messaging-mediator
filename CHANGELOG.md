@@ -6,9 +6,103 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
-## Unreleased
+## 0.73.0 (2026-12-30)
 
-Entries for the next release are kept in [`changelog.d/`](changelog.d/README.md) until it is released.
+### Changed — A recipient's queue is shared fairly between its senders
+
+- Once a recipient's inbox is half full, each sender may have 10 messages
+  queued there instead of 50, so there is room for every other sender. Only new
+  messages are refused; nothing queued is removed.
+- The answer is the retryable one of a full inbox (`e.p.limits.queue.recipient`,
+  503, `Retry-After`) with its own error code, 113. It is not
+  `e.p.limits.queue.peer`, which senders take to mean that the recipient has
+  stopped collecting.
+- Two settings, both also accepted by `config/patch`:
+  `limits.queued_send_messages_per_peer_busy` (default 10) and
+  `limits.queued_receive_busy_percent` (default 50). `0` in either keeps the
+  previous behaviour, as does `queued_send_messages_per_peer = -1`. An account
+  with its own receive limit gets the lower limit in proportion.
+- Forwards from other mediators are held to
+  `limits.queued_send_messages_per_peer`, as before.
+- `queue_limit_refusals_total` has a new `gate` value, `peer_busy`.
+- **Behaviour change (R3.6):** a sender with more than 10 messages waiting in a
+  busy inbox now gets the 503 earlier. A client that retries it, as the SDK's
+  delivery layer does, needs no change.
+
+### Changed — affinidi-messaging-sdk 0.61 and affinidi-tdk 0.63
+
+- The admin client, the console, the setup wizard and the test mediator move to
+  `affinidi-messaging-sdk` 0.61, `affinidi-tdk` 0.63 and
+  `affinidi-messaging-didcomm-service` 0.49. **Behavioural change for
+  consumers of these crates (R3.6):** a message that cannot be read because of
+  a key rotation stays at the mediator for up to an hour, and is read once the
+  key is there, instead of being deleted. A test that expects an unreadable
+  message to be gone after one attempt has to change.
+- The `vta` feature moves to `vta-sdk` 0.122.
+- The mediator service's own handling of messages is unchanged.
+- The console boxes its SDK requests. With SDK 0.61 their futures grew enough that a debug build
+  overflowed the 2 MiB stack of a tokio worker thread; it now needs less stack than before the move.
+
+### Fixed — A full queue at the next mediator holds up only the refused message
+
+- When the next hop refuses a forwarded message because of a queue limit
+  (`limits.queue.peer`, `.sender` or `.recipient`), only that message waits and
+  is tried again. Previously it counted as a failure of the next hop, so every
+  message for that mediator waited up to `max_backoff_ms`.
+- The refused message waits for its own backoff and at least 30 s, up to
+  `max_retries` times. It is then dropped, and its sender gets the
+  `e.p.me.res.forwarding.abandoned` report as before, whose comment now says a
+  queue was full.
+- Messages waiting for a retry take at most half of the entries the forwarding
+  processor holds for one endpoint.
+
+### Fixed — Re-provisioning a mediator keeps its clients signed in
+
+- `mediator-setup` made a new JWT signing key on every run with
+  `jwt_mode = "generate"`, so phase 2 of a sealed handoff that exports a running
+  mediator's DID with fresh keys signed every client out. The stored key is now
+  kept when the existing `mediator.toml` names the same `mediator_did` and the
+  same `[secrets].backend`. A run that changes either, and a stored value that is
+  not a usable key or is a published sample key, still get a new one.
+- **Behaviour change:** `--force-reprovision` alone no longer rotates the JWT
+  key of the same mediator. The new `--rotate-jwt-secret` does; with
+  `jwt_mode = "provide"` it is refused, as that key is the operator's own.
+
+### Fixed — A mediator no longer dials itself when its VTA names it for TSP
+
+- A VTA names the mediator it is reached through once for TSP and once for
+  DIDComm. The checks for a VTA that is reached through this very mediator, at
+  boot and on each key refresh, compared only the DIDComm one, while the VTA SDK
+  tries TSP first. With TSP through this mediator, a boot waited for a call to
+  itself, and with a cached bundle past its TTL the mediator did not start
+  instead of booting from the expired entry; each refresh that could not use the
+  VTA's local queue opened a connection back into the mediator. Both checks now
+  compare every transport.
+- Only the transports that lead back here are left out. When the VTA names
+  another mediator for the other transport, the keys are fetched through that
+  one, at boot and on refresh; before, a VTA with DIDComm through this mediator
+  was asked over REST only, which it refuses. If the VTA does not answer there
+  either, the mediator boots from the cached entry, also an expired one; if it
+  answers with a refusal or another error, an expired entry is not used.
+- Its own DID is also recognised with a fragment or query, and a did:webvh by
+  its did:scid and did:web forms. Without a cached entry it comes from
+  `mediator.toml`.
+- While the VTA's DID does not resolve, a boot or refresh uses REST only and no
+  mediator, as one of them could be this one.
+- The error when the VTA gives no keys and there is no usable cache names the
+  ways out again: restore connectivity, or re-run the setup wizard.
+
+### Security — Next-hop addresses with control characters are refused
+
+- A forward (DIDComm or TSP) whose next-hop address holds a control or
+  bidirectional formatting character is refused like any other endpoint the
+  mediator does not forward to. An entry with such an address already in the
+  forwarding queue is dropped, and its sender gets the
+  `e.p.me.res.forwarding.endpoint-not-permitted` report. Previously the
+  address was used without those characters but logged and reported with them.
+- Log lines and reports show such characters escaped (`\n`, `\u{202e}`), in
+  the address and in a mediator DID taken from a DID document. Every other
+  address is used, logged and reported exactly as written.
 
 ## 0.72.0 (release/0.72)
 
