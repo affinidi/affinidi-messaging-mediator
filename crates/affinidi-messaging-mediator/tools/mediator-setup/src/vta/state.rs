@@ -485,22 +485,22 @@ impl VtaConnectState {
     /// grant admin access to the ephemeral setup DID in one shot.
     ///
     /// A full setup replaces the setup DID by an administrator the VTA mints,
-    /// which the VTA allows only for a grant with a claim deadline. In an
+    /// which the VTA allows only for a grant with a claim deadline; the Fig
+    /// release, which this one ships with, spells it as a hand-off. In an
     /// admin-only setup the setup DID stays the mediator's administrator, so
     /// its grant has no time limit: the mediator would lose the VTA with it.
     pub fn acl_command(&self) -> Option<String> {
-        self.grant_command(&format!(" --admin-claim-by {DEFAULT_VTA_SETUP_WINDOW}"))
+        self.grant_command(&format!(
+            " --admin-expires {DEFAULT_VTA_SETUP_WINDOW} --admin-handoff"
+        ))
     }
 
-    /// [`Self::acl_command`] for a VTA of the Fig release, which has no
-    /// `--admin-claim-by`. `None` when the same command serves both.
-    pub fn fig_acl_command(&self) -> Option<String> {
+    /// [`Self::acl_command`] for a VTA newer than the Fig release, which
+    /// spells the deadline `--admin-claim-by`. `None` when the same command
+    /// serves both.
+    pub fn newer_vta_acl_command(&self) -> Option<String> {
         self.setup_key_is_replaced()
-            .then(|| {
-                self.grant_command(&format!(
-                    " --admin-expires {DEFAULT_VTA_SETUP_WINDOW} --admin-handoff"
-                ))
-            })
+            .then(|| self.grant_command(&format!(" --admin-claim-by {DEFAULT_VTA_SETUP_WINDOW}")))
             .flatten()
     }
 
@@ -538,9 +538,12 @@ mod tests {
         assert!(cmd.contains("--name \"Mediator\""));
         assert!(cmd.contains("--admin-did did:key:z6Mk"));
         // A plain expiry does not let the VTA replace the setup DID.
-        assert!(cmd.ends_with(" --admin-claim-by 1h"), "{cmd}");
-        let fig = st.fig_acl_command().unwrap();
-        assert!(fig.ends_with(" --admin-expires 1h --admin-handoff"));
+        assert!(
+            cmd.ends_with(" --admin-expires 1h --admin-handoff"),
+            "{cmd}"
+        );
+        let newer = st.newer_vta_acl_command().unwrap();
+        assert!(newer.ends_with(" --admin-claim-by 1h"), "{newer}");
     }
 
     /// The setup DID stays the mediator's administrator: a time limit on its
@@ -557,7 +560,7 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("--admin-did {did}"))
         );
-        assert_eq!(st.fig_acl_command(), None);
+        assert_eq!(st.newer_vta_acl_command(), None);
     }
 
     #[test]

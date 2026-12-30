@@ -68,8 +68,8 @@ The wizard will:
 
 1. Prompt for the VTA DID, context id, and mediator public URL.
 2. Generate an ephemeral `did:key` setup identity and print a
-   `pnm contexts create … --admin-did <did:key:...> --admin-claim-by 1h`
-   command, and the form for a VTA of the Fig release beside it.
+   `pnm contexts create … --admin-did <did:key:...> --admin-expires 1h --admin-handoff`
+   command, and the form for a VTA newer than the Fig release below it.
 3. Wait for you to run that command on your admin workstation. After
    running it, come back to the wizard and press Enter.
 4. Open an authenticated DIDComm session, run the provisioning round

@@ -124,14 +124,14 @@ pub fn render_instructions(
         )),
         Line::from(""),
     ]);
-    if let Some(fig) = state.fig_acl_command() {
+    if let Some(newer) = state.newer_vta_acl_command() {
         lines.extend(vec![
             Line::from(Span::styled(
-                "For a VTA of the Fig release, which lacks --admin-claim-by:",
+                "For a VTA newer than the Fig release:",
                 theme::muted_style(),
             )),
             Line::from(""),
-            Line::from(Span::styled(format!("  {fig}"), cmd_style)),
+            Line::from(Span::styled(format!("  {newer}"), cmd_style)),
             Line::from(""),
         ]);
     }
