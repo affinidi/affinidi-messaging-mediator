@@ -34,7 +34,7 @@ admin) can drive the setup interactively. This suits most production
 deployments.
 
 The wizard runs as a TUI. One step happens out of band: you run
-`pnm acl create` on your admin workstation to authorize the wizard's
+`pnm contexts create` on your admin workstation to authorize the wizard's
 temporary setup DID. That is deliberate: a person, not automation, signs off
 on the admin grant.
 
@@ -68,7 +68,8 @@ The wizard will:
 
 1. Prompt for the VTA DID, context id, and mediator public URL.
 2. Generate an ephemeral `did:key` setup identity and print a
-   `pnm acl create --acl-did <did:key:...>` command.
+   `pnm contexts create … --admin-did <did:key:...> --admin-expires 1h --admin-handoff`
+   command, and the form for a VTA newer than the Fig release below it.
 3. Wait for you to run that command on your admin workstation. After
    running it, come back to the wizard and press Enter.
 4. Open an authenticated DIDComm session, run the provisioning round
@@ -101,7 +102,7 @@ and the error says how to continue.
 
 | Symptom | Cause | Remedy |
 |---|---|---|
-| Authentication never succeeds | `pnm acl create` wasn't run, or it targeted the wrong VTA | Re-check the VTA URL in PNM's config; re-run the command shown on the wizard's AwaitingAcl screen |
+| Authentication never succeeds | The printed `pnm contexts create` wasn't run, or it targeted the wrong VTA | Re-check the VTA URL in PNM's config; re-run the command shown on the wizard's AwaitingAcl screen |
 | `CIRCULAR DEPENDENCY` warning on the final screen | The VTA has this mediator configured as *its* mediator | Proceed — the wizard uses REST bootstrapping to break the cycle. Consider using a separate mediator for the VTA itself before production |
 | `context 'X' has no DID assigned` on first mediator start | VTA side: the context exists but the DID wasn't bound to it (older `vta-service`) | Upgrade `vta-service`, or run `pnm contexts update --id <ctx> --did <mediator-did>` |
 
@@ -420,6 +421,7 @@ phases:
 ```bash
 # Phase 1: mint a setup did:key (written 0600 to the file) and print the
 # `pnm contexts create … --admin-did <did:key>` command for the VTA admin.
+# This key stays the mediator's administrator: give the grant no time limit.
 mediator-setup --setup-key-out setup.key --vta-did did:webvh:vta.example.com \
   --mediator-url https://mediator.example.com --did-method peer
 

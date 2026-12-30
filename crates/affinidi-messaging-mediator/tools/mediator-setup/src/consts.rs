@@ -127,11 +127,11 @@ pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:7037";
 /// recipe's `[output] api_prefix = ""`.
 pub const DEFAULT_API_PREFIX: &str = "/mediator/v1/";
 pub const DEFAULT_VTA_CONTEXT: &str = "mediator";
-/// Default expiry for the setup-did ACL entry granted via
-/// `pnm contexts create --admin-expires`. Gives the operator an hour to
-/// finish mediator setup; override to `24h`, `7d`, etc. for slower rollouts.
+/// How long the grant to the setup DID stands before the VTA must have moved
+/// it to the administrator it mints (`pnm contexts create --admin-expires … --admin-handoff`).
+/// An hour to finish mediator setup; `24h`, `7d`, etc. for slower rollouts.
 #[cfg(feature = "vta")]
-pub const DEFAULT_VTA_SETUP_EXPIRY: &str = "1h";
+pub const DEFAULT_VTA_SETUP_WINDOW: &str = "1h";
 
 /// Name of the built-in VTA DID template the wizard asks the VTA to
 /// render for the mediator's own integration DID. Operators may

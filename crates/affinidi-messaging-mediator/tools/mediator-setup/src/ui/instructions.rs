@@ -1,6 +1,6 @@
 //! Renderer for the AwaitingAcl instructions screen.
 //!
-//! Shows the copy-paste `pnm contexts create` + `pnm acl create` commands
+//! Shows the copy-paste `pnm contexts create` command
 //! (with the ephemeral setup DID already inlined) alongside the standalone
 //! setup DID for any out-of-band use. A one-option selection row below the
 //! block offers "Test VTA connection".
@@ -123,29 +123,38 @@ pub fn render_instructions(
             theme::muted_style(),
         )),
         Line::from(""),
-        Line::from(Span::styled(
-            "--admin-expires defaults to 1h. Use 24h, 7d, etc. for longer",
-            theme::muted_style(),
-        )),
-        Line::from(Span::styled(
-            "roll-outs; the entry is promoted to permanent on first auth.",
-            theme::muted_style(),
-        )),
+    ]);
+    if let Some(newer) = state.newer_vta_acl_command() {
+        lines.extend(vec![
+            Line::from(Span::styled(
+                "For a VTA newer than the Fig release:",
+                theme::muted_style(),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(format!("  {newer}"), cmd_style)),
+            Line::from(""),
+        ]);
+    }
+    let note: &[&str] = if state.setup_key_is_replaced() {
+        &[
+            "Finish the setup within 1h; give 24h, 7d, etc. for longer",
+            "roll-outs. The VTA replaces this setup DID by the mediator's",
+            "long-term administrator, which does not expire. With a plain",
+            "expiry it refuses to.",
+        ]
+    } else {
+        &[
+            "Do not add a time limit (--admin-expires, --admin-claim-by):",
+            "the mediator keeps this DID and would lose its access.",
+        ]
+    };
+    lines.extend(
+        note.iter()
+            .map(|l| Line::from(Span::styled(*l, theme::muted_style()))),
+    );
+    lines.extend(vec![
         Line::from(""),
-        Line::from(Span::styled(
-            "On first successful authentication the wizard will auto-rotate",
-            theme::muted_style(),
-        )),
-        Line::from(Span::styled(
-            "this setup DID to a fresh did:key — that rotated DID becomes",
-            theme::muted_style(),
-        )),
-        Line::from(Span::styled(
-            "the mediator's long-term admin identity.",
-            theme::muted_style(),
-        )),
-        Line::from(""),
-        Line::from(Span::styled("Setup DID (ephemeral):", theme::muted_style())),
+        Line::from(Span::styled("Setup DID:", theme::muted_style())),
         Line::from(Span::styled(format!("  {setup_did}"), did_style)),
     ]);
 
