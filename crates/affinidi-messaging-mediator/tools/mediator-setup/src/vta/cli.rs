@@ -167,7 +167,7 @@ pub async fn run_phase1_init(
     let ctx = context_id.unwrap_or(DEFAULT_VTA_CONTEXT);
 
     out!();
-    out!("  Setup DID (ephemeral):");
+    out!("  Setup DID:");
     out!("    {}", key.did);
     out!();
     out!("  Key stored at {} (0600)", out_path.display());
@@ -176,16 +176,15 @@ pub async fn run_phase1_init(
     out!("  create the mediator context and grant admin access to the setup DID:");
     out!();
     out!(
-        "    pnm contexts create --id {ctx} --name \"Mediator\" \\\n      --admin-did {} --admin-expires {}",
+        "    pnm contexts create --id {ctx} --name \"Mediator\" \\\n      --admin-did {}",
         key.did,
-        crate::consts::DEFAULT_VTA_SETUP_EXPIRY,
     );
     out!();
     out!("  --name is a human-readable label — change \"Mediator\" to anything");
     out!("  that fits your naming conventions.");
     out!();
-    out!("  --admin-expires defaults to 1h. Use 24h, 7d, etc. for longer");
-    out!("  roll-outs; the entry is promoted to permanent on first auth.");
+    out!("  Do not add a time limit (--admin-expires, --admin-claim-by): the");
+    out!("  mediator keeps this DID and would lose its access to the VTA.");
     out!();
     out!("  Then finish the setup — authenticate, store the credential in the");
     out!("  secret backend, write the mediator config — with:");
