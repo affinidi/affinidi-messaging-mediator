@@ -19,7 +19,7 @@ use vta_sdk::provision_client::{
 use vta_sdk::webvh::WebvhServerRecord;
 
 use super::intent::VtaIntent;
-use crate::consts::{DEFAULT_VTA_CONTEXT, DEFAULT_VTA_SETUP_EXPIRY};
+use crate::consts::{DEFAULT_VTA_CONTEXT, DEFAULT_VTA_SETUP_WINDOW};
 
 /// Whether each retry / offline option is available on the recovery
 /// prompt. The prompt dims unavailable options.
@@ -483,12 +483,42 @@ impl VtaConnectState {
     /// Render the single `pnm contexts create` command the operator runs on
     /// their Personal Network Manager to provision the mediator's context and
     /// grant admin access to the ephemeral setup DID in one shot.
+    ///
+    /// A full setup replaces the setup DID by an administrator the VTA mints,
+    /// which the VTA allows only for a grant with a claim deadline. In an
+    /// admin-only setup the setup DID stays the mediator's administrator, so
+    /// its grant has no time limit: the mediator would lose the VTA with it.
     pub fn acl_command(&self) -> Option<String> {
+        self.grant_command(&format!(" --admin-claim-by {DEFAULT_VTA_SETUP_WINDOW}"))
+    }
+
+    /// [`Self::acl_command`] for a VTA of the Fig release, which has no
+    /// `--admin-claim-by`. `None` when the same command serves both.
+    pub fn fig_acl_command(&self) -> Option<String> {
+        self.setup_key_is_replaced()
+            .then(|| {
+                self.grant_command(&format!(
+                    " --admin-expires {DEFAULT_VTA_SETUP_WINDOW} --admin-handoff"
+                ))
+            })
+            .flatten()
+    }
+
+    /// Whether the VTA mints an administrator that replaces the setup DID.
+    pub fn setup_key_is_replaced(&self) -> bool {
+        self.intent != VtaIntent::AdminOnly
+    }
+
+    fn grant_command(&self, window: &str) -> Option<String> {
         let setup_did = &self.setup_key.as_ref()?.did;
+        let window = if self.setup_key_is_replaced() {
+            window
+        } else {
+            ""
+        };
         Some(format!(
-            "pnm contexts create --id {} --name \"Mediator\" \
-             --admin-did {setup_did} --admin-expires {}",
-            self.context_id, DEFAULT_VTA_SETUP_EXPIRY
+            "pnm contexts create --id {} --name \"Mediator\" --admin-did {setup_did}{window}",
+            self.context_id
         ))
     }
 }
@@ -507,7 +537,27 @@ mod tests {
         assert!(cmd.contains("--id mediator-prod"));
         assert!(cmd.contains("--name \"Mediator\""));
         assert!(cmd.contains("--admin-did did:key:z6Mk"));
-        assert!(cmd.contains("--admin-expires 1h"));
+        // A plain expiry does not let the VTA replace the setup DID.
+        assert!(cmd.ends_with(" --admin-claim-by 1h"), "{cmd}");
+        let fig = st.fig_acl_command().unwrap();
+        assert!(fig.ends_with(" --admin-expires 1h --admin-handoff"));
+    }
+
+    /// The setup DID stays the mediator's administrator: a time limit on its
+    /// grant would end the mediator's access.
+    #[test]
+    fn an_admin_only_grant_has_no_time_limit() {
+        let mut st = VtaConnectState::new(VtaIntent::AdminOnly);
+        st.context_id = "mediator-prod".into();
+        let key = EphemeralSetupKey::generate().unwrap();
+        let did = key.did.clone();
+        st.setup_key = Some(key);
+        assert!(
+            st.acl_command()
+                .unwrap()
+                .ends_with(&format!("--admin-did {did}"))
+        );
+        assert_eq!(st.fig_acl_command(), None);
     }
 
     #[test]
