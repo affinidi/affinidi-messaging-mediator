@@ -635,6 +635,14 @@ fresh `did:key` (`admin = "generate"`), and the TUI does for
 sealed-export. `admin = "vta"` reuses the VTA credential deliberately.
 See [admin identity](#admin-identity).
 
+**The DID the mediator runs as.** The mediator takes its DID from the VTA
+context. Set `mediator_did` in `mediator.toml` as well, even though its keys
+come from a VTA; the wizard writes it. The mediator then compares the two, and
+does not start with the keys of another DID, for example because the credential
+belongs to the wrong context. The error begins with `Refusing the operating
+keys from the VTA` and names both DIDs. While `mediator_did` is empty, the
+mediator takes whatever DID the context has and logs a warning.
+
 ## How the mediator reaches the VTA after setup
 
 At startup the mediator calls the VTA to fetch its keys, over the transports
