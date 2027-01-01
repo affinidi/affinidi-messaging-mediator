@@ -24,7 +24,9 @@ use affinidi_messaging_didcomm::message::{Attachment, Message};
 use affinidi_messaging_mediator_common::errors::MediatorError;
 use affinidi_messaging_mediator_common::store::types::ForwardQueueEntry;
 use affinidi_messaging_mediator_common::tasks::forwarding::{
-    EgressPolicy, RelayMode, peer_text::escape_controls, vet_forward_endpoint,
+    EgressPolicy, RelayMode,
+    peer_text::{escape_controls, sanitize},
+    vet_forward_endpoint,
 };
 use affinidi_messaging_sdk::messages::compat::UnpackMetadata;
 use affinidi_messaging_sdk::{
@@ -580,10 +582,10 @@ async fn deliver_forward(
                 crate::monitor::Protocol::DidComm,
             );
             info!(
-                "FORWARD_ENQUEUED: to={} from={} endpoint={:?}",
+                "FORWARD_ENQUEUED: to={} from={} endpoint={}",
                 crate::log_events::hash_log(next_did_hash),
                 crate::log_events::hash_log(sender_of_record),
-                endpoint_url
+                crate::log_events::sender_text(&endpoint_url)
             );
         } else {
             // Local destination — store as before
@@ -628,7 +630,7 @@ pub(crate) async fn send_as_mediator(
         ..Default::default()
     };
     match classify_next_hop(state, to_did).await {
-        NextHop::Local => {
+        NextHop::Local | NextHop::Unresolved => {
             if !state.database.account_exists(&to_hash).await? {
                 debug!(did = %crate::log_events::did_log(to_did), "mediator message not stored: the recipient has no account here");
                 return Ok(());
@@ -698,6 +700,10 @@ enum NextHop {
     /// This mediator holds the next hop's inbox (or external forwarding is
     /// off). Delivered only if the next hop has an account here.
     Local,
+    /// Its document could not be looked up. Handled as [`Self::Local`], but a
+    /// refusal then always asks to try again later: the failure may clear, and
+    /// the answer does not tell who has an account here.
+    Unresolved,
     /// Another mediator holds it; relay there.
     Remote(RemoteHop),
     /// No route this mediator can use. Storing the message here would never
@@ -709,15 +715,14 @@ enum NextHop {
 
 /// Classify a forward's next hop by resolving its DID document (and, one hop
 /// further, a mediator it names). Only when external forwarding is enabled;
-/// otherwise every next hop is local. A next hop whose own DID cannot be
-/// resolved is local too.
+/// otherwise every next hop is local.
 async fn classify_next_hop(state: &SharedData, next: &str) -> NextHop {
     if !state.config.processors.forwarding.external_forwarding {
         return NextHop::Local;
     }
-    match state.did_resolver.resolve(next).await {
-        Ok(resolve_response) => {
-            let hop = service_endpoint_for_remote(state, next, &resolve_response.doc).await;
+    match crate::lookups::document(&state.did_resolver, next).await {
+        Ok((doc, _)) => {
+            let hop = service_endpoint_for_remote(state, next, &doc).await;
             match &hop {
                 NextHop::Remote(remote) => debug!(
                     next = ?next,
@@ -726,23 +731,22 @@ async fn classify_next_hop(state: &SharedData, next: &str) -> NextHop {
                     "Next hop is remote"
                 ),
                 NextHop::Local => debug!(next = ?next, "Next hop is local to this mediator"),
-                NextHop::Unroutable { .. } => {}
+                NextHop::Unresolved | NextHop::Unroutable { .. } => {}
             }
             hop
         }
-        // Classed as local, so it is delivered only to an account here: a
-        // resolver outage does not stop local delivery, and a next hop with no
-        // account gets the same `delivery_refused` either way.
+        // Delivered only to an account here: a resolver outage does not stop
+        // local delivery.
         Err(e) => {
             let next_hash = affinidi_messaging_mediator_common::did_identity::did_hash(next);
-            // The error can echo the unauthenticated `next`: hash it out, and
-            // log it as a Debug field so control characters are escaped.
+            // The error can echo the unauthenticated `next`: hash it out, then cut
+            // it and escape its control characters.
             warn!(
                 next_hash = %next_hash,
-                error = ?affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(&e.to_string(), next),
+                error = %sanitize(&affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(&e, next)),
                 "Next hop couldn't be resolved; delivering only to a local account"
             );
-            NextHop::Local
+            NextHop::Unresolved
         }
     }
 }
@@ -754,8 +758,8 @@ fn unroutable(session: &Session, msg: &Message, reason: &str, retryable: bool) -
     if retryable {
         warn!(
             session = %session.session_id,
-            reason = %escape_controls(reason),
-            "forward refused: the next hop's mediator could not be resolved"
+            reason = %sanitize(reason),
+            "forward refused: the next hop or its mediator could not be resolved"
         );
         MediatorError::problem(
             error_codes::DID_RESOLVE_ERROR,
@@ -1012,6 +1016,51 @@ async fn resolve_forward_sender(
     }
 }
 
+/// Whether the sender of a forward may send it to `next_did_hash` now: its own
+/// right to, and its share of the queues. Returns who it is and what it has
+/// queued for that recipient already, if read.
+async fn check_sender(
+    state: &SharedData,
+    session: &Session,
+    msg: &Message,
+    metadata: &UnpackMetadata,
+    next_did_hash: &str,
+    ephemeral: bool,
+) -> Result<(ForwardSender, Option<u32>), MediatorError> {
+    if !crate::mux::connection::may_still_send(state, session).await {
+        return Err(crate::messages::delivery_refused(
+            session,
+            Some(msg.id.to_string()),
+            "the mux member may no longer send on this connection",
+        ));
+    }
+    let sender = resolve_forward_sender(state, session, msg, metadata).await?;
+
+    // Queue + attachment limits. Per-relationship first: when a sender is
+    // genuinely flooding one peer, both this and the coarse sender total would
+    // fire, and `limits.queue.peer` is the one that tells the operator which
+    // relationship is at fault. A forward carries one attachment.
+    let queued = validate_peer_queue_limit(
+        Some(msg.id.as_str()),
+        &sender.account.did_hash,
+        next_did_hash,
+        1,
+        ephemeral,
+        state,
+        session,
+    )
+    .await?;
+    validate_sender_queue_limit(
+        Some(msg.id.as_str()),
+        &sender.account,
+        1,
+        ephemeral,
+        state,
+        session,
+    )?;
+    Ok((sender, queued))
+}
+
 /// Process a forward message: run the checks and, if it is accepted, deliver
 /// it to a local recipient or place it on the forwarding queue for a remote one.
 pub(crate) async fn process(
@@ -1051,6 +1100,7 @@ pub(crate) async fn process(
 
         let next = parse_next_did(msg, session)?;
         let next_did_hash = affinidi_messaging_mediator_common::did_identity::did_hash(&next);
+        crate::lookups::for_recipient(&session.did_hash, &next_did_hash).await;
 
         // Borrowed, not copied: the attachment is the bulk of a forward.
         let attachments: &[Attachment] = if let Some(attachments) = msg.attachments.as_deref().filter(|a| !a.is_empty()) {
@@ -1104,25 +1154,10 @@ pub(crate) async fn process(
         // account: it runs under a synthetic account with an empty DID hash
         // and the configured default ACLs (`resolve_forward_sender`).
 
-        let sender = resolve_forward_sender(state, session, msg, metadata).await?;
+        let (sender, from_queued) =
+            check_sender(state, session, msg, metadata, &next_did_hash, ephemeral).await?;
         let from_account = sender.account;
         let sender_has_account = sender.registered;
-
-        // Check queue + attachment + forward-task-queue limits before accepting.
-        // Per-relationship first: when a sender is genuinely flooding one peer,
-        // both this and the coarse sender total would fire, and `limits.queue.peer`
-        // is the one that tells the operator which relationship is at fault.
-        let from_queued = validate_peer_queue_limit(
-            Some(msg.id.as_str()),
-            &from_account.did_hash,
-            &next_did_hash,
-            attachments.len(),
-            ephemeral,
-            state,
-            session,
-        )
-        .await?;
-        validate_sender_queue_limit(Some(msg.id.as_str()), &from_account, attachments.len(), ephemeral, state, session)?;
 
         if !ephemeral
             && with_storage_timeout(
@@ -1163,10 +1198,7 @@ pub(crate) async fn process(
                 .saturating_mul(1000);
         let delay_milli = parse_delay_milli(msg.extra.get("delay_milli"), delay_limit_ms)
             .map_err(|()| {
-                warn!(
-                    "Forward delay_milli is not a whole number in 0..={delay_limit_ms}: {:?}",
-                    msg.extra.get("delay_milli")
-                );
+                warn!("Forward delay_milli is not a whole number in 0..={delay_limit_ms}");
                 MediatorError::problem_with_log(
                     error_codes::FORWARD_INVALID_DELAY,
                     &session.session_id,
@@ -1187,13 +1219,32 @@ pub(crate) async fn process(
         // Local or remote next hop? This resolves `next` (and possibly its
         // mediator) over the network, so it runs only once every cheap check
         // above has passed.
+        let late = crate::lookups::late();
         let next_hop = if ephemeral {
             NextHop::Local
         } else {
             classify_next_hop(state, &next).await
         };
+        // The sender may have been blocked, or have filled a queue, while the
+        // message waited.
+        let from_queued = if crate::lookups::waited() {
+            check_sender(state, session, msg, metadata, &next_did_hash, ephemeral)
+                .await?
+                .1
+        } else {
+            from_queued
+        };
+        let unresolved = next_hop == NextHop::Unresolved;
+        let late = unresolved && crate::lookups::late() > late;
+        let refused = |e: MediatorError| {
+            if unresolved {
+                unroutable(session, msg, &e.log_text().to_string(), true)
+            } else {
+                e
+            }
+        };
         let remote_endpoint = match next_hop {
-            NextHop::Local => None,
+            NextHop::Local | NextHop::Unresolved => None,
             NextHop::Remote(hop) => Some(hop),
             NextHop::Unroutable { reason, retryable } => {
                 return Err(unroutable(session, msg, &reason, retryable));
@@ -1218,7 +1269,8 @@ pub(crate) async fn process(
                     attachments.len(),
                     ephemeral,
                 )
-                .await?,
+                .await
+                .map_err(refused)?,
             ),
             Some(_) => {
                 check_remote_next_hop(state, session, msg, &next_did_hash, &from_account).await?;
@@ -1241,7 +1293,8 @@ pub(crate) async fn process(
                 session,
                 crate::monitor::classify_frame(data.as_bytes(), crate::monitor::Protocol::DidComm),
                 Some(msg.id.to_string()),
-            )?;
+            )
+            .map_err(refused)?;
         }
 
         let expires_at = if let Some(expires_at) = msg.expires_time {
@@ -1255,6 +1308,19 @@ pub(crate) async fn process(
         } else {
             state.clock.unix_secs() + state.limits().message_expiry_seconds
         };
+
+        // Its document may still say that another mediator holds its inbox, so
+        // a relayed message is not stored here before that had time to come.
+        if late && !state.lookups.is_missing(&next) {
+            let message = format!("{} {next_did_hash} {}", from_account.did_hash, msg.id);
+            let key = format!("held:{}", sha256::digest(message));
+            let now = state.clock.unix_secs();
+            if !crate::lookups::held_long_enough(&*state.database, &key, now).await? {
+                let reason = "the next hop's document is not at hand yet";
+                return Err(unroutable(session, msg, reason, true));
+            }
+            state.lookups.is_now_missing(&next);
+        }
 
         deliver_forward(
             state,
@@ -1271,7 +1337,8 @@ pub(crate) async fn process(
             ephemeral,
             remote_endpoint,
         )
-        .await?;
+        .await
+        .map_err(refused)?;
 
         Ok(ProcessMessageResponse::Forwarded)
     }
@@ -1488,8 +1555,8 @@ async fn service_endpoint_for_remote(
     };
 
     // One hop: the peer mediator's own document carries the transport URL.
-    let peer_doc = match state.did_resolver.resolve(&peer_mediator).await {
-        Ok(response) => response.doc,
+    let peer_doc = match crate::lookups::document(&state.did_resolver, &peer_mediator).await {
+        Ok((doc, _)) => doc,
         Err(e) => {
             return NextHop::Unroutable {
                 reason: format!(

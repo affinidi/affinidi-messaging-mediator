@@ -42,6 +42,7 @@ mod http_hardening;
 mod lifecycle;
 mod live_redelivery_request;
 mod local_did_websocket;
+mod lookups;
 mod mediator_ops;
 mod monitor_membership;
 mod monitor_membership_two_instances;

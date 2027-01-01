@@ -122,9 +122,9 @@ pub async fn authentication_refresh(
                 ProblemReportScope::Protocol,
                 "message.type.incorrect",
                 "Unexpected message type: {1}. Reason: {2}",
-                vec![msg.typ.to_string(), err.to_string()],
+                vec![crate::log_events::sender_text(&msg.typ), crate::log_events::sender_text(&err)],
                 StatusCode::BAD_REQUEST,
-                format!("Unexpected message type: {}. Reason: {}", msg.typ, err),
+                format!("Unexpected message type: {}. Reason: {}", crate::log_events::sender_text(&msg.typ), crate::log_events::sender_text(&err)),
             )
         })? {
             MessageType::AffinidiAuthenticateRefresh => (),
@@ -137,9 +137,9 @@ pub async fn authentication_refresh(
                     ProblemReportScope::Protocol,
                     "message.type.incorrect",
                     "Unexpected message type: {1}",
-                    vec![msg.typ.to_string()],
+                    vec![crate::log_events::sender_text(&msg.typ)],
                     StatusCode::BAD_REQUEST,
-                    format!("Unexpected message type: {}", msg.typ),
+                    format!("Unexpected message type: {}", crate::log_events::sender_text(&msg.typ)),
                 )
                 .into());
             }

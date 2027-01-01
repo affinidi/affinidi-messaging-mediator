@@ -502,7 +502,13 @@ fn hand_on(
     message: Message,
     meta: Box<UnpackMetadata>,
 ) {
-    let id = message.id.clone();
+    // For the log lines below: its sender chose it.
+    let id: String = message
+        .id
+        .chars()
+        .take(512)
+        .flat_map(char::escape_debug)
+        .collect();
     let Some(tx) = unclaimed else {
         tracing::debug!(
             "console live stream: set aside non-monitor message {id} (the mediator keeps it)"

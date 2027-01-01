@@ -144,7 +144,21 @@ impl Readiness {
 
 impl DidPqc {
     /// Read `doc`, the resolved document of `did`.
+    ///
+    /// The keys of a document that lists more than
+    /// [`Document::check_key_limits`] allows are not read: the result then
+    /// names none.
+    /// [`MediatorConsole::pqc_of`](crate::MediatorConsole::pqc_of) reports such
+    /// a document as an error.
     pub fn assess(did: &str, doc: &Document) -> Self {
+        if doc.check_key_limits().is_err() {
+            return Self {
+                did: did.to_string(),
+                accepts_hybrid: advertises_pq_hybrid(doc),
+                posture: Some(crypto_posture(doc).effective),
+                ..Self::default()
+            };
+        }
         let ka = doc.find_key_agreement(None);
         let key_of = |set| select_ml_kem_key(doc, &ka, set).map(|(kid, _)| kid.to_string());
         let ml_kem_codecs = [
@@ -434,6 +448,29 @@ mod tests {
         assert_eq!(d.posture, Some(CryptoPosture::Classical));
         assert!(!d.tsp_hybrid_key);
         assert!(!d.tsp_ml_dsa_65);
+    }
+
+    #[test]
+    fn no_key_is_read_from_a_document_that_lists_too_many() {
+        let did = "did:web:many.example";
+        let listing = |entries: usize| -> Document {
+            serde_json::from_value(serde_json::json!({
+                "id": did,
+                "verificationMethod": [{
+                    "id": format!("{did}#x"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc",
+                }],
+                "keyAgreement": vec![format!("{did}#x"); entries],
+            }))
+            .unwrap()
+        };
+        let most = affinidi_did_common::key_limits::MAX_LISTED_KEYS;
+        assert!(DidPqc::assess(did, &listing(most)).classical_key_agreement);
+        let d = DidPqc::assess(did, &listing(most + 1));
+        assert!(!d.classical_key_agreement, "a key was read");
+        assert_eq!(d.posture, Some(CryptoPosture::Classical));
     }
 
     #[test]

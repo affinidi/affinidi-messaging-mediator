@@ -108,6 +108,13 @@ pub(crate) async fn status_request(
                         &session.did,
                     )
                 {
+                    let did = Some(recipient_did.as_str());
+                    if crate::mux::connection::is_unchecked(state, &session.session_id, did).await {
+                        return Err(crate::mux::connection::not_checked_yet(
+                            &session.session_id,
+                            Some(msg.id.clone()),
+                        ));
+                    }
                     debug!(
                         "recipient_did: ({}) doesn't match session.did!",
                         crate::log_events::did_log(&recipient_did)
@@ -429,6 +436,16 @@ pub(crate) async fn delivery_request(
             }
             None => false,
         };
+        let named = msg.body.get("recipient_did").and_then(|v| v.as_str());
+        if !mux_member
+            && named.is_some()
+            && crate::mux::connection::is_unchecked(state, &session.session_id, named).await
+        {
+            return Err(crate::mux::connection::not_checked_yet(
+                &session.session_id,
+                Some(msg.id.clone()),
+            ));
+        }
         // Pull recipient_did and limit from message body
         let (recipient_did, limit): (String, usize) =
             _parse_and_validate_delivery_request_body(session, msg, mux_member)?;
@@ -593,6 +610,7 @@ pub(crate) async fn messages_received(
             std::collections::HashMap::new();
         // The owners whose messages this acknowledged.
         let mut acknowledged_for: Vec<String> = Vec::new();
+        let mut not_deleted = false;
         for msg_id in &message_id_list {
             // The store authorises the delete itself; try each owner this
             // session may delete for until one is accepted, those whose copy
@@ -663,8 +681,23 @@ pub(crate) async fn messages_received(
                 }
             }
             if !deleted {
-                info!("Message {msg_id} was not deleted: not this session's to delete, or already gone");
+                not_deleted = true;
+                info!(
+                    "Message {} was not deleted: not this session's to delete, or already gone",
+                    crate::log_events::sender_text(msg_id)
+                );
             }
+        }
+
+        // It may be the message of a member still being checked. A repeat
+        // finds the others deleted already.
+        if not_deleted
+            && crate::mux::connection::is_unchecked(state, &session.session_id, None).await
+        {
+            return Err(crate::mux::connection::not_checked_yet(
+                &session.session_id,
+                Some(msg.id.clone()),
+            ));
         }
 
         // The status answered is the account whose messages were acknowledged:

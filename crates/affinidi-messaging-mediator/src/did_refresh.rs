@@ -72,7 +72,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -186,6 +186,28 @@ pub(crate) struct RefreshGuard {
     per_sec: f64,
     burst: f64,
     state: Mutex<GuardState>,
+    /// The DIDs being re-resolved now, and until when those that were count as
+    /// such.
+    running: Arc<Mutex<HashMap<String, Option<Instant>>>>,
+}
+
+/// How long a re-resolution counts as running after its end: longer than a
+/// message that read the document from before it is being handled.
+const RUNNING_AFTER: Duration = Duration::from_secs(2);
+
+/// A forced re-resolution, until dropped.
+pub(crate) struct Running {
+    did: String,
+    all: Arc<Mutex<HashMap<String, Option<Instant>>>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|_, until| until.is_none_or(|until| until > now));
+        all.insert(std::mem::take(&mut self.did), Some(now + RUNNING_AFTER));
+    }
 }
 
 impl RefreshGuard {
@@ -203,7 +225,24 @@ impl RefreshGuard {
                 tokens: f64::from(burst),
                 refilled: Instant::now(),
             }),
+            running: Default::default(),
         }
+    }
+
+    fn running(&self, did: &str) -> Running {
+        let mut all = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(did.into(), None);
+        Running {
+            did: did.into(),
+            all: self.running.clone(),
+        }
+    }
+
+    /// Whether `did` is being re-resolved, or was a moment ago.
+    fn is_running(&self, did: &str) -> bool {
+        let all = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(did)
+            .is_some_and(|until| until.is_none_or(|until| until > Instant::now()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GuardState> {
@@ -401,6 +440,9 @@ async fn force_refresh(
     match guard.try_claim(did) {
         Claim::Granted => {}
         Claim::CoolingDown => {
+            if guard.is_running(did) {
+                crate::lookups::unfinished();
+            }
             debug!(
                 did = %crate::log_events::did_log(did),
                 "{reason}; not re-resolving: refreshed within the last {}s",
@@ -409,6 +451,7 @@ async fn force_refresh(
             return None;
         }
         Claim::BudgetSpent => {
+            crate::lookups::unfinished();
             debug!(
                 did = %crate::log_events::did_log(did),
                 "{reason}; not re-resolving: the budget of forced re-resolutions is spent \
@@ -422,7 +465,7 @@ async fn force_refresh(
         "{reason}; evicting the cached DID document and resolving it again"
     );
     let previous = resolver.remove(did).await;
-    match resolver.resolve(did).await {
+    match crate::lookups::again(resolver, did, Some(guard.running(did))).await {
         Ok(response) => Some(response),
         Err(e) => {
             let restore = previous.filter(|_| guard.try_restore(did));
@@ -430,7 +473,9 @@ async fn force_refresh(
                 did = %crate::log_events::did_log(did),
                 restored = restore.is_some(),
                 "re-resolving the DID failed: {}",
-                redact_did_in(&e.to_string(), did)
+                affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(
+                    &redact_did_in(&e, did)
+                )
             );
             if let Some(doc) = restore {
                 restore_cached(resolver, did, doc, guard.restore_ttl).await;
@@ -488,11 +533,19 @@ async fn resolve_for_kid_with(
     has_kid: impl Fn(&Document) -> bool,
     guard: &RefreshGuard,
 ) -> Option<Document> {
-    let response = resolver.resolve(did).await.ok()?;
-    if has_kid(&response.doc) || !may_be_stale(&response) {
+    let (doc, fresh) = crate::lookups::document(resolver, did).await.ok()?;
+    if fresh || has_kid(&doc) {
+        return Some(doc);
+    }
+    let response = crate::lookups::again(resolver, did, None::<Running>)
+        .await
+        .ok()?;
+    if !may_be_stale(&response) {
         return Some(response.doc);
     }
-    // The kid is attacker-chosen text: Debug escapes it for the log line.
+    // The kid is attacker-chosen text: Debug escapes it for the log line, and
+    // `cut` bounds it.
+    let kid = crate::log_events::cut(kid);
     let reason = format!("sender key {kid:?} is not in the cached DID document");
     match force_refresh(resolver, did, guard, &reason).await {
         Some(fresh) => Some(fresh.doc),
@@ -518,7 +571,13 @@ async fn refresh_if_stale_with(resolver: &DIDCacheClient, did: &str, guard: &Ref
     if scope_for(did).is_none() {
         return false;
     }
-    let Ok(cached) = resolver.resolve(did).await else {
+    if !matches!(
+        crate::lookups::document(resolver, did).await,
+        Ok((_, false))
+    ) {
+        return false;
+    }
+    let Ok(cached) = crate::lookups::again(resolver, did, None::<Running>).await else {
         return false;
     };
     if !may_be_stale(&cached) {
@@ -540,10 +599,7 @@ pub(crate) mod tests {
     #[cfg(feature = "didcomm")]
     use affinidi_did_common::document::DocumentExt;
     use affinidi_did_resolver_cache_sdk::{MethodName, Resolution, Resolver, config};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A `did:web` resolver serving whatever document the test sets, counting
     /// its resolutions.

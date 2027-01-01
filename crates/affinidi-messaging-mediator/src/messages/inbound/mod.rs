@@ -72,7 +72,13 @@ pub(crate) async fn handle_inbound(
     // Try DIDComm first if enabled
     #[cfg(feature = "didcomm")]
     {
-        return handle_inbound_didcomm(state, session, message).await;
+        let handled = Box::pin(handle_inbound_didcomm(state, session, message));
+        // An anonymous session is a relaying mediator's.
+        return if session.authenticated {
+            handled.await
+        } else {
+            state.lookups.relayed(&session.session_id, handled).await
+        };
     }
 
     // If only TSP is enabled, we don't support text-based inbound yet

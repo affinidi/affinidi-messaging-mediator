@@ -18,11 +18,14 @@ pub(super) const RELAY_SOCKET_LIFETIME_SECS: u64 = 3600;
 /// original sender). Anything without a problem report is an internal failure
 /// the peer cannot act on beyond retrying, so it becomes a bare 500.
 pub(super) fn relay_refusal(error: &MediatorError) -> (u16, String) {
+    use affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize;
     match error {
-        MediatorError::MediatorError(code, _, _, _, _, log_message) => (*code, log_message.clone()),
+        MediatorError::MediatorError(code, _, _, _, _, log_message) => {
+            (*code, sanitize(log_message))
+        }
         other => (
             StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-            other.to_string(),
+            sanitize(&other.to_string()),
         ),
     }
 }

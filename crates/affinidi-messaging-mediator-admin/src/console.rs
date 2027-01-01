@@ -517,6 +517,10 @@ impl MediatorConsole {
             .await
             .map_err(|_| ConsoleError::Invalid(format!("resolving {did}: timed out")))?
             .map_err(|e| ConsoleError::Invalid(format!("resolving {did}: {e}")))?;
+        resolved
+            .doc
+            .check_key_limits()
+            .map_err(|e| ConsoleError::Invalid(format!("reading {did}: {e}")))?;
         Ok(crate::pqc::DidPqc::assess(did, &resolved.doc))
     }
 

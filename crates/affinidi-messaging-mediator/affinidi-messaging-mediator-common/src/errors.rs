@@ -1,4 +1,5 @@
 use crate::error_codes;
+use crate::tasks::forwarding::peer_text::{sanitize, sanitize_to};
 use crate::types::{
     messages::GenericDataStruct,
     problem_report::{ProblemReport, ProblemReportScope, ProblemReportSorter},
@@ -431,13 +432,27 @@ impl MediatorError {
     }
 }
 
+/// Most bytes of a problem report's comment, or of one of its arguments, that
+/// a client is sent: room for a DID URL whose DID is 8,192 characters long.
+pub const REPORT_TEXT_LIMIT: usize = 9 * 1024;
+
+/// `report` as a client is sent it: the comment and each argument at most
+/// [`REPORT_TEXT_LIMIT`] bytes, with control characters escaped.
+pub fn bounded_report(mut report: ProblemReport) -> ProblemReport {
+    report.comment = sanitize_to(&report.comment, REPORT_TEXT_LIMIT);
+    for arg in &mut report.args {
+        *arg = sanitize_to(arg, REPORT_TEXT_LIMIT);
+    }
+    report
+}
+
 /// A `DIDError`'s DID as a log line shows it: the pseudonym of a DID; any
-/// other value (not a DID) as it is.
+/// other value (not a DID) as [`sanitize`] leaves it.
 fn did_for_log(did: &str) -> String {
     if did.starts_with("did:") {
         crate::log_pseudonym::of_did(did).to_string()
     } else {
-        did.to_string()
+        sanitize(did)
     }
 }
 
@@ -449,15 +464,57 @@ impl MediatorError {
     /// the reason echoes it. Every other
     /// variant carries free text that the mediator writes without a customer
     /// DID, and shows its `Display`.
+    ///
+    /// The text can quote what a client sent, so it goes through [`sanitize`]:
+    /// one line, of a bounded length.
     pub fn log_text(&self) -> String {
         match self {
-            Self::MediatorError(.., log) => log.clone(),
+            Self::MediatorError(.., log) => sanitize(log),
             Self::DIDError(_, _, did, reason) => format!(
                 "DID error: did({}) Reason: {}",
                 did_for_log(did),
-                crate::log_pseudonym::redact_did_in(reason, did)
+                // Redacted before it is cut: half a DID would not be found.
+                sanitize(&crate::log_pseudonym::redact_did_in(reason, did))
             ),
-            other => other.to_string(),
+            other => sanitize(&other.to_string()),
+        }
+    }
+
+    /// The error with every text in it through [`sanitize`], and its problem
+    /// report through [`bounded_report`], for an answer and its log line. The
+    /// DID of a `DIDError` stays whole: its pseudonym is made from it.
+    fn bounded(self) -> Self {
+        let text = |text: String| sanitize(&text);
+        match self {
+            Self::ErrorHandlingError(c, s, m) => Self::ErrorHandlingError(c, s, text(m)),
+            Self::InternalError(c, s, m) => Self::InternalError(c, s, text(m)),
+            Self::ParseError(c, s, what, m) => Self::ParseError(c, s, text(what), text(m)),
+            Self::PermissionError(c, s, m) => Self::PermissionError(c, s, text(m)),
+            Self::RequestDataError(c, s, m) => Self::RequestDataError(c, s, text(m)),
+            Self::ServiceLimitError(c, s, m) => Self::ServiceLimitError(c, s, text(m)),
+            Self::Unauthorized(c, s, m) => Self::Unauthorized(c, s, text(m)),
+            Self::DIDError(c, s, did, m) => {
+                let m = text(crate::log_pseudonym::redact_did_in(&m, &did));
+                Self::DIDError(c, s, did, m)
+            }
+            Self::ConfigError(c, s, m) => Self::ConfigError(c, s, text(m)),
+            Self::DatabaseError(c, s, m) => Self::DatabaseError(c, s, text(m)),
+            Self::MessageUnpackError(c, s, m) => Self::MessageUnpackError(c, s, text(m)),
+            Self::MessageExpired(c, s, expired, now) => {
+                Self::MessageExpired(c, s, text(expired), text(now))
+            }
+            Self::MessagePackError(c, s, m) => Self::MessagePackError(c, s, text(m)),
+            Self::NotImplemented(c, s, m) => Self::NotImplemented(c, s, text(m)),
+            Self::SessionError(c, s, m) => Self::SessionError(c, s, text(m)),
+            Self::AnonymousMessageError(c, s, m) => Self::AnonymousMessageError(c, s, text(m)),
+            Self::ForwardMessageError(c, s, m) => Self::ForwardMessageError(c, s, text(m)),
+            Self::AuthenticationError(c, m) => Self::AuthenticationError(c, text(m)),
+            Self::ACLDenied(c, m) => Self::ACLDenied(c, text(m)),
+            Self::ProcessorError(c, processor, m) => Self::ProcessorError(c, processor, text(m)),
+            Self::MediatorError(c, s, msg_id, report, http, log) => {
+                let report = Box::new(bounded_report(*report));
+                Self::MediatorError(c, s, msg_id, report, http, text(log))
+            }
         }
     }
 }
@@ -513,7 +570,7 @@ impl IntoResponse for AppError {
         // `Retry-After` header below.
         let mut retry_after_secs: Option<u64> = None;
 
-        let response = match self.error {
+        let response = match self.error.bounded() {
             MediatorError::ErrorHandlingError(error_code, session_id, msg) => {
                 event!(
                     Level::WARN,
@@ -642,7 +699,10 @@ impl IntoResponse for AppError {
                     request_id,
                     error_code,
                     error_code_str: "DIDError".to_string(),
-                    message: format!("did({did}) Error: invalid or unresolvable DID"),
+                    message: format!(
+                        "did({}) Error: invalid or unresolvable DID",
+                        sanitize_to(&did, REPORT_TEXT_LIMIT)
+                    ),
                 }
             }
             MediatorError::ConfigError(error_code, session_id, message) => {
@@ -1469,6 +1529,45 @@ mod tests {
         // A placeholder that is not a DID is shown as is.
         let err = MediatorError::DIDError(1, "s".into(), "NA".into(), "resolver down".into());
         assert_eq!(err.log_text(), "DID error: did(NA) Reason: resolver down");
+    }
+
+    /// Text a client sent is one bounded line in the log and in the answer,
+    /// and a DID is replaced before the text is cut.
+    #[tokio::test]
+    async fn a_quoted_text_is_bounded_and_on_one_line() {
+        let quoted = format!("a\nFORGED{}", "x".repeat(50_000));
+        let did = format!("did:example:{}", "d".repeat(8_192));
+        for err in [
+            MediatorError::RequestDataError(1, "s".into(), quoted.clone()),
+            MediatorError::ParseError(1, "s".into(), quoted.clone(), quoted.clone()),
+            MediatorError::DIDError(1, "s".into(), did.clone(), format!("no {did}: {quoted}")),
+            MediatorError::DIDError(1, "s".into(), quoted.clone(), "no".into()),
+            MediatorError::problem_with_log(
+                1,
+                "s",
+                None,
+                ProblemReportSorter::Error,
+                ProblemReportScope::Protocol,
+                "a.code",
+                "{1} and {2}",
+                vec![did.clone(), quoted.clone()],
+                StatusCode::BAD_REQUEST,
+                quoted.clone(),
+            ),
+        ] {
+            let log = err.log_text();
+            assert!(log.len() < 2_200, "{}", log.len());
+            assert!(!log.contains('\n') && !log.contains("ddd"), "{log}");
+            let names_did = matches!(&err, MediatorError::DIDError(_, _, d, _) if *d == did)
+                || matches!(&err, MediatorError::MediatorError(..));
+            let body = AppError::from(err).into_response().into_body();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            assert!(body.len() < 20_000, "{}", body.len());
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let told: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(!told["message"].as_str().unwrap().contains('\n'));
+            assert_eq!(body.contains(&did), names_did, "a DID is told whole");
+        }
     }
 
     #[test]
