@@ -12,7 +12,8 @@
 //!
 //! The endpoint address in that DID document is text of the same kind:
 //! [`vet_forward_endpoint`](super::vet_forward_endpoint) refuses one with such
-//! characters, and it goes through [`escape_controls`] wherever it is shown.
+//! characters, and it goes through [`escape_controls`] in a report to the sender
+//! and through [`sanitize`] in a log line.
 
 /// Most bytes of peer text kept: enough for any error message a mediator
 /// sends, small enough that a hostile peer can't fill memory or the log.
@@ -50,8 +51,13 @@ pub(crate) async fn bounded_body(mut response: reqwest::Response) -> String {
 /// character escaped (`\n`, `\u{1b}`, `\u{202e}`, ...), so it stays on one
 /// log line and reads as what it is.
 pub fn sanitize(text: &str) -> String {
-    let (kept, truncated) = if text.len() > PEER_TEXT_LIMIT {
-        let mut end = PEER_TEXT_LIMIT;
+    sanitize_to(text, PEER_TEXT_LIMIT)
+}
+
+/// [`sanitize`], cutting at `limit` bytes instead.
+pub(crate) fn sanitize_to(text: &str, limit: usize) -> String {
+    let (kept, truncated) = if text.len() > limit {
+        let mut end = limit;
         while !text.is_char_boundary(end) {
             end -= 1;
         }

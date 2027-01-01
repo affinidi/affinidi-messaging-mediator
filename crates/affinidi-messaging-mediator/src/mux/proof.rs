@@ -61,6 +61,13 @@ pub enum StatementError {
     DidUnresolvable(String),
 }
 
+impl StatementError {
+    /// The result for a statement that was not verified in time.
+    pub(crate) fn took_too_long<T>() -> Result<T, Self> {
+        Err(Self::DidUnresolvable("the look-up took too long".into()))
+    }
+}
+
 impl std::fmt::Display for StatementError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -366,6 +373,13 @@ impl StatementVerifier {
         // verified it, or the member added the key since): marking a grant
         // stale is final, so look past the cache before saying so.
         Ok(self.resolver.refresh(did).await && self.listed_now(kid, key_fp).await)
+    }
+
+    /// [`key_is_current`](Self::key_is_current), if the documents at hand say
+    /// so. `false` says nothing.
+    pub(crate) async fn key_is_known(&self, kid: &str, key_fp: &str) -> bool {
+        let did = kid.split('#').next().unwrap_or(kid);
+        crate::lookups::at_hand(self.resolver.client(), did) && self.listed_now(kid, key_fp).await
     }
 
     /// Whether the document in the cache lists `kid` for authentication, with

@@ -338,6 +338,7 @@ async fn pack_didcomm(state: &SharedData, notice: &Notice, signed: Value) -> Opt
                 &e.to_string(),
                 &notice.recipient_did,
             );
+            let e = affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(&e);
             warn!(recipient = %crate::log_events::hash_log(&notice.recipient_hash), "mux notice not packed: {e}");
             None
         }

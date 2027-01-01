@@ -283,7 +283,7 @@ async fn coordinate_mediation(
             "message.didcomm_v1.unexpected",
             format!(
                 "`{}` is a mediator-to-client message; the mediator does not accept it",
-                msg.typ
+                crate::log_events::sender_text(&msg.typ)
             ),
             StatusCode::BAD_REQUEST,
         )),
@@ -293,7 +293,10 @@ async fn coordinate_mediation(
             session,
             error_codes::PROTOCOL_UNSUPPORTED,
             "message.didcomm_v1.unsupported",
-            format!("unsupported coordinate-mediation message `{}`", msg.typ),
+            format!(
+                "unsupported coordinate-mediation message `{}`",
+                crate::log_events::sender_text(&msg.typ)
+            ),
             StatusCode::BAD_REQUEST,
         )),
     }
@@ -817,7 +820,7 @@ async fn message_pickup(
             "message.didcomm_v1.unexpected",
             format!(
                 "`{}` is a mediator-to-client message; the mediator does not accept it",
-                msg.typ
+                crate::log_events::sender_text(&msg.typ)
             ),
             StatusCode::BAD_REQUEST,
         )),
@@ -826,7 +829,10 @@ async fn message_pickup(
             session,
             error_codes::PROTOCOL_UNSUPPORTED,
             "message.didcomm_v1.unsupported",
-            format!("unsupported message-pickup message `{}`", msg.typ),
+            format!(
+                "unsupported message-pickup message `{}`",
+                crate::log_events::sender_text(&msg.typ)
+            ),
             StatusCode::BAD_REQUEST,
         )),
     }

@@ -81,6 +81,12 @@ pub(super) async fn handle_inbound_didcomm(
             Some(to_did) => {
                 if is_mediator_did(state, to_did) {
                     // Message is to the mediator
+                    if pre_unpacked.is_none()
+                        && let Some(from) = envelope.from_did.as_deref()
+                        && let Err(e) = crate::lookups::document(&state.did_resolver, from).await
+                    {
+                        return Err(sender_not_at_hand(session, from, &e));
+                    }
                     let unpacked = match pre_unpacked.take() {
                         Some(unpacked) => Ok(unpacked),
                         // A sender key missing from the cached document is
@@ -201,7 +207,7 @@ pub(super) async fn handle_inbound_didcomm(
                                 };
                                 match &member {
                                     Some(member) => member,
-                                    None => return Err(refused),
+                                    None => return Err(crate::mux::connection::sender_refusal(state, session, sender_did, refused).await),
                                 }
                             }
                         }
@@ -267,7 +273,7 @@ pub(super) async fn handle_inbound_didcomm(
                                 };
                                 match &member {
                                     Some(member) => member,
-                                    None => return Err(refused),
+                                    None => return Err(crate::mux::connection::sender_refusal(state, session, claimed, refused).await),
                                 }
                             }
                         }
@@ -319,6 +325,26 @@ pub(super) async fn handle_inbound_didcomm(
     }
     .instrument(_span)
     .await
+}
+
+/// The refusal of a message whose sender's document could not be looked up,
+/// which may clear.
+fn sender_not_at_hand(session: &Session, from: &str, reason: &str) -> MediatorError {
+    MediatorError::problem_with_log(
+        error_codes::DID_RESOLVE_ERROR,
+        &session.session_id,
+        None,
+        ProblemReportSorter::Error,
+        ProblemReportScope::Protocol,
+        "did.resolve",
+        "The sender's DID couldn't be resolved; try again later",
+        vec![],
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!(
+            "Sender's DID couldn't be resolved: {}",
+            affinidi_messaging_mediator_common::log_pseudonym::redact_did_in(reason, from)
+        ),
+    )
 }
 
 /// Strip peer-mediator re-wrap layers from an inbound message (RelayMode::Rewrap).

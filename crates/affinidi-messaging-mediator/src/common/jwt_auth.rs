@@ -187,7 +187,13 @@ pub(crate) async fn authenticate_token(
     ) {
         Ok(token_data) => token_data,
         Err(err) => {
-            event!(Level::WARN, "Decoding JWT failed {:?}", err);
+            event!(
+                Level::WARN,
+                "Decoding JWT failed {}",
+                affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(
+                    &format!("{err:?}")
+                )
+            );
             return Err(AuthError::InvalidToken);
         }
     };

@@ -22,7 +22,10 @@ pub(super) async fn consume_mux_connections(
         return Err(tt_problem(
             session,
             "unsupportedType",
-            format!("unsupported Trust Task type: {}", doc.type_uri),
+            format!(
+                "unsupported Trust Task type: {}",
+                crate::log_events::sender_text(&doc.type_uri)
+            ),
             StatusCode::NOT_IMPLEMENTED,
         ));
     }
@@ -101,7 +104,10 @@ pub(super) async fn consume_mux(
         return Err(tt_problem(
             session,
             "unsupportedType",
-            format!("unsupported Trust Task type: {}", doc.type_uri),
+            format!(
+                "unsupported Trust Task type: {}",
+                crate::log_events::sender_text(&doc.type_uri)
+            ),
             StatusCode::NOT_IMPLEMENTED,
         ));
     }
@@ -132,15 +138,25 @@ pub(super) async fn consume_mux(
     };
     let streaming = state.streaming_task.as_ref();
 
+    // The documents of the members named in an attach or a grant.
+    let prepare = || {
+        let listed = payload.get("attachments").or_else(|| payload.get("grants"));
+        let listed = listed.and_then(Value::as_array).into_iter().flatten();
+        let dids = listed.filter_map(|s| s.get("issuer").and_then(Value::as_str));
+        let dids: std::collections::HashSet<String> = dids.map(str::to_string).collect();
+        state
+            .lookups
+            .prepare(&state.did_resolver, &session.did_hash, dids)
+    };
+
     let (mut response, changed) = match task {
         ServedTask::MuxAttach => {
-            tasks::attach(
-                &ctx,
-                &*conn()?,
-                streaming,
-                state.config.limits.mux.max_attach_lifetime_secs,
-                payload,
-            )
+            let conn = conn()?;
+            crate::lookups::hurried(Box::pin(async {
+                prepare().await;
+                let max = state.config.limits.mux.max_attach_lifetime_secs;
+                tasks::attach(&ctx, &conn, streaming, max, payload).await
+            }))
             .await
         }
         ServedTask::MuxDetach => (
@@ -154,7 +170,13 @@ pub(super) async fn consume_mux(
                 tasks::Changed::default(),
             )
         }
-        ServedTask::MuxGrant => tasks::grant(&ctx, sender_did, payload).await,
+        ServedTask::MuxGrant => {
+            crate::lookups::hurried(Box::pin(async {
+                prepare().await;
+                tasks::grant(&ctx, sender_did, payload).await
+            }))
+            .await
+        }
         ServedTask::MuxList => (
             tasks::list(&ctx, sender_did, payload)
                 .await
@@ -366,7 +388,10 @@ pub(super) async fn consume_mux_admin(
         return Err(tt_problem(
             session,
             "unsupportedType",
-            format!("unsupported Trust Task type: {}", doc.type_uri),
+            format!(
+                "unsupported Trust Task type: {}",
+                crate::log_events::sender_text(&doc.type_uri)
+            ),
             StatusCode::NOT_IMPLEMENTED,
         ));
     }
