@@ -14,7 +14,7 @@
 //!
 //! Scheduling:
 //! - Endpoints are delivered to concurrently, up to `max_concurrent_endpoints`
-//! - An endpoint gets up to [`PER_ENDPOINT`] deliveries at once, one at a time
+//! - An endpoint gets up to `PER_ENDPOINT` deliveries at once, one at a time
 //!   for a sender and recipient, whose messages usually keep their queue order
 //!   (a retried message can go after later ones)
 //! - Held entries' claims are refreshed; an entry idle for
@@ -1123,7 +1123,7 @@ impl ForwardingProcessor {
     /// restarted processor's, a long requested delay, an endpoint's
     /// overflow). This loop sorts each entry into "ready now" or "parked until
     /// its not-before", and hands ready entries to delivery tasks, for at most
-    /// `max_concurrent_endpoints` endpoints and [`PER_ENDPOINT`] each at a
+    /// `max_concurrent_endpoints` endpoints and `PER_ENDPOINT` each at a
     /// time. A slow or failing endpoint therefore occupies one slot, and its
     /// backoff is a not-before on its own entries rather than a pause of the
     /// whole loop. One that failed gets one task at a time until it answers.
