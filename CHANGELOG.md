@@ -6,6 +6,59 @@ hold the history from before the move (up to mediator 0.41.2,
 mediator-common 0.17.7, test-mediator 0.22.0, mediator-admin and
 mediator-tui 0.11.0); they are no longer updated.
 
+## 0.56.1 (2027-01-01)
+
+### Changed — Quoted text in the log is one bounded line
+
+- Text quoted from a message is cut to a fixed length and kept on one line: an
+  error text to 2,048 bytes, a message id or type to 512 characters. Control
+  characters are escaped.
+- The address of a next hop, the method and path of a request and the `Origin`
+  header are cut in the same way in log lines.
+- A binary websocket frame that is not a message is logged by the reason.
+- In a problem report, the comment and each argument repeat at most 9 KiB. A
+  DID of up to 8,192 characters is still repeated whole. Problem codes are
+  unchanged.
+
+### Changed — DIDs are looked up beside a connection's other messages
+
+- A WebSocket connection goes on reading and delivering while the DID document
+  of a message's next hop is looked up. Messages from one sender to one
+  recipient keep their order. The limits are listed at the top of
+  `src/lookups.rs`.
+- A forward to a next hop whose DID does not resolve, and which cannot be
+  delivered to an account here, is refused with `74 did.resolve` (503,
+  retryable) instead of `73 delivery.refused`.
+- A relayed message for an account here whose DID document is not at hand waits
+  for the document, in case it names another mediator. If it has not come after
+  20 to 30 seconds, the next attempt delivers the message here.
+- A mux connection opens before all its stored grants are checked. A member
+  whose DID document must be looked up joins a little later, and an `attached`
+  event says so. Until then a request for it is refused with `did.resolve`. An
+  attach or a grant task waits at most 5 seconds for the documents it names.
+- Up to eight messages at a time are delivered to one next-hop endpoint, one at
+  a time from a sender to a recipient. A DID the peer could not resolve in time
+  delays that message only; for TSP, later ones from that sender to that
+  recipient wait for its first retry.
+- When an endpoint's queue is full, the sender with the most messages in it
+  gives up its newest one until the next reclaim sweep. A message delayed this
+  way may arrive after later ones of the same sender.
+- Update the mediators at both ends of a relay.
+
+### Changed — Requests are counted under known methods only
+
+- The `method` label of `http_requests_total` and
+  `http_request_duration_seconds` is one of the methods the HTTP specifications
+  define, or `other`.
+- Request timings are folded together every 5 seconds, no longer only when
+  `/metrics` is read. `/readyz` lists the task as `metrics_upkeep`.
+
+### Commits
+
+- fix(mediator): look DIDs up beside a connection's other messages (0.56) (#515)
+- fix(setup): print a grant the VTA accepts (#507)
+- chore(deps): move 0.56 to patched library versions (#508)
+
 ## 0.56.0 (2026-11-24)
 
 ### Changed — vta-sdk 0.92 and jsonwebtoken 12
