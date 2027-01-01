@@ -28,7 +28,7 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, warn};
 
 use super::fair_queue::MuxSlots;
-use super::session::{LeaveReason, MuxMember, MuxSession};
+use super::session::{LeaveReason, MuxMember, MuxSession, grant_member};
 use crate::tasks::websocket_streaming::{
     EntryKind, QueuedCommand, StreamingTask, StreamingUpdate, StreamingUpdateState,
 };
@@ -574,9 +574,28 @@ impl MuxRegistry {
         now: u64,
         grants: &[MuxGrant],
     ) -> HashSet<String> {
+        self.admit_grants_on(None, streaming, store, limits, now, grants)
+            .await
+    }
+
+    /// [`admit_grants`](Self::admit_grants), on connection `only` if given.
+    pub(crate) async fn admit_grants_on(
+        &self,
+        only: Option<&Arc<MuxConn>>,
+        streaming: Option<&StreamingTask>,
+        store: &dyn MediatorStore,
+        limits: &MuxLimits,
+        now: u64,
+        grants: &[MuxGrant],
+    ) -> HashSet<String> {
+        let connections = |principal: &str| {
+            let mut all = self.for_principal(principal);
+            all.retain(|conn| only.is_none_or(|only| Arc::ptr_eq(only, conn)));
+            all
+        };
         let mut carried = HashSet::new();
         for g in grants {
-            if self.for_principal(&g.principal_hash).is_empty() {
+            if connections(&g.principal_hash).is_empty() {
                 continue;
             }
             let current = match current_grant(store, g, limits, now).await {
@@ -587,20 +606,8 @@ impl MuxRegistry {
                     continue;
                 }
             };
-            let member = MuxMember {
-                did: current.did.clone(),
-                did_hash: current.did_hash.clone(),
-                source: super::session::MuxSource::Grant {
-                    grant_id: current.grant_id.clone(),
-                },
-                scope: current.effective_scope().clone(),
-                kid: current.kid.clone(),
-                key_fp: current.key_fp.clone(),
-                expires_at: current.effective_exp(),
-                grant_iat: current.iat,
-                attached_at: 0,
-            };
-            for conn in self.for_principal(&g.principal_hash) {
+            let member = grant_member(&current);
+            for conn in connections(&g.principal_hash) {
                 let (admitted, before) = {
                     let mut s = conn.session.lock().await;
                     let before = s.get(&member.did_hash).map(|m| wants_live(&m.scope));

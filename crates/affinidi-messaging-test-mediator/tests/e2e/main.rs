@@ -38,6 +38,7 @@ mod health_endpoints;
 mod http_hardening;
 mod lifecycle;
 mod local_did_websocket;
+mod lookups;
 mod mediator_ops;
 mod monitor_membership;
 mod monitor_membership_two_instances;

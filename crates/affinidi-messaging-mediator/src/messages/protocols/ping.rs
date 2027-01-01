@@ -55,7 +55,7 @@ pub(crate) fn process(
 
     info!(
         "ping received from: ({}) Respond?({})",
-        msg.from.clone().unwrap_or_else(|| "ANONYMOUS".to_string()),
+        crate::log_events::sender_text(msg.from.as_deref().unwrap_or("ANONYMOUS")),
         respond
     );
 

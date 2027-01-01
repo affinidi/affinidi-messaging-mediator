@@ -101,6 +101,7 @@ pub(crate) async fn authorize_local_delivery(
     ingress: Ingress,
 ) -> Result<LocalDelivery, MediatorError> {
     let from_hash = sender.did().map(did_hash);
+    crate::lookups::for_recipient(&session.did_hash, &did_hash(to_did)).await;
 
     if ingress == Ingress::Direct {
         if !state.config.security.local_direct_delivery_allowed {

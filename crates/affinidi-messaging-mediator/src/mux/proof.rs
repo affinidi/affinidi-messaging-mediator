@@ -61,6 +61,13 @@ pub enum StatementError {
     DidUnresolvable(String),
 }
 
+impl StatementError {
+    /// The result for a statement that was not verified in time.
+    pub(crate) fn took_too_long<T>() -> Result<T, Self> {
+        Err(Self::DidUnresolvable("the look-up took too long".into()))
+    }
+}
+
 impl std::fmt::Display for StatementError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -350,16 +357,23 @@ impl StatementVerifier {
             .resolve(did)
             .await
             .map_err(|e| format!("resolve {did}: {e}"))?;
-        Ok(
-            match self
-                .resolver
-                .resolve_vm_for_purpose(kid, ProofPurpose::Authentication)
-                .await
-            {
-                Ok(key) => fingerprint(&key.public_key_bytes) == key_fp,
-                Err(_) => false,
-            },
-        )
+        Ok(self.listed_now(kid, key_fp).await)
+    }
+
+    /// [`key_is_current`](Self::key_is_current), if the documents at hand say
+    /// so. `false` says nothing.
+    pub(crate) async fn key_is_known(&self, kid: &str, key_fp: &str) -> bool {
+        let did = kid.split('#').next().unwrap_or(kid);
+        crate::lookups::at_hand(self.resolver.client(), did) && self.listed_now(kid, key_fp).await
+    }
+
+    /// Whether the document in the cache lists `kid` for authentication, with
+    /// the public key `key_fp`.
+    async fn listed_now(&self, kid: &str, key_fp: &str) -> bool {
+        self.resolver
+            .resolve_vm_for_purpose(kid, ProofPurpose::Authentication)
+            .await
+            .is_ok_and(|key| fingerprint(&key.public_key_bytes) == key_fp)
     }
 
     /// Fingerprints of `did`'s `keyAgreement` keys as resolved now; empty

@@ -7,6 +7,7 @@
 use axum::{extract::State, response::IntoResponse};
 use http::{StatusCode, header};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use std::time::Duration;
 use tracing::{Level, event};
 
 /// Metric names used across the mediator.
@@ -143,6 +144,9 @@ pub mod names {
     /// counter: WebSocket connections closed because nothing (not even a
     /// pong) arrived from the peer within `limits.ws_pong_timeout_secs`.
     pub const WS_PONG_TIMEOUTS_TOTAL: &str = "ws_pong_timeouts_total";
+    /// counter: TSP messages refused because of their next hop on a raw-TSP
+    /// socket, which has no way to report it and stays open.
+    pub const WS_TSP_UNREPORTED_TOTAL: &str = "ws_tsp_refusals_unreported_total";
     /// counter: Live pushes for a DID on a mux connection refused because that
     /// DID already held its own share (8) of the connection's send queue.
     ///
@@ -553,6 +557,24 @@ pub fn init_metrics() -> Option<PrometheusHandle> {
     }
 }
 
+/// How often [`keep_up`] folds the recorded samples together.
+const UPKEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// Runs `upkeep`, the recorder's [`PrometheusHandle::run_upkeep`], every
+/// [`UPKEEP_EVERY`]. Never returns.
+///
+/// The recorder holds each histogram sample until this folds it into its
+/// distribution, or until `/metrics` is read, which on some mediators never
+/// happens.
+pub(crate) async fn keep_up(upkeep: impl Fn()) {
+    let mut every = tokio::time::interval(UPKEEP_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        upkeep();
+    }
+}
+
 /// GET /metrics — renders Prometheus text exposition format.
 pub async fn metrics_handler(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
     let body = handle.render();
@@ -716,6 +738,17 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The samples are folded together at once and then every few seconds,
+    /// whether or not anybody reads the metrics.
+    #[tokio::test(start_paused = true)]
+    async fn upkeep_runs_every_few_seconds() {
+        let runs = std::cell::Cell::new(0);
+        let kept = keep_up(|| runs.set(runs.get() + 1));
+        let minute = tokio::time::timeout(Duration::from_secs(59), kept).await;
+        assert!(minute.is_err(), "it goes on");
+        assert_eq!(runs.get(), 12);
+    }
 
     /// The histogram buckets must be strictly ascending and accepted by the
     /// exporter — otherwise `init_metrics` silently falls back to the default

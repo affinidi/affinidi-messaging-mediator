@@ -126,7 +126,7 @@ fixed buckets, so it aggregates across instances.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `http_requests_total` | counter | `method`, `route`, `status` | Requests answered. `status` is `cancelled` when the client went away first. |
+| `http_requests_total` | counter | `method`, `route`, `status` | Requests answered. `method` is `other` for a method the HTTP specifications don't define; `route` is `unmatched` when no route matched. `status` is `cancelled` when the client went away first. |
 | `http_request_duration_seconds` | histogram | `method`, `route` | Request latency. |
 | `http_requests_in_flight` | gauge | | Requests being handled now. |
 | `http_connections_open` | gauge | | TCP connections held, WebSockets included. |
@@ -192,6 +192,7 @@ fixed buckets, so it aggregates across instances.
 | `ws_streaming_lagged_total` | counter | | Times the streaming task fell behind its notification feed; clients are resynced. |
 | `ws_write_timeouts_total` | counter | | Writes that missed the write deadline; each closes its socket. |
 | `ws_pong_timeouts_total` | counter | | Sockets closed for silence past `limits.ws_pong_timeout_secs`. |
+| `ws_tsp_refusals_unreported_total` | counter | | TSP messages refused because of their next hop on a `tsp` or `tsp-ack` socket. Such a socket cannot report it and stays open; the log has the reason. |
 | `websocket_duplicate_replacements_total`, `websocket_duplicate_churn_total`, `websocket_churn_refused_total` | counter | | A newer socket for the same DID replacing an older one; replacements in quick succession; registrations refused to damp a duel. |
 | `websocket_redelivered_messages_total` | counter | | Inbox messages re-pushed after a replacement. |
 | `streaming_entries_reclaimed_total` | counter | `kind` (`direct`, `mux`), `reason` (`missing`, `dead_owner`, `outranks_mux`) | Live-delivery entries this instance took back. Normally 0 outside upgrades and instance failures. |

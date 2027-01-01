@@ -417,7 +417,7 @@ async fn ring(
     {
         Ok(()) => Ok(Outcome::Rung),
         Err(e) => {
-            tracing::warn!(gateway = %record.gateway, error = %e, "wake ring not sent");
+            tracing::warn!(gateway = %crate::log_events::sender_text(&record.gateway), error = %affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(&e.to_string()), "wake ring not sent");
             Ok(Outcome::RingFailed)
         }
     }

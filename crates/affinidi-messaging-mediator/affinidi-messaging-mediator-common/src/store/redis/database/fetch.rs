@@ -3,6 +3,7 @@ use crate::database::RedisConnection;
 use crate::error_codes;
 use crate::errors::MediatorError;
 use crate::store::types::MessageScope;
+use crate::tasks::forwarding::peer_text::sanitize;
 use crate::types::messages::{
     FetchDeletePolicy, FetchOptions, GetMessagesResponse, MessageListElement,
 };
@@ -71,7 +72,11 @@ impl Database {
                 let sub_item: Vec<String> = match from_redis_value(item.clone()) {
                     Ok(v) => v,
                     Err(e) => {
-                        warn!("Error parsing redis value: ({:?}). Reason: {:?}", item, e);
+                        // Not the value itself, which is a stored message.
+                        warn!(
+                            "Error parsing redis value. Reason: {}",
+                            sanitize(&e.to_string())
+                        );
                         messages
                             .get_errors
                             .push((format!("{item:?}"), e.to_string()));

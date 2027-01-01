@@ -336,6 +336,9 @@ async fn pack_didcomm(state: &SharedData, notice: &Notice, signed: Value) -> Opt
     {
         Ok((packed, _)) => Some(packed),
         Err(e) => {
+            let e = affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(
+                &e.to_string(),
+            );
             warn!(recipient = %notice.recipient_hash, "mux notice not packed: {e}");
             None
         }

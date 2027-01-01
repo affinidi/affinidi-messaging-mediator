@@ -8,7 +8,7 @@
 //! through the grant layer, so the socket handler owns registration with the
 //! streaming task and the events that report changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use affinidi_messaging_mediator_common::{
     did_identity::did_hash,
@@ -184,6 +184,8 @@ pub struct MuxSession {
     pub nonce: String,
     max_members: usize,
     members: HashMap<String, MuxMember>,
+    /// DID hashes of the stored grants whose keys are still being checked.
+    unchecked: HashSet<String>,
 }
 
 impl MuxSession {
@@ -195,7 +197,21 @@ impl MuxSession {
             nonce: new_nonce(),
             max_members,
             members: HashMap::new(),
+            unchecked: HashSet::new(),
         }
+    }
+
+    /// Whether the grant of member `did_hash`, or of any member, is still
+    /// being checked.
+    pub(crate) fn is_unchecked(&self, did_hash: Option<&str>) -> bool {
+        match did_hash {
+            Some(h) => self.unchecked.contains(h) && !self.members.contains_key(h),
+            None => !self.unchecked.is_empty(),
+        }
+    }
+
+    pub(crate) fn checked(&mut self, did_hash: &str) {
+        self.unchecked.remove(did_hash);
     }
 
     pub fn members(&self) -> impl Iterator<Item = &MuxMember> {
@@ -314,6 +330,25 @@ impl MuxSession {
         &mut self,
         ctx: &Ctx<'_>,
     ) -> Result<(Vec<MuxMember>, Vec<NotCarried>), MuxError> {
+        let (admitted, refused, _) = self.load_grants_with(ctx, false).await?;
+        Ok((admitted, refused))
+    }
+
+    /// [`load_grants`](Self::load_grants) without waiting for a DID look-up:
+    /// also returns the grants whose keys are yet to be checked.
+    pub(crate) async fn load_known_grants(
+        &mut self,
+        ctx: &Ctx<'_>,
+    ) -> Result<(Vec<MuxMember>, Vec<NotCarried>, Vec<MuxGrant>), MuxError> {
+        self.load_grants_with(ctx, true).await
+    }
+
+    async fn load_grants_with(
+        &mut self,
+        ctx: &Ctx<'_>,
+        only_known: bool,
+    ) -> Result<(Vec<MuxMember>, Vec<NotCarried>, Vec<MuxGrant>), MuxError> {
+        let mut unchecked = Vec::new();
         let mut admitted = Vec::new();
         let mut refused = Vec::new();
         let mut after: Option<String> = None;
@@ -336,7 +371,16 @@ impl MuxSession {
                     grant_id: grant.grant_id.clone(),
                     reason,
                 };
-                match super::grants::key_is_current(ctx.verifier, &grant.kid, &grant.key_fp).await {
+                let current = if !only_known {
+                    super::grants::key_is_current(ctx.verifier, &grant.kid, &grant.key_fp).await
+                } else if ctx.verifier.key_is_known(&grant.kid, &grant.key_fp).await {
+                    Ok(true)
+                } else {
+                    self.unchecked.insert(grant.did_hash.clone());
+                    unchecked.push(grant);
+                    continue;
+                };
+                match current {
                     Ok(true) => {}
                     Ok(false) => {
                         let _ = super::grants::revalidate(ctx, &grant).await;
@@ -363,19 +407,7 @@ impl MuxSession {
                     refused.push(refuse(LeaveReason::ConnectionFull));
                     continue;
                 }
-                let member = MuxMember {
-                    did: grant.did.clone(),
-                    did_hash: grant.did_hash.clone(),
-                    source: MuxSource::Grant {
-                        grant_id: grant.grant_id.clone(),
-                    },
-                    scope: grant.effective_scope().clone(),
-                    kid: grant.kid.clone(),
-                    key_fp: grant.key_fp.clone(),
-                    expires_at: grant.effective_exp(),
-                    grant_iat: grant.iat,
-                    attached_at: 0,
-                };
+                let member = grant_member(&grant);
                 let member = match self.members.get(&grant.did_hash) {
                     Some(existing) => merge(existing.clone(), member),
                     None => member,
@@ -388,7 +420,7 @@ impl MuxSession {
                 None => break,
             }
         }
-        Ok((admitted, refused))
+        Ok((admitted, refused, unchecked))
     }
 
     /// Admit a member carried by a stored grant, while connected. A member
@@ -492,6 +524,23 @@ impl Drop for MuxSession {
     }
 }
 
+/// The member that `grant` admits.
+pub(crate) fn grant_member(grant: &MuxGrant) -> MuxMember {
+    MuxMember {
+        did: grant.did.clone(),
+        did_hash: grant.did_hash.clone(),
+        source: MuxSource::Grant {
+            grant_id: grant.grant_id.clone(),
+        },
+        scope: grant.effective_scope().clone(),
+        kid: grant.kid.clone(),
+        key_fp: grant.key_fp.clone(),
+        expires_at: grant.effective_exp(),
+        grant_iat: grant.iat,
+        attached_at: 0,
+    }
+}
+
 /// What an attach statement must be bound to.
 #[derive(Clone, Debug)]
 pub struct AttachIdent {
@@ -509,20 +558,20 @@ pub async fn verify_attach(
     raw: &Value,
     max_attach_lifetime_secs: u64,
 ) -> Result<(MuxMember, Vec<MuxGrant>), MuxError> {
-    let verified = ctx
-        .verifier
-        .verify_attach(
-            raw,
-            &ident.session_id,
-            &ident.nonce,
-            Expect {
-                mediator_did: ctx.mediator_did,
-                principal: Some(&ident.principal_did),
-                now: ctx.now,
-                max_lifetime_secs: max_attach_lifetime_secs,
-            },
-        )
-        .await?;
+    let verified = ctx.verifier.verify_attach(
+        raw,
+        &ident.session_id,
+        &ident.nonce,
+        Expect {
+            mediator_did: ctx.mediator_did,
+            principal: Some(&ident.principal_did),
+            now: ctx.now,
+            max_lifetime_secs: max_attach_lifetime_secs,
+        },
+    );
+    let verified = crate::lookups::before_deadline(verified)
+        .await
+        .unwrap_or_else(crate::mux::proof::StatementError::took_too_long)?;
     member_standing(ctx, &verified.did_hash, &verified.scope).await?;
     let suspended =
         super::grants::suspend_unless_known_kid(ctx, &verified.did_hash, &verified.key.kid).await?;
@@ -544,7 +593,7 @@ pub async fn verify_attach(
 
 /// The member must have an account, not be blocked, and its own ACLs must
 /// allow every capability the scope asks for (§5.5).
-async fn member_standing(
+pub(super) async fn member_standing(
     ctx: &Ctx<'_>,
     member_hash: &str,
     scope: &MuxScope,

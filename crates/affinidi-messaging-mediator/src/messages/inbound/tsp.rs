@@ -46,6 +46,21 @@ pub(crate) async fn handle_inbound_tsp(
     session: &Session,
     raw: &[u8],
 ) -> Result<InboundMessageResponse, MediatorError> {
+    let handled = Box::pin(handle_tsp(state, session, raw));
+    // An anonymous session is a relaying mediator's.
+    if session.authenticated {
+        handled.await
+    } else {
+        state.lookups.relayed(&session.session_id, handled).await
+    }
+}
+
+#[cfg(feature = "tsp")]
+async fn handle_tsp(
+    state: &SharedData,
+    session: &Session,
+    raw: &[u8],
+) -> Result<InboundMessageResponse, MediatorError> {
     use affinidi_tsp::MessageType as TspMessageType;
 
     check_message_size(state, session, raw.len())?;
@@ -122,7 +137,10 @@ pub(crate) async fn handle_inbound_tsp(
     {
         member = crate::mux::connection::sender_session(state, session, &meta.sender).await;
         if member.is_none() {
-            return Err(refused);
+            let sender = Some(meta.sender.as_str());
+            return Err(
+                crate::mux::connection::sender_refusal(state, session, sender, refused).await,
+            );
         }
         member_refusal = Some(refused);
     }
@@ -261,21 +279,12 @@ pub(crate) async fn handle_inbound_tsp(
             TspMessageType::Routed | TspMessageType::Nested
         )
     {
-        let from_acls = authz::effective_acls(
+        check_send_forwarded(
             state,
+            session,
             &affinidi_messaging_mediator_common::did_identity::did_hash(&meta.sender),
         )
         .await?;
-        if authz::require_capability(&from_acls, Capability::SendForwarded).is_err() {
-            return Err(tsp_problem(
-                session,
-                error_codes::FORWARD_SENDER_DENIED,
-                "authorization.send_forwarded",
-                "Sender DID is not authorized to forward (relay) messages through this mediator"
-                    .to_string(),
-                StatusCode::FORBIDDEN,
-            ));
-        }
     }
 
     match unpacked.message_type {
@@ -332,6 +341,11 @@ pub(crate) async fn handle_inbound_tsp(
                     remaining,
                     inner,
                 } => {
+                    crate::lookups::for_recipient(
+                        &session.did_hash,
+                        &affinidi_messaging_mediator_common::did_identity::did_hash(&next),
+                    )
+                    .await;
                     let next_vid = resolve_tsp_vid(state, &next, &session.session_id).await?;
                     let resealed = pack_routed(
                         &inner,
@@ -456,6 +470,30 @@ pub(crate) async fn handle_inbound_tsp(
             deliver_tsp_local(state, session, &meta.sender, raw).await
         }
     }
+}
+
+/// Refuse a relay by a sender without SEND_FORWARDED, or by a mux member that
+/// may no longer send on this connection.
+#[cfg(feature = "tsp")]
+pub(super) async fn check_send_forwarded(
+    state: &SharedData,
+    session: &Session,
+    sender_hash: &str,
+) -> Result<(), MediatorError> {
+    let acls = authz::effective_acls(state, sender_hash).await?;
+    if authz::require_capability(&acls, Capability::SendForwarded).is_err()
+        || !crate::mux::connection::may_still_send(state, session).await
+    {
+        return Err(tsp_problem(
+            session,
+            error_codes::FORWARD_SENDER_DENIED,
+            "authorization.send_forwarded",
+            "Sender DID is not authorized to forward (relay) messages through this mediator"
+                .to_string(),
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    Ok(())
 }
 
 /// Answer a management Trust Task that arrived over TSP.
@@ -663,7 +701,18 @@ pub(super) async fn deliver_opaque(
     bytes: &[u8],
     ingress: Ingress,
 ) -> Result<InboundMessageResponse, MediatorError> {
-    let delivery = authorize_local_delivery(state, session, sender, to_vid, ingress).await?;
+    let mut delivery = authorize_local_delivery(state, session, sender, to_vid, ingress).await?;
+    // The sender or the recipient may have changed while the message waited.
+    if crate::lookups::waited() {
+        if !crate::mux::connection::may_still_send(state, session).await {
+            return Err(crate::messages::delivery_refused(
+                session,
+                None,
+                "the mux member may no longer send on this connection",
+            ));
+        }
+        delivery = authorize_local_delivery(state, session, sender, to_vid, ingress).await?;
+    }
 
     // Store in the form the recipient's protocol expects, so a pickup client can
     // recognise and decode it. A TSP message is stored as base64url(qb2) = its
@@ -712,22 +761,29 @@ pub(crate) async fn resolve_tsp_vid(
     did: &str,
     session_id: &str,
 ) -> Result<affinidi_tsp::ResolvedVid, MediatorError> {
+    crate::lookups::document(&state.did_resolver, did)
+        .await
+        .map_err(|e| tsp_resolve_problem(did, session_id, &e))?;
     affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
         .resolve_did(did)
         .await
-        .map_err(|e| {
-            MediatorError::problem(
-                error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
-                session_id,
-                None,
-                ProblemReportSorter::Error,
-                ProblemReportScope::Protocol,
-                "message.tsp.resolve",
-                "couldn't resolve TSP VID: {1}",
-                vec![format!("{did}: {e}")],
-                StatusCode::BAD_GATEWAY,
-            )
-        })
+        .map_err(|e| tsp_resolve_problem(did, session_id, &e.to_string()))
+}
+
+/// The problem report for a TSP VID that does not resolve to usable keys.
+#[cfg(feature = "tsp")]
+fn tsp_resolve_problem(did: &str, session_id: &str, e: &str) -> MediatorError {
+    MediatorError::problem(
+        error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
+        session_id,
+        None,
+        ProblemReportSorter::Error,
+        ProblemReportScope::Protocol,
+        "message.tsp.resolve",
+        "couldn't resolve TSP VID: {1}",
+        vec![format!("{did}: {e}")],
+        StatusCode::BAD_GATEWAY,
+    )
 }
 
 /// Build a TSP protocol problem report with a single human-readable message.

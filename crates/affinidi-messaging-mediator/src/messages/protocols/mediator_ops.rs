@@ -1197,7 +1197,7 @@ pub(crate) async fn consume_message_delete(
                 continue;
             }
             Err(e) => {
-                tracing::warn!(msg_id = %id, target = %target, "message/delete: lookup failed: {e}");
+                tracing::warn!(msg_id = %crate::log_events::sender_text(&id), target = %crate::log_events::sender_text(&target), "message/delete: lookup failed: {e}");
                 results.push(json!({ "msgId": id, "deleted": false }));
                 failed_ids.push(id);
                 continue;
@@ -1230,7 +1230,7 @@ pub(crate) async fn consume_message_delete(
                 results.push(json!({ "msgId": id, "deleted": false, "reason": "notFound" }));
             }
             Err(e) => {
-                tracing::warn!(msg_id = %id, target = %target, "message/delete: delete failed: {e}");
+                tracing::warn!(msg_id = %crate::log_events::sender_text(&id), target = %crate::log_events::sender_text(&target), "message/delete: delete failed: {e}");
                 results.push(json!({ "msgId": id, "deleted": false }));
                 failed_ids.push(id);
             }
