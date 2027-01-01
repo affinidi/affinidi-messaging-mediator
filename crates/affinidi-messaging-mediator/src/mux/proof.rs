@@ -66,6 +66,15 @@ impl StatementError {
     pub(crate) fn took_too_long<T>() -> Result<T, Self> {
         Err(Self::DidUnresolvable("the look-up took too long".into()))
     }
+
+    /// The result for a statement whose proof, or its key, was not verified.
+    fn unverified(why: String) -> Self {
+        if crate::messages::protocols::trust_task_verify::signer_unresolved(&why) {
+            Self::DidUnresolvable(why)
+        } else {
+            Self::ProofInvalid(why)
+        }
+    }
 }
 
 impl std::fmt::Display for StatementError {
@@ -456,12 +465,12 @@ impl StatementVerifier {
         self.verifier
             .verify_raw(raw)
             .await
-            .map_err(|e| StatementError::ProofInvalid(e.to_string()))?;
+            .map_err(|e| StatementError::unverified(e.to_string()))?;
         let key = self
             .resolver
             .resolve_vm_for_purpose(&head.verification_method, ProofPurpose::Authentication)
             .await
-            .map_err(|e| StatementError::ProofInvalid(e.to_string()))?;
+            .map_err(|e| StatementError::unverified(e.to_string()))?;
         Ok(SigningKey {
             kid: head.verification_method,
             key_fp: fingerprint(&key.public_key_bytes),
@@ -534,6 +543,20 @@ fn key_agreement_method(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member whose DID can't be looked up now is told that, not that its
+    /// proof is bad.
+    #[test]
+    fn a_member_that_cannot_be_looked_up_now_is_unresolvable() {
+        let key = "resolver error: resolve the verificationMethod's DID: ";
+        for (why, code) in [
+            ("Network timeout", "didUnresolvable"),
+            ("DID error: not found", "statementProofInvalid"),
+        ] {
+            let error = StatementError::unverified(format!("{key}{why}"));
+            assert_eq!(error.code(), code, "{why}");
+        }
+    }
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use affinidi_messaging_mediator_common::store::mux::MuxCapability;
     use affinidi_secrets_resolver::secrets::Secret;

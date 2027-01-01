@@ -206,7 +206,7 @@ The number (for logs and REST error bodies) is in 120–139.
 | 129 | 403 | `idConflict` | No | The document's `id` was already accepted (with the same or different content) |
 | 130 | — | `cancelled` | — | Not used by the mediator |
 | 131 | 422 | `taskFailed` | No | The task was attempted and could not be completed (a configuration that would not reload) |
-| 132 | 503 | `unavailable` | Yes | The mediator can't process the task now (storage busy or full, no queue survey yet, nothing to reload). Retryable |
+| 132 | 503 | `unavailable` | Yes | The mediator can't process the task now (storage busy or full, no queue survey yet, nothing to reload, the signer's DID can't be looked up). Retryable |
 | 133 | 500 | `internalError` | No | An internal failure. The detail is logged, not returned |
 | 134 | — | `unsupportedExtension` | — | Not used by the mediator |
 | 135 | — | `indeterminate` | — | Not used by the mediator |
