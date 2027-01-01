@@ -3,6 +3,7 @@ use crate::database::RedisConnection;
 use crate::error_codes;
 use crate::errors::MediatorError;
 use crate::store::types::MessageScope;
+use crate::tasks::forwarding::peer_text::sanitize;
 use crate::types::messages::{
     FetchDeletePolicy, FetchOptions, GetMessagesResponse, MessageListElement,
 };
@@ -72,7 +73,10 @@ impl Database {
                     Ok(v) => v,
                     Err(e) => {
                         // Not the value itself: a stored message lists its recipients' kids.
-                        warn!("Error parsing redis value. Reason: {:?}", e);
+                        warn!(
+                            "Error parsing redis value. Reason: {}",
+                            sanitize(&e.to_string())
+                        );
                         messages
                             .get_errors
                             .push((format!("{item:?}"), e.to_string()));

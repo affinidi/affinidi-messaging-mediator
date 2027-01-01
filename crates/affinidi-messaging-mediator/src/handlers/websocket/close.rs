@@ -65,6 +65,27 @@ pub(super) fn read_error_level(close: (u16, &'static str)) -> tracing::Level {
     }
 }
 
+/// Whether `error` refuses a message because of its next hop: one that does
+/// not resolve, takes no such message, or has no room.
+#[cfg(feature = "tsp")]
+pub(super) fn is_about_next_hop(error: &MediatorError) -> bool {
+    use crate::error_codes::*;
+    let MediatorError::MediatorError(code, ..) = error else {
+        return false;
+    };
+    [
+        TSP_NEXT_HOP_UNRESOLVABLE,
+        DID_RESOLVE_ERROR,
+        TSP_NO_ENDPOINT,
+        FORWARD_LOOP_DETECTED,
+        DELIVERY_REFUSED,
+        PQ_REQUIRED,
+        RECIPIENT_QUEUE_FULL,
+        RECIPIENT_QUEUE_BUSY,
+    ]
+    .contains(code)
+}
+
 /// The close a raw-TSP socket sends when the mediator refuses a message on it.
 ///
 /// The code is the client's cue: 1009 (too big) and 1008 (refused) mean

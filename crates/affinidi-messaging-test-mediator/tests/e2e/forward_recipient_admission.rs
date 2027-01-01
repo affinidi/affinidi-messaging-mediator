@@ -138,8 +138,8 @@ async fn forward_to_an_unresolvable_next_hop_without_an_account_is_refused() {
         .await
         .expect_err("an unresolvable next hop with no account is refused");
     assert!(
-        error.contains("delivery.refused"),
-        "expected delivery.refused, got: {error}"
+        error.contains("did.resolve"),
+        "expected did.resolve, got: {error}"
     );
     assert!(
         !env.mediator

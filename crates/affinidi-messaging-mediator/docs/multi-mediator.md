@@ -90,9 +90,9 @@ local next hop is stored only if it holds an account on this mediator;
 otherwise the forward is refused with `73 delivery.refused`. A forward never
 creates an account. A next hop whose own DID cannot be resolved is treated
 as local: delivered if it holds an account here (so a resolver outage does
-not stop local delivery), refused with `73` otherwise. If the next hop names
-a mediator whose DID cannot be resolved, the forward is refused with
-`74 did.resolve` (503, retryable).
+not stop local delivery), refused with `74 did.resolve` (503, retryable)
+otherwise. The same if the next hop names a mediator whose DID cannot be
+resolved.
 
 Rules that matter in production:
 
@@ -333,8 +333,14 @@ Once A classifies a next hop as remote, the forward is enqueued on `FORWARD_Q`
   application/didcomm-encrypted+json` for DIDComm, `application/tsp` (raw qb2)
   for TSP. TSP always goes over REST regardless of rate.
 - **Concurrency.** Up to `max_concurrent_endpoints` (32) next-hop endpoints
-  are delivered to at once. Messages for one endpoint go out one at a time,
-  usually in queue order; a retried message can go after later ones. Each
+  are delivered to at once. Up to eight messages go to one endpoint at a
+  time, at most two of them from one sender, and one at a time from a sender
+  to a recipient; an endpoint whose last delivery failed gets one at a time.
+  Messages usually go in queue order; a retried message can go after later
+  ones. When an endpoint holds all it may, the sender with the most messages
+  queued there gives up its newest one to the reclaim sweep to make room for
+  another sender's; a message delayed this way may arrive after later ones of
+  the same sender. Each
   attempt is bounded by `delivery_timeout_seconds` (90). A processor holds at
   most `batch_size` × `max_concurrent_endpoints` claimed entries, one
   endpoint at most half of them, and an endpoint backing off at most
@@ -497,7 +503,7 @@ mediator **DIDs**, not URLs).
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Error 73 `delivery.refused` at A for a recipient homed elsewhere | A classified the next hop as local (it has no account on A), or its DID document publishes no usable DIDComm endpoint (§2) | A's log names the reason; publish the mediator's DID in the user's service entry |
-| Error 74 `did.resolve` (503) at A | the mediator the next hop names couldn't be resolved | retry; check that DID and A's resolver |
+| Error 74 `did.resolve` (503) at A | the next hop, or the mediator it names, couldn't be resolved | retry; check that DID and A's resolver |
 | Message loops back to A | A's public hostname doesn't match its bind address | set `server.local_endpoints` to every public URL in A's DID document |
 | B returns `401` on `/inbound` | B isn't configured as a relay | `security.enable_inter_mediator_relay = "true"` on B |
 | Error 60 `authorization.send_forwarded` at B | B's `global_acl_default` doesn't grant `SEND_FORWARDED`, so a sender with no account on B gets nothing | widen B's default (§6) |

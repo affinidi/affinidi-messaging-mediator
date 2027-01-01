@@ -553,6 +553,8 @@ pub(super) async fn handle_socket(
             standing_read: None,
             relay_meter,
             message_meter,
+            handled: mpsc::unbounded_channel(),
+            waits: Default::default(),
             held: None,
             peer_close: None,
             #[cfg(feature = "tsp")]
@@ -622,6 +624,13 @@ pub(super) struct Connection {
     standing_read: Option<crate::common::standing::StandingRead>,
     relay_meter: Option<RelayMeter>,
     message_meter: Option<crate::handlers::ws_message_meter::WsMessageMeter>,
+    /// Frames that left the loop and have ended, from their tasks. Bounded by
+    /// the places of [`crate::lookups`].
+    handled: (
+        mpsc::UnboundedSender<Handled>,
+        mpsc::UnboundedReceiver<Handled>,
+    ),
+    waits: Arc<std::sync::Mutex<crate::lookups::LoopWaits>>,
     /// A message read but held back until it is due (see `next_inbound`).
     held: Option<Message>,
     /// The code and (log-safe) reason of the client's Close frame, when the
@@ -663,7 +672,111 @@ pub(super) struct Connection {
     tsp_drain_rest: Option<TspDrainRest>,
 }
 
+/// A frame whose handling has ended.
+#[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+struct Handled {
+    frame: Vec<u8>,
+    protocol: Protocol,
+    outcome: Result<(), MediatorError>,
+    /// Whether it got as far as its next hop.
+    recipient_known: bool,
+}
+
+/// Handle one frame.
+async fn handle_frame(
+    state: &SharedData,
+    session: &Session,
+    frame: &[u8],
+    protocol: Protocol,
+) -> Result<(), MediatorError> {
+    let arrival = state
+        .monitor
+        .received(&session.did_hash, Channel::Websocket, protocol, frame);
+    let handling = async {
+        match protocol {
+            #[cfg(feature = "tsp")]
+            Protocol::Tsp => handle_inbound_tsp(state, session, frame).await,
+            // Read as text, or checked to be UTF-8.
+            _ => handle_inbound(state, session, &String::from_utf8_lossy(frame)).await,
+        }
+    };
+    crate::monitor::with_arrival(state, Channel::Websocket, &arrival, handling)
+        .await
+        .map(drop)
+        .inspect_err(|e| {
+            state.monitor.refused(
+                &session.did_hash,
+                Channel::Websocket,
+                protocol,
+                frame,
+                arrival.envelope(),
+                e,
+            );
+        })
+}
+
+fn log_unreported(done: Handled) {
+    if let Err(e) = done.outcome {
+        warn!(
+            "Message refused after its connection ended: {}",
+            e.log_text()
+        );
+    }
+}
+
 impl Connection {
+    /// Handle a client's frame, here until it leaves (see [`crate::lookups`]),
+    /// and then in a task.
+    async fn on_client_frame(&mut self, frame: Vec<u8>, protocol: Protocol) -> Step {
+        let (ticket, left) = crate::lookups::Ticket::new(
+            &self.state.lookups,
+            &self.session.did_hash,
+            [&self.session.did, &self.state.config.mediator_did],
+            frame.len(),
+            self.mux_conn.is_some(),
+            &self.waits,
+        );
+        let (state, session) = (self.state.clone(), self.session.clone());
+        let mut handling = Box::pin(async move {
+            let handling = handle_frame(&state, &session, &frame, protocol);
+            let outcome = ticket.run(Box::pin(handling)).await;
+            Handled {
+                recipient_known: ticket.recipient_known(),
+                frame,
+                protocol,
+                outcome,
+            }
+        });
+        tokio::select! {
+            biased;
+            done = &mut handling => self.on_handled(done).await,
+            _ = left => {
+                let handled = self.handled.0.clone();
+                self.state.lookups.frames.spawn(async move {
+                    // The connection may have ended meanwhile.
+                    if let Err(mpsc::error::SendError(done)) = handled.send(handling.await) {
+                        log_unreported(done);
+                    }
+                });
+                Step::Skip
+            }
+        }
+    }
+
+    /// Tell the client if its frame was refused.
+    async fn on_handled(&mut self, done: Handled) -> Step {
+        let Err(e) = done.outcome else {
+            return Step::Proceed;
+        };
+        #[cfg(feature = "tsp")]
+        if matches!(done.protocol, Protocol::Tsp) {
+            let about_next_hop = done.recipient_known && is_about_next_hop(&e);
+            return self.on_tsp_refused(&done.frame, e, about_next_hop).await;
+        }
+        report_refusal(&self.state, &self.session, &mut self.socket, e).await;
+        Step::Skip
+    }
+
     /// The connection loop. Returns why the connection is closing.
     async fn run(&mut self) -> CloseFrameReason {
         let mut mux_sweep = tokio::time::interval(Duration::from_secs(30));
@@ -772,6 +885,10 @@ impl Connection {
                         }
                     }
                 }
+                Some(done) = self.handled.1.recv() => {
+                    woke = tokio::time::Instant::now();
+                    self.on_handled(done).await
+                }
                 _ = async { match &self.mux_conn { Some(c) => c.notify.notified().await, None => std::future::pending().await } } => {
                     woke = tokio::time::Instant::now();
                     self.on_mux_changes().await;
@@ -871,6 +988,13 @@ impl Connection {
         // itself; a relay socket was never registered), release the
         // connection count and gauge, and record the close.
         self.slot.release().await;
+
+        // Frames that ended just now, too late to be reported.
+        let (_, mut handled) = self.handled;
+        handled.close();
+        while let Ok(done) = handled.try_recv() {
+            log_unreported(done);
+        }
 
         let mut socket = self.socket;
         if let Err(e) = socket
@@ -994,60 +1118,36 @@ impl Connection {
             return self.send_relay_ack(ack).await;
         }
 
-        let is_relay = self.mode.is_relay();
-        if !is_relay {
+        if !self.mode.is_relay() {
             refresh_standing(&self.state, &mut self.session, &mut self.standing_read).await;
-        }
-        // Process the message, which also takes care of any storing and
-        // live-streaming of the message.
-        let (state, session) = (&self.state, &self.session);
-        let arrival = state.monitor.received(
-            &session.did_hash,
-            Channel::Websocket,
-            Protocol::DidComm,
-            msg.as_bytes(),
-        );
-        let outcome = crate::monitor::with_arrival(
-            state,
-            Channel::Websocket,
-            &arrival,
-            handle_inbound(state, session, msg),
-        )
-        .await;
-        if let Err(e) = &outcome {
-            state.monitor.refused(
-                &session.did_hash,
-                Channel::Websocket,
-                Protocol::DidComm,
-                msg.as_bytes(),
-                arrival.envelope(),
-                e,
-            );
+            return self
+                .on_client_frame(msg.as_bytes().to_vec(), Protocol::DidComm)
+                .await;
         }
 
+        // Handled here, one frame at a time: the peer sends the next one only
+        // after the ack.
+        let outcome = handle_frame(
+            &self.state,
+            &self.session,
+            msg.as_bytes(),
+            Protocol::DidComm,
+        );
         // A relay socket gets a `relay-ack` per frame instead of a problem
         // report. Two reasons it cannot have the latter: a problem report is
         // packed *to* `session.did`, which a relay session does not have; and
         // the relaying peer is a mediator waiting on a transport answer, not a
         // client reading its inbox. The ack is what stops a refused frame from
         // being reported as delivered — see `relay_ack`.
-        if is_relay {
-            let ack = match &outcome {
-                Ok(_) => RelayAck::accepted(frame_id(msg.as_bytes())),
-                Err(e) => {
-                    warn!("Relay frame refused: {}", e.log_text());
-                    let (code, reason) = relay_refusal(e);
-                    RelayAck::rejected(frame_id(msg.as_bytes()), code, reason)
-                }
-            };
-            return self.send_relay_ack(ack).await;
-        }
-
-        if let Err(e) = outcome {
-            report_refusal(&self.state, &self.session, &mut self.socket, e).await;
-            return Step::Skip;
-        }
-        Step::Proceed
+        let ack = match outcome.await {
+            Ok(()) => RelayAck::accepted(frame_id(msg.as_bytes())),
+            Err(e) => {
+                warn!("Relay frame refused: {}", e.log_text());
+                let (code, reason) = relay_refusal(&e);
+                RelayAck::rejected(frame_id(msg.as_bytes()), code, reason)
+            }
+        };
+        self.send_relay_ack(ack).await
     }
 
     /// A Binary frame: a TSP message, or DIDComm framed as Binary.
@@ -1068,7 +1168,7 @@ impl Connection {
         // UTF-8-decoded and handled as DIDComm exactly as before.
         #[cfg(feature = "tsp")]
         if affinidi_tsp::is_tsp(&msg) {
-            return self.on_tsp(&msg).await;
+            return self.on_client_frame(msg, Protocol::Tsp).await;
         }
 
         // Same classification without the feature, for the same reason as
@@ -1094,71 +1194,18 @@ impl Connection {
             return Step::Skip;
         }
 
-        let msg = match String::from_utf8(msg) {
-            Ok(msg) => msg,
-            Err(e) => {
-                warn!("Error processing binary message: {:?}", e);
-                return Step::Skip;
-            }
-        };
-
-        let (state, session) = (&self.state, &self.session);
-        let arrival = state.monitor.received(
-            &session.did_hash,
-            Channel::Websocket,
-            Protocol::DidComm,
-            msg.as_bytes(),
-        );
-        if let Err(e) = crate::monitor::with_arrival(
-            state,
-            Channel::Websocket,
-            &arrival,
-            handle_inbound(state, session, &msg),
-        )
-        .await
-        {
-            state.monitor.refused(
-                &session.did_hash,
-                Channel::Websocket,
-                Protocol::DidComm,
-                msg.as_bytes(),
-                arrival.envelope(),
-                &e,
-            );
-            // Told as a Text frame refusal is: a client that frames DIDComm
-            // as Binary must not take a refused message for a sent one (R1.1).
-            report_refusal(&self.state, &self.session, &mut self.socket, e).await;
+        if let Err(e) = std::str::from_utf8(&msg) {
+            warn!("Error processing binary message: {}", e);
             return Step::Skip;
         }
-        Step::Proceed
+        // A refusal is told as a Text frame's is: a client that frames DIDComm
+        // as Binary must not take a refused message for a sent one (R1.1).
+        self.on_client_frame(msg, Protocol::DidComm).await
     }
 
-    /// A TSP frame.
+    /// A TSP frame was refused.
     #[cfg(feature = "tsp")]
-    async fn on_tsp(&mut self, msg: &[u8]) -> Step {
-        let (state, session) = (&self.state, &self.session);
-        let arrival =
-            state
-                .monitor
-                .received(&session.did_hash, Channel::Websocket, Protocol::Tsp, msg);
-        let Err(e) = crate::monitor::with_arrival(
-            state,
-            Channel::Websocket,
-            &arrival,
-            handle_inbound_tsp(state, session, msg),
-        )
-        .await
-        else {
-            return Step::Skip;
-        };
-        state.monitor.refused(
-            &session.did_hash,
-            Channel::Websocket,
-            Protocol::Tsp,
-            msg,
-            arrival.envelope(),
-            &e,
-        );
+    async fn on_tsp_refused(&mut self, msg: &[u8], e: MediatorError, about_next_hop: bool) -> Step {
         warn!("WebSocket TSP inbound error: {}", e.log_text());
         // The sender's write already succeeded, so a refusal that is only
         // logged leaves it believing the message went (R1.1). A raw-TSP socket
@@ -1182,6 +1229,12 @@ impl Connection {
             return Step::Skip;
         }
         if self.mode.is_tsp() {
+            // What a next hop is like is not this client's fault, and closing
+            // would cost it its other messages. It is logged and counted.
+            if about_next_hop && !self.session.acls.get_blocked() {
+                metrics::counter!(WS_TSP_UNREPORTED_TOTAL).increment(1);
+                return Step::Skip;
+            }
             return Step::Close(tsp_refusal_close(&e));
         }
         // A DIDComm socket can carry the problem report itself.

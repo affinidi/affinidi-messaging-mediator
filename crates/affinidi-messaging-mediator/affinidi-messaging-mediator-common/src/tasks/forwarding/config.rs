@@ -71,10 +71,10 @@ pub struct ForwardingConfig {
     pub initial_backoff_ms: u64,
     /// Maximum backoff delay in milliseconds for retry
     pub max_backoff_ms: u64,
-    /// How many next-hop endpoints are delivered to at once. Messages for one
-    /// endpoint go out one at a time; different endpoints proceed in parallel
-    /// up to this limit, so a slow endpoint holds one slot rather than the
-    /// whole processor.
+    /// How many next-hop endpoints are delivered to at once. Up to eight
+    /// messages go to one endpoint at a time, one at a time from a sender to a
+    /// recipient; different endpoints proceed in parallel up to this limit, so
+    /// a slow endpoint holds one slot rather than the whole processor.
     #[serde(default = "default_max_concurrent_endpoints")]
     pub max_concurrent_endpoints: usize,
     /// Upper bound, in seconds, on one delivery attempt (connect, send and

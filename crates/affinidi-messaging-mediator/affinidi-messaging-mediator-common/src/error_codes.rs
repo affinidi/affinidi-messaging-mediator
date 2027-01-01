@@ -358,8 +358,9 @@ pub const DIRECT_DELIVERY_UNKNOWN_RECIPIENT: u16 = 72;
 /// `e.p.authorization.access_list.denied`.
 pub const DELIVERY_REFUSED: u16 = 73;
 
-/// A DID couldn't be resolved. On a forward (503, retryable): the mediator
-/// its next hop names. 400 when the recipient of a reply can't be resolved.
+/// A DID couldn't be resolved. 503, retryable: a message's sender or next hop,
+/// the mediator a next hop names, or a mux member whose grant is still being
+/// checked. 400 when the recipient of a reply can't be resolved.
 /// Problem code `e.p.did.resolve`.
 pub const DID_RESOLVE_ERROR: u16 = 74;
 

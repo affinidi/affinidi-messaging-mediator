@@ -308,7 +308,13 @@ async fn delete_one(
                     break;
                 }
             }
-            Err(err)
+            // It may be the message of a member still being checked.
+            if crate::mux::connection::is_unchecked(state, &session.session_id, None).await {
+                let session_id = &session.session_id;
+                Err(crate::mux::connection::not_checked_yet(session_id, None))
+            } else {
+                Err(err)
+            }
         }
     };
     DeleteResult {

@@ -33,7 +33,9 @@ pub(crate) fn generate_error_response(
     let mut error_msg = Message::build(
         Uuid::new_v4().to_string(),
         "https://didcomm.org/report-problem/2.0/problem-report".to_owned(),
-        json!(problem),
+        json!(affinidi_messaging_mediator_common::errors::bounded_report(
+            problem
+        )),
     )
     .pthid(thid.to_owned())
     .to(session.did.clone())
