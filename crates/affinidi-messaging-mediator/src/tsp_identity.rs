@@ -204,6 +204,18 @@ mod tsp_paths {
         }
     }
 
+    /// A resolver for `did`'s keys, once its document is looked up (see
+    /// [`crate::lookups`]).
+    async fn looked_up(
+        resolver: &DIDCacheClient,
+        did: &str,
+    ) -> Result<DidVidResolver, TspPathError> {
+        match crate::lookups::document(resolver, did).await {
+            Ok(_) => Ok(DidVidResolver::new(resolver.clone())),
+            Err(e) => Err(TspPathError::Resolve(TspError::DidResolution(e))),
+        }
+    }
+
     /// When [`MediatorTspIdentity::open_gated`] may re-resolve the sender's
     /// DID. Named variants rather than an optional store, so no caller skips
     /// the account check by leaving an argument out.
@@ -332,7 +344,7 @@ mod tsp_paths {
             raw: &[u8],
             sender_did: &str,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
-            let resolver = DidVidResolver::new(did_resolver.clone());
+            let resolver = looked_up(did_resolver, sender_did).await?;
             let scheme = direct::signature_scheme(raw).map_err(TspPathError::Crypto)?;
             if !self.pq_active() && scheme == direct::SignatureScheme::Ed25519 {
                 let sender = resolver
@@ -392,7 +404,7 @@ mod tsp_paths {
             message_type: MessageType,
             require_pq: bool,
         ) -> Result<PackedMessage, TspPathError> {
-            let resolver = DidVidResolver::new(did_resolver.clone());
+            let resolver = looked_up(did_resolver, recipient_did).await?;
             if !self.pq_active() && !require_pq {
                 let recipient = resolver
                     .resolve_did(recipient_did)
@@ -456,7 +468,7 @@ mod tsp_paths {
             remaining_route: &[String],
             next_hop_did: &str,
         ) -> Result<PackedMessage, TspPathError> {
-            let resolver = DidVidResolver::new(did_resolver.clone());
+            let resolver = looked_up(did_resolver, next_hop_did).await?;
             if !self.pq_active() {
                 let hop = resolver
                     .resolve_did(next_hop_did)

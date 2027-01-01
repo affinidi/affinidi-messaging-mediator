@@ -181,18 +181,18 @@ pub async fn store_grant(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let principal = (issuer != presenter_did).then_some(presenter_did);
-    let grant = ctx
-        .verifier
-        .verify_grant(
-            raw,
-            Expect {
-                mediator_did: ctx.mediator_did,
-                principal,
-                now: ctx.now,
-                max_lifetime_secs: ctx.limits.max_grant_lifetime_secs,
-            },
-        )
-        .await?;
+    let verified = ctx.verifier.verify_grant(
+        raw,
+        Expect {
+            mediator_did: ctx.mediator_did,
+            principal,
+            now: ctx.now,
+            max_lifetime_secs: ctx.limits.max_grant_lifetime_secs,
+        },
+    );
+    let grant = crate::lookups::before_deadline(verified)
+        .await
+        .unwrap_or_else(StatementError::took_too_long)?;
 
     // Member standing and scope, from the member's own account.
     if !ctx
@@ -404,7 +404,9 @@ pub async fn key_is_current(
     kid: &str,
     key_fp: &str,
 ) -> Result<bool, String> {
-    let r = verifier.key_is_current(kid, key_fp).await;
+    let r = crate::lookups::before_deadline(verifier.key_is_current(kid, key_fp))
+        .await
+        .unwrap_or_else(|| Err("the look-up took too long".into()));
     if r.is_err() {
         revalidate_failed("resolution");
     }

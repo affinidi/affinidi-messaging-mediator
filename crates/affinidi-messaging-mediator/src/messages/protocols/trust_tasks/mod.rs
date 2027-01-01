@@ -316,7 +316,10 @@ async fn consume_task(
                 return Err(tt_problem(
                     session,
                     "unsupportedType",
-                    format!("unsupported Trust Task type: {}", doc.type_uri),
+                    format!(
+                        "unsupported Trust Task type: {}",
+                        crate::log_events::sender_text(&doc.type_uri)
+                    ),
                     StatusCode::NOT_IMPLEMENTED,
                 ));
             }

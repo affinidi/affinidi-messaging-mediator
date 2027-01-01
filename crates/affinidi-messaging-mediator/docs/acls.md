@@ -282,7 +282,7 @@ to admit or refuse.
 ├─ sender has SEND_FORWARDED?                   else 403 authorization.send_forwarded
 ├─ (queue, attachment, delay and forward-queue limits)
 ├─ next hop local or remote? (resolves its DID document)
-│  ├─ its DID couldn't be resolved               treated as local (below)
+│  ├─ its DID couldn't be resolved               treated as local (below), but any refusal is 503 did.resolve (retryable)
 │  ├─ its mediator's DID couldn't be resolved    503 did.resolve (retryable)
 │  └─ publishes no usable DIDComm endpoint       403 delivery.refused
 ├─ local next hop:

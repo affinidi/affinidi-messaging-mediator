@@ -198,7 +198,7 @@ affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
 affinidi-tsp = { workspace = true, optional = true }
 ## Multibase/multicodec encoding helpers: didcomm key encoding, and the check
 ## that operating keys match the mediator's DID document (`key_binding`).
-affinidi-encoding = "0.2.5"
+affinidi-encoding = "0.2.6"
 ## Shared types: DatabaseHandler, errors, config structs, secret storage.
 ## Backend features are enabled below via the mediator's own cargo features
 ## so operators only compile the backends their deployment needs.
@@ -316,7 +316,7 @@ url.workspace = true
 
 # ── Async Runtime ────────────────────────────────────────────────────────
 tokio = { workspace = true, features = ["full"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 async-convert = "1"
 async-trait.workspace = true
 futures-util = { workspace = true, features = ["default"] }
@@ -367,7 +367,7 @@ tikv-jemallocator = { version = "0.8", optional = true }
 [dev-dependencies]
 ## The `/tsp/authenticate` unit test builds a `did:key` multikey; without
 ## `didcomm` nothing else pulls this in.
-affinidi-encoding = "0.2.5"
+affinidi-encoding = "0.2.6"
 lazy_static = "1"
 ## `FjallStore` smoke tests open a temp directory.
 tempfile.workspace = true

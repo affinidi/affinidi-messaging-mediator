@@ -192,7 +192,7 @@ pub(crate) async fn accept(
         )),
         TrustTaskVerification::Warn => {
             tracing::warn!(
-                type_uri = %doc.type_uri,
+                type_uri = %crate::log_events::sender_text(&doc.type_uri),
                 sender = %crate::log_events::did_log(sender_did),
                 code = rejection.code(),
                 "{} — accepted anyway (security.trust_task_verification = \"warn\"); \

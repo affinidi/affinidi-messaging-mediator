@@ -14,13 +14,14 @@ pub(super) async fn report_refusal(
     socket: &mut BoundedSocket,
     error: MediatorError,
 ) {
-    warn!("WebSocket inbound error: {}", error.log_text());
+    let log_text = error.log_text();
+    warn!("WebSocket inbound error: {log_text}");
     #[cfg(feature = "didcomm")]
     match error {
-        MediatorError::MediatorError(_, _, msg_id, problem_report, _, log_message) => {
+        MediatorError::MediatorError(_, _, msg_id, problem_report, _, _) => {
             match _package_problem_report(state, session, msg_id, *problem_report).await {
                 Ok(msg) => {
-                    warn!(log_message);
+                    warn!("{log_text}");
                     if let Err(e) = socket.send(Message::Text(msg.into())).await {
                         warn!("Failed to send problem report to WebSocket client: {e}");
                     }
@@ -29,12 +30,12 @@ pub(super) async fn report_refusal(
             }
         }
         // A generic error carries no problem report to send.
-        other => warn!("Error processing message: {}", other.log_text()),
+        _ => warn!("Error processing message: {log_text}"),
     }
     #[cfg(not(feature = "didcomm"))]
     {
         let _ = (state, session, socket);
-        warn!("Error processing message: {}", error.log_text());
+        warn!("Error processing message: {log_text}");
     }
 }
 
@@ -93,7 +94,9 @@ pub(super) async fn _package_problem_report(
     let mut pr_msg = DidcommMessage::build(
         Uuid::new_v4().to_string(),
         "https://didcomm.org/report-problem/2.0/problem-report".to_string(),
-        json!(problem_report),
+        json!(affinidi_messaging_mediator_common::errors::bounded_report(
+            problem_report
+        )),
     )
     .from(state.config.mediator_did.clone())
     .to(session.did.to_string())

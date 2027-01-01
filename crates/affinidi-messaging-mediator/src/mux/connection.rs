@@ -18,7 +18,10 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use affinidi_messaging_mediator_common::store::mux::{MuxCapability, MuxChange};
+use affinidi_messaging_mediator_common::{
+    errors::MediatorError,
+    store::mux::{MuxCapability, MuxChange, MuxGrant},
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -28,7 +31,7 @@ use uuid::Uuid;
 use super::grants::Ctx;
 use super::proof::StatementVerifier;
 use super::registry::MuxConn;
-use super::session::{LeaveReason, MuxMember, MuxSession, MuxSource};
+use super::session::{LeaveReason, MuxMember, MuxSession, MuxSource, grant_member};
 use crate::SharedData;
 use crate::common::session::Session;
 use crate::tasks::websocket_streaming::{MemberChange, QueuedCommand};
@@ -256,6 +259,7 @@ pub async fn pack_event(state: &SharedData, principal_did: &str, payload: Value)
                 &e.to_string(),
                 principal_did,
             );
+            let e = affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(&e);
             warn!("mux event not packed: {e}");
             None
         }
@@ -322,6 +326,7 @@ pub async fn seal_document(
                 &e.to_string(),
                 recipient_did,
             );
+            let e = affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(&e);
             warn!("{what} not sealed, recipient VID unresolved: {e}");
             None
         }
@@ -330,6 +335,7 @@ pub async fn seal_document(
                 &e.to_string(),
                 recipient_did,
             );
+            let e = affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(&e);
             warn!("{what} not sealed: {e}");
             None
         }
@@ -443,11 +449,12 @@ pub async fn open(
 
     // Loaded before the session is shared, so no lock is held across the DID
     // resolution each grant's key check needs (R1.3).
-    let (admitted, refused) = match mux.load_grants(&c).await {
+    // Those whose keys need a look-up are checked once the connection is open.
+    let (admitted, refused, unchecked) = match mux.load_known_grants(&c).await {
         Ok(r) => r,
         Err(e) => {
             warn!(principal = %crate::log_events::hash_log(&session.did_hash), "mux grants could not be loaded: {e}");
-            (Vec::new(), Vec::new())
+            Default::default()
         }
     };
     // Notices are sealed for the wire this principal now uses, and those
@@ -482,6 +489,9 @@ pub async fn open(
     // revocation or suspension committed in between found nothing here to
     // detach. Re-read them now: any committed later finds the connection.
     sweep(state, &conn, false).await;
+    if !unchecked.is_empty() {
+        tokio::spawn(check_grants(state.clone(), conn.clone(), unchecked));
+    }
 
     let mut frames = Vec::new();
     let ready = json!({
@@ -553,6 +563,127 @@ pub async fn open(
         );
     }
     (conn, frames)
+}
+
+/// Check the grants that [`open`] left `unchecked` and carry their members on
+/// `conn`. A few at a time, so one slow DID host holds up its own members only.
+async fn check_grants(state: SharedData, conn: Arc<MuxConn>, unchecked: Vec<MuxGrant>) {
+    use futures_util::StreamExt;
+    let session_id = conn.session.lock().await.session_id.clone();
+    let mut late = Vec::new();
+    for round in state.lookups.rounds(unchecked, |g| &g.did) {
+        let mut checks = futures_util::stream::iter(round)
+            .map(|grant| check_grant(&state, &conn, grant))
+            .buffer_unordered(CHECK_PARALLEL);
+        while let Some(checked) = checks.next().await {
+            late.extend(checked);
+        }
+        if state.mux.get(&session_id).is_none() {
+            return;
+        }
+    }
+    // The slow look-ups ran on: once more for those that have ended.
+    for grant in late {
+        let did = &grant.did;
+        let again = if crate::lookups::at_hand(&state.did_resolver, did) {
+            check_grant(&state, &conn, grant).await
+        } else {
+            Some(grant)
+        };
+        if let Some(grant) = again {
+            conn.session.lock().await.checked(&grant.did_hash);
+            let left = (grant_member(&grant), LeaveReason::ResolutionFailed);
+            conn.report_left(vec![left]).await;
+        }
+    }
+}
+
+/// Grants one [`check_grants`] checks at once.
+const CHECK_PARALLEL: usize = 32;
+
+/// Check one grant and carry its member, or report why not. Returns it if its
+/// DID could not be resolved in time.
+async fn check_grant(state: &SharedData, conn: &Arc<MuxConn>, grant: MuxGrant) -> Option<MuxGrant> {
+    let c = ctx(state, state.trust_task_keys.statements(&state.did_resolver));
+    let current = crate::lookups::hurried(async {
+        let did = [grant.did.clone()];
+        let account = &grant.principal_hash;
+        state
+            .lookups
+            .prepare(&state.did_resolver, account, did)
+            .await;
+        super::grants::key_is_current(c.verifier, &grant.kid, &grant.key_fp).await
+    })
+    .await;
+    let refused = match current {
+        Err(_) => return Some(grant),
+        Ok(false) => {
+            let _ = super::grants::revalidate(&c, &grant).await;
+            Some(LeaveReason::KeyRotated)
+        }
+        Ok(true) => super::session::member_standing(&c, &grant.did_hash, grant.effective_scope())
+            .await
+            .is_err()
+            .then_some(LeaveReason::AccountBlocked),
+    };
+    if let Some(reason) = refused {
+        conn.session.lock().await.checked(&grant.did_hash);
+        conn.report_left(vec![(grant_member(&grant), reason)]).await;
+        return None;
+    }
+    // Reads the grant again, so one revoked meanwhile is not carried.
+    let (streaming, now) = (state.streaming_task.as_ref(), state.clock.unix_secs());
+    let grants = std::slice::from_ref(&grant);
+    state
+        .mux
+        .admit_grants_on(Some(conn), streaming, c.store, &c.limits, now, grants)
+        .await;
+    conn.session.lock().await.checked(&grant.did_hash);
+    None
+}
+
+/// Whether `session_id`'s mux connection is still checking the stored grant of
+/// `did`, or of any member. A request for such a member is refused with
+/// [`not_checked_yet`].
+pub(crate) async fn is_unchecked(state: &SharedData, session_id: &str, did: Option<&str>) -> bool {
+    let Some(conn) = state.mux.get(session_id) else {
+        return false;
+    };
+    let hash = did.map(affinidi_messaging_mediator_common::did_identity::did_hash);
+    let session = conn.session.lock().await;
+    session.is_unchecked(hash.as_deref())
+}
+
+/// The refusal of a request for a member whose stored grant is being checked.
+pub(crate) fn not_checked_yet(session_id: &str, msg_id: Option<String>) -> MediatorError {
+    use affinidi_messaging_sdk::messages::problem_report::{
+        ProblemReportScope, ProblemReportSorter,
+    };
+    MediatorError::problem(
+        crate::error_codes::DID_RESOLVE_ERROR,
+        session_id,
+        msg_id,
+        ProblemReportSorter::Error,
+        ProblemReportScope::Protocol,
+        "did.resolve",
+        "The grant of a DID on this connection is still being checked; try again later",
+        vec![],
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+    )
+}
+
+/// `refused`, the refusal of a frame from `sender`, which is not carried on
+/// `session`'s connection; [`not_checked_yet`] if it may be soon.
+pub(crate) async fn sender_refusal(
+    state: &SharedData,
+    session: &Session,
+    sender: Option<&str>,
+    refused: MediatorError,
+) -> MediatorError {
+    if sender.is_some() && is_unchecked(state, &session.session_id, sender).await {
+        return not_checked_yet(&session.session_id, None);
+    }
+    refused
 }
 
 /// Pause points for tests that need to land a change inside a race window.
@@ -1282,6 +1413,22 @@ pub async fn sender_session(
         expires_at: session.expires_at,
         ..Default::default()
     })
+}
+
+/// Whether `session`, which may be a member's from [`sender_session`], may
+/// still send on its connection.
+pub(crate) async fn may_still_send(state: &SharedData, session: &Session) -> bool {
+    let Some(conn) = state.mux.get(&session.session_id) else {
+        return true;
+    };
+    let principal = Session {
+        did_hash: conn.session.lock().await.principal_hash.clone(),
+        ..session.clone()
+    };
+    principal.did_hash == session.did_hash
+        || sender_session(state, &principal, &session.did)
+            .await
+            .is_some()
 }
 
 /// The DID of the member `did_hash` on `session_id`'s mux connection, if it

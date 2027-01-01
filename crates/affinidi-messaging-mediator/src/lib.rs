@@ -130,6 +130,8 @@ pub mod handlers;
 /// DID pseudonyms, change-only live-delivery lines, rate-limited queue
 /// refusals and the once-a-minute summary line.
 pub(crate) mod log_events;
+
+pub(crate) mod lookups;
 #[doc(hidden)]
 pub mod messages;
 #[doc(hidden)]
@@ -264,6 +266,8 @@ pub struct SharedData {
     /// This instance's `messaging/wake/*` state: rate limits, armed requests
     /// and rings awaiting a gateway's answer (see [`wake`]).
     pub wake: Arc<wake::WakeService>,
+    /// Look-ups of DID documents that messages wait for (see [`lookups`]).
+    pub(crate) lookups: Arc<lookups::Lookups>,
 }
 
 impl SharedData {

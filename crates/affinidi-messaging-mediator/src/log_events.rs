@@ -11,13 +11,18 @@
 //!   [`REFUSAL_WINDOW`] per (gate, sender, recipient), carrying how many were
 //!   refused since that pair's last line. Its memory is capped at
 //!   [`REFUSAL_PAIRS_CAP`] pairs.
+//! - [`sender_text`] and [`cut`]: text a sender chose (a message id, a type)
+//!   is cut to [`SENDER_TEXT_MAX`] characters before it is logged or repeated
+//!   in a refusal.
 //! - [`summary_loop`]: one `event="summary"` INFO line a minute with the
 //!   connection, live-delivery and refusal counts, and the most-refused pairs.
 //!
 //! The counters and the throttle are process-wide: a process running several
 //! mediators (tests) shares them, which only merges their summaries.
 
-use affinidi_messaging_mediator_common::{log_pseudonym, store::MediatorStore};
+use affinidi_messaging_mediator_common::{
+    log_pseudonym, store::MediatorStore, tasks::forwarding::peer_text::escape_controls,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -27,6 +32,31 @@ use tracing::{info, warn};
 pub(crate) use affinidi_messaging_mediator_common::log_pseudonym::{
     of_did as did_log, of_hash as hash_log,
 };
+
+/// Most characters of a text its sender chose that a log line or a refusal
+/// repeats.
+pub(crate) const SENDER_TEXT_MAX: usize = 512;
+
+/// The first [`SENDER_TEXT_MAX`] characters of `text`. For a field logged with
+/// `Debug`, which escapes control characters itself.
+pub(crate) fn cut(text: &str) -> &str {
+    match text.char_indices().nth(SENDER_TEXT_MAX) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
+/// `text` as a log line or a refusal repeats it: [`cut`], with an ellipsis
+/// where something is missing, and with control characters escaped.
+pub(crate) fn sender_text(text: impl std::fmt::Display) -> String {
+    let text = text.to_string();
+    let kept = cut(&text);
+    let mut out = escape_controls(kept);
+    if kept.len() < text.len() {
+        out.push('…');
+    }
+    out
+}
 
 /// At most one queue-refusal WARN per pair in this window.
 pub(crate) const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
@@ -353,6 +383,20 @@ mod tests {
             sender: s.into(),
             recipient: r.into(),
         }
+    }
+
+    #[test]
+    fn text_a_sender_chose_is_cut_and_escaped() {
+        let type_ = "https://didcomm.org/trust-ping/2.0/ping";
+        assert_eq!(sender_text(type_), type_);
+        assert_eq!(
+            sender_text("é".repeat(SENDER_TEXT_MAX)).chars().count(),
+            512
+        );
+        let long = sender_text("é".repeat(1_000_000));
+        assert_eq!(long, format!("{}…", "é".repeat(SENDER_TEXT_MAX)));
+        assert_eq!(sender_text("a\nWARN forged"), "a\\nWARN forged");
+        assert_eq!(cut("short"), "short");
     }
 
     #[test]

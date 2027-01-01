@@ -353,13 +353,14 @@ impl MetaEnvelope {
             .as_deref()
             .map_or_else(|| "<unknown>".to_string(), did_hash);
         // The message id and type are attacker-influenced: Debug fields escape
-        // control characters, so a crafted value cannot forge log lines.
+        // control characters, so a crafted value cannot forge log lines, and
+        // `cut` bounds its length.
         warn!(
             sender = %sender_hash,
             sender_source = %sender_source,
             recipient = %recipient_hash,
-            message_id = ?msg.id,
-            message_type = ?msg.typ,
+            message_id = ?crate::log_events::cut(&msg.id),
+            message_type = ?crate::log_events::cut(&msg.typ),
             layers = %describe_layers(layers),
             sha256_hash = %self.sha256_hash,
             "Non-conformant DIDComm envelope layering accepted (observability only, not \
@@ -880,7 +881,7 @@ async fn resolve_authentication_vm(
             })
             .await?
         }
-        None => did_resolver.resolve(did).await.ok()?.doc,
+        None => crate::lookups::document(did_resolver, did).await.ok()?.0,
     };
     let auth = doc.find_authentication(None);
     let kid = prefer_kid
