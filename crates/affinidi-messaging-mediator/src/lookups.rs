@@ -56,11 +56,9 @@ use std::{
 
 use affinidi_did_common::Document;
 use affinidi_did_resolver_cache_sdk::{DIDCacheClient, ResolveResponse, errors::DIDCacheError};
-use affinidi_messaging_mediator_common::{
-    did_identity::account_did,
-    errors::MediatorError,
-    store::{MediatorStore, TrustTaskClaim},
-};
+#[cfg(feature = "didcomm")]
+use affinidi_messaging_mediator_common::store::{MediatorStore, TrustTaskClaim};
+use affinidi_messaging_mediator_common::{did_identity::account_did, errors::MediatorError};
 use affinidi_messaging_sdk::messages::problem_report::{ProblemReportScope, ProblemReportSorter};
 use futures_util::{StreamExt, future::BoxFuture};
 use http::StatusCode;
@@ -131,8 +129,10 @@ pub(crate) struct Limits {
     /// another mediator ([`held_long_enough`]). A mediator that relays with
     /// three retries or fewer gives up earlier, after about 17 s; the message
     /// is then lost, and its sender gets a report.
+    #[cfg(feature = "didcomm")]
     missing_for: Duration,
     /// Next hops remembered so.
+    #[cfg(feature = "didcomm")]
     missing_most: usize,
     /// How long a connection stands still in a row, for a place or for the
     /// document of a sender other than its own DID. Short enough that other
@@ -163,7 +163,9 @@ const LIMITS: Limits = Limits {
     kept_for: Duration::from_secs(90),
     kept_bytes: 8 << 20,
     kept_least: 16 << 10,
+    #[cfg(feature = "didcomm")]
     missing_for: Duration::from_secs(300),
+    #[cfg(feature = "didcomm")]
     missing_most: 4096,
     stand_still: Duration::from_secs(1),
     stand_still_total: Duration::from_secs(5),
@@ -512,6 +514,7 @@ impl Lookups {
     }
 
     /// Whether the document of `did` is known not to come.
+    #[cfg(feature = "didcomm")]
     pub(crate) fn is_missing(&self, did: &str) -> bool {
         let missing = lock(&self.missing);
         let since = missing.get(account_did(did).as_ref());
@@ -519,6 +522,7 @@ impl Lookups {
     }
 
     /// Remember that the document of `did` did not come, until one does.
+    #[cfg(feature = "didcomm")]
     pub(crate) fn is_now_missing(&self, did: &str) {
         let limits = &self.limits;
         let mut missing = lock(&self.missing);
@@ -997,12 +1001,14 @@ pub(crate) fn unfinished() {
 
 /// How many look-ups of the relayed message being handled did not end in time.
 /// 0 for any other message.
+#[cfg(feature = "didcomm")]
 pub(crate) fn late() -> usize {
     let late = RELAYED.try_with(|relayed| relayed.unfinished.load(Ordering::Relaxed));
     late.unwrap_or(0)
 }
 
 /// Seconds in one of the slots [`held_long_enough`] counts in.
+#[cfg(feature = "didcomm")]
 const SLOT: u64 = 10;
 
 /// Whether the relayed message `key` was first held for a document more than
@@ -1011,6 +1017,7 @@ const SLOT: u64 = 10;
 /// The first attempt is recorded in the store, since the next one may reach
 /// another instance of this mediator. The store only tells whether a slot is
 /// the recorded one, so the last three are tried.
+#[cfg(feature = "didcomm")]
 pub(crate) async fn held_long_enough(
     store: &dyn MediatorStore,
     key: &str,
@@ -1255,7 +1262,7 @@ mod tests {
 
     /// A message held for a document is let go at its fifth attempt, whichever
     /// instance of the mediator each one reaches.
-    #[cfg(feature = "memory-backend")]
+    #[cfg(all(feature = "didcomm", feature = "memory-backend"))]
     #[tokio::test]
     async fn a_message_is_held_for_a_while() {
         let shared = crate::store::MemoryStore::new();
@@ -1268,6 +1275,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "didcomm")]
     #[tokio::test(start_paused = true)]
     async fn a_missing_document_is_remembered_until_found() {
         let all = all(Limits {
