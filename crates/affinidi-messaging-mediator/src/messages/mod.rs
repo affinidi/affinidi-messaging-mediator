@@ -30,7 +30,7 @@ pub(crate) fn delivery_refused(
 ) -> MediatorError {
     tracing::warn!(
         session = %session.session_id,
-        reason = %reason,
+        reason = %affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize(reason),
         "delivery refused; the sender is told only that it was refused"
     );
     MediatorError::problem(
@@ -247,9 +247,12 @@ impl MessageType {
                 ProblemReportScope::Protocol,
                 "me.not_implemented",
                 "Unsupported message type: {1}",
-                vec![type_.to_string()],
+                vec![crate::log_events::sender_text(type_)],
                 StatusCode::NOT_IMPLEMENTED,
-                format!("Unsupported message type: {type_}"),
+                format!(
+                    "Unsupported message type: {}",
+                    crate::log_events::sender_text(type_)
+                ),
             )),
         }
     }
@@ -353,11 +356,18 @@ impl MessageHandler for Message {
                     ProblemReportScope::Protocol,
                     "message.type.incorrect".into(),
                     "Unexpected message type: {1}. Reason: {2}".into(),
-                    vec![self.typ.to_string(), err.to_string()],
+                    vec![
+                        crate::log_events::sender_text(&self.typ),
+                        crate::log_events::sender_text(&err),
+                    ],
                     None,
                 )),
                 StatusCode::BAD_REQUEST.as_u16(),
-                format!("Unexpected message type: {}. Reason: {}", self.typ, err),
+                format!(
+                    "Unexpected message type: {}. Reason: {}",
+                    crate::log_events::sender_text(&self.typ),
+                    crate::log_events::sender_text(&err)
+                ),
             )
         })?);
 

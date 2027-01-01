@@ -109,7 +109,7 @@ returned; they are kept so a number is never reused.
 | 71 | 403 | `w.m.direct_delivery.denied`<br>`e.p.direct_delivery.denied` | No | Mediator is not accepting direct delivery; messages must be wrapped in a forward |
 | 72 | — | `w.m.direct_delivery.recipient.unknown` | — | No longer returned; reported as 73 |
 | 73 | 403 | `e.p.delivery.refused`<br>`e.p.authorization.access_list.denied` | No | Message not accepted for delivery: unknown or non-local recipient, missing receive permission, or blocked by the access list. The reason is logged, not returned |
-| 74 | 503 | `e.p.did.resolve` | Maybe | A DID couldn't be resolved. On a forward (503, retryable): the mediator its next hop names. 400 when the recipient of a reply can't be resolved |
+| 74 | 503 | `e.p.did.resolve` | Maybe | A DID couldn't be resolved. 503, retryable: a message's sender or next hop, the mediator a next hop names, or a mux member whose grant is still being checked. 400 when the recipient of a reply can't be resolved |
 | 75 | 500 | `e.p.message.recipients.missing` | No | There are no recipients for this message |
 | 76 | 500 | `e.p.message.recipients.too_many` | No | There are too many recipients for this message |
 | 77 | — | `e.p.me.storage.message.error` | — | No longer returned; a handled message with nothing to answer (a ping with `response_requested: false`) is a `200` with `data: "Empty"` |

@@ -105,7 +105,7 @@ pub async fn authentication_challenge(
         {
             info!(
                 "DID({}) is unknown and mediator_acl_mode is explicit_allow — rejecting",
-                session.did
+                crate::log_events::sender_text(&session.did)
             );
             return Err(MediatorError::problem(
                 error_codes::AUTH_DID_BLOCKED,

@@ -1421,7 +1421,7 @@ impl StreamingTask {
             live.slots = client_slots.clone();
             live.wake_only = *wake_only;
             debug!(
-                did = did,
+                did = %crate::log_events::sender_text(did),
                 session = new_session_id,
                 "re-registration of the live entry; updated in place"
             );
@@ -1460,7 +1460,7 @@ impl StreamingTask {
                 },
             );
             debug!(
-                did = did,
+                did = %crate::log_events::sender_text(did),
                 session = new_session_id,
                 "re-registration of a standby entry; updated in place"
             );
@@ -1486,7 +1486,7 @@ impl StreamingTask {
                         .or_default()
                         .push(new_entry(0));
                     debug!(
-                        did = did,
+                        did = %crate::log_events::sender_text(did),
                         session = new_session_id,
                         "Mux member registered behind a direct socket; standing by"
                     );
@@ -1550,7 +1550,7 @@ impl StreamingTask {
                 // path is hot by definition and the metric is the live signal.
                 if churn_streak == CHURN_REFUSE_STREAK {
                     warn!(
-                        did = did,
+                        did = %crate::log_events::sender_text(did),
                         incumbent_session = old.session_id,
                         refused_session = new_session_id,
                         since_last_ms,
@@ -1562,7 +1562,7 @@ impl StreamingTask {
                     );
                 } else {
                     debug!(
-                        did = did,
+                        did = %crate::log_events::sender_text(did),
                         incumbent_session = old.session_id,
                         refused_session = new_session_id,
                         churn_streak,
@@ -1584,7 +1584,7 @@ impl StreamingTask {
             // (non-churn) is still noteworthy, so keep it at WARN.
             if churn {
                 debug!(
-                    did = did,
+                    did = %crate::log_events::sender_text(did),
                     old_session = old.session_id,
                     new_session = new_session_id,
                     since_last_ms,
@@ -1593,7 +1593,7 @@ impl StreamingTask {
                 );
             } else {
                 warn!(
-                    did = did,
+                    did = %crate::log_events::sender_text(did),
                     old_session = old.session_id,
                     new_session = new_session_id,
                     since_last_ms,

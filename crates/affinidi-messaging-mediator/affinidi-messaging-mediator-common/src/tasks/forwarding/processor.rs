@@ -13,8 +13,9 @@
 //! - Otherwise: use REST POST
 //!
 //! Scheduling:
-//! - Endpoints are delivered to concurrently, up to `max_concurrent_endpoints`;
-//!   messages for one endpoint go out one at a time, usually in queue order
+//! - Endpoints are delivered to concurrently, up to `max_concurrent_endpoints`
+//! - An endpoint gets up to `PER_ENDPOINT` deliveries at once, one at a time
+//!   for a sender and recipient, whose messages usually keep their queue order
 //!   (a retried message can go after later ones)
 //! - Held entries' claims are refreshed; an entry idle for
 //!   `reclaim_idle_seconds` is taken over by any processor's reclaim sweep
@@ -23,6 +24,10 @@
 //! Error handling:
 //! - Connection failures: the endpoint backs off exponentially, and the
 //!   message is queued again with a not-before at the end of the backoff
+//! - A DID the remote mediator could not resolve in time (`did.resolve`,
+//!   `message.tsp.resolve`, `message.tsp.mediator.unresolvable`): only that
+//!   message is tried again, though for TSP later ones from that sender to that
+//!   recipient wait for its first retry; the endpoint does not back off
 //! - Refusal from remote mediator (a 4xx other than 408/425/429): drop the
 //!   message at once and send the sender a problem report; it is not retried
 //! - An endpoint URL that does not parse, or that the egress policy does not
@@ -50,6 +55,7 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use super::peer_text::sanitize;
 use super::relay_ack::{RELAY_ACK_SUBPROTOCOL, RelayAck, frame_id};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -174,13 +180,57 @@ const ENDPOINT_IDLE_TTL: Duration = Duration::from_secs(300);
 /// which gains the capability (or recovers) is picked up without a restart.
 const WS_SUPPRESSION_WINDOW: Duration = Duration::from_secs(300);
 
+/// The mediator error codes for a DID the peer could not resolve in time.
+const UNRESOLVED_CODES: [u16; 2] = [
+    error_codes::DID_RESOLVE_ERROR,
+    error_codes::TSP_NEXT_HOP_UNRESOLVABLE,
+];
+
+/// How many deliveries to one endpoint run at once. More than one, so that a
+/// message the peer is slow to answer does not hold up the others; below the
+/// ten relay connections a mediator takes from one address by default.
+const PER_ENDPOINT: usize = 8;
+
+/// How many of them may be for one sender, so that one sender's slow messages
+/// leave room for everybody else's. One of the two at most is a retry.
+const PER_SENDER: usize = 2;
+
+/// How many of them may be retries: a message that was slow once is likely to
+/// be slow again, and must not take the room of those not tried yet.
+const PER_RETRIES: usize = 2;
+
+/// The code of the peer's negative `relay-ack`, if that is what a WebSocket
+/// delivery error is. Matches the text `send_and_await_ack` builds for one.
+fn nack_code(error: &str) -> Option<u16> {
+    error
+        .strip_prefix("peer refused the relayed message:")?
+        .strip_suffix(')')?
+        .rsplit_once("(code ")?
+        .1
+        .parse()
+        .ok()
+}
+
 /// Whether a WebSocket delivery error is the peer's negative `relay-ack` with
 /// code 429: its per-socket frame budget refused that one frame. That says
 /// nothing about the socket or the next frame, so it must not suppress the
 /// WebSocket transport for the whole endpoint. Matches the text
 /// `send_and_await_ack` builds for a negative ack.
 fn is_frame_budget_refusal(error: &str) -> bool {
-    error.starts_with("peer refused the relayed message:") && error.ends_with("(code 429)")
+    nack_code(error) == Some(429)
+}
+
+/// The problem code in `body`, a peer's error response, without its `e.p.`. A
+/// peer mediator answers with the report as a JSON string in `message`; the
+/// report alone is read too. The code is read where it belongs rather than
+/// searched for, so an unrelated error that quotes one does not count.
+fn problem_code(body: &str) -> Option<String> {
+    fn code(report: &serde_json::Value) -> Option<String> {
+        let code = report["code"].as_str()?;
+        Some(code.strip_prefix("e.p.").unwrap_or(code).to_string())
+    }
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    code(&value).or_else(|| code(&serde_json::from_str(value["message"].as_str()?).ok()?))
 }
 
 /// State for a connection to a remote mediator endpoint
@@ -313,6 +363,9 @@ struct PooledWebSocket {
     last_used: Instant,
 }
 
+/// The relay sockets not in use, by endpoint URL.
+type WsPool = Mutex<HashMap<String, Vec<PooledWebSocket>>>;
+
 /// Why a relayed frame did not come back acknowledged.
 ///
 /// The distinction decides what happens to the *connection*: a rejection is the
@@ -336,6 +389,10 @@ enum RelayFailure {
     /// turn into a delivery just because the recipient's policy changed
     /// while we were retrying, so it is dropped at once.
     Refused { status: u16, reason: String },
+    /// The peer could not resolve a DID the message needs in time. It
+    /// answered, so its endpoint does not back off. The look-up may be done by
+    /// the next attempt, so that comes soon.
+    Unresolved(String),
     /// The peer was unreachable, overloaded or failed: worth another try.
     Retryable(String),
     /// The endpoint URL does not parse, or the egress policy does not admit
@@ -349,12 +406,16 @@ enum RelayFailure {
 
 impl RelayFailure {
     /// Classify a non-2xx answer from the peer.
-    fn from_status(status: u16, reason: String) -> Self {
+    fn from_status(status: u16, body: &str, reason: String) -> Self {
         let transient = matches!(status, 408 | 425 | 429) || !(400..500).contains(&status);
-        if transient {
-            RelayFailure::Retryable(reason)
-        } else {
-            RelayFailure::Refused { status, reason }
+        if !transient {
+            return RelayFailure::Refused { status, reason };
+        }
+        match problem_code(body).as_deref() {
+            Some("did.resolve" | "message.tsp.resolve" | "message.tsp.mediator.unresolvable") => {
+                RelayFailure::Unresolved(reason)
+            }
+            _ => RelayFailure::Retryable(reason),
         }
     }
 }
@@ -363,6 +424,7 @@ impl std::fmt::Display for RelayFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelayFailure::Refused { reason, .. }
+            | RelayFailure::Unresolved(reason)
             | RelayFailure::Retryable(reason)
             | RelayFailure::NotPermitted(reason)
             | RelayFailure::Deferred(reason) => f.write_str(reason),
@@ -410,15 +472,42 @@ struct BatchOutcome {
     deferred: Vec<(u128, ForwardQueueEntry)>,
     /// When the endpoint's backoff ends, if it is backing off.
     backing_off_until: Option<u128>,
+    /// Until when (unix ms) the batch's sender and recipient wait for a retry.
+    pair_waits_until: Option<u128>,
+}
+
+/// Whom an entry is from and to (hashes): what keeps its order.
+type Pair = (String, String);
+
+/// The recipient known here may be a mediator, with many users behind it. So
+/// later messages wait for one retry of a message only: from the second on it
+/// is on its own, and one slow message can't hold up its sender's others for
+/// the length of all its retries.
+fn pair_of(entry: &ForwardQueueEntry) -> Pair {
+    let to = match entry.retry_count {
+        0 | 1 => &entry.to_did_hash,
+        _ => &entry.stream_id,
+    };
+    (entry.from_did_hash.clone(), to.clone())
+}
+
+/// A delivery task that is running.
+struct Running {
+    pair: Pair,
+    /// Whether it has a retry among its entries.
+    retry: bool,
+    /// The stream id of its first entry, which tells it from the others.
+    first: String,
 }
 
 /// The processor's claimed-but-unfinished entries, and which endpoint is
 /// delivered to next.
 ///
 /// Each held entry is in exactly one of `parked`, `queued`, or a running
-/// delivery task (its endpoint is then in `busy`), and its stream id is in
-/// `held` until that task finishes or it is forgotten. An endpoint is in
-/// `waiting` exactly when it has queued entries and no running task.
+/// delivery task (listed in `busy` under its endpoint), and its stream id is
+/// in `held` until that task finishes or it is forgotten. An endpoint with
+/// queued entries is in `waiting`, unless none of them can go out before one
+/// of its running tasks ends.
 ///
 /// An entry that is not held stays claimed in the store with its idle time
 /// running, so the reclaim sweep hands it back later (to this processor or
@@ -432,6 +521,11 @@ struct Scheduler {
     /// The most entries one endpoint may hold, so a backlogged endpoint
     /// cannot take the whole budget and stop other endpoints being read.
     max_held_per_endpoint: usize,
+    /// How many of an endpoint's held entries may be ones that are not yet
+    /// due when they arrive (retries, mostly). The rest of its share is for
+    /// entries that can be sent now, so that messages refused for a full
+    /// queue, which wait here while their endpoint goes on, cannot fill it.
+    max_waiting_per_endpoint: usize,
     /// The longest an entry is parked for on arrival. Retries never ask for
     /// more than `max_backoff_ms`; a longer requested delay is left to the
     /// reclaim sweep.
@@ -443,12 +537,22 @@ struct Scheduler {
     /// ends, so holding more only takes room from other endpoints. The rest
     /// stay claimed in the store for the reclaim sweep.
     backing_off: HashMap<String, u128>,
-    /// Entries not yet due, by (due unix ms, arrival order).
-    parked: BTreeMap<(u128, u64), ForwardQueueEntry>,
+    /// Endpoints whose last attempt failed. One of these gets one delivery at
+    /// a time until one succeeds.
+    failing: HashSet<String>,
+    /// Senders and recipients waiting for a retry at an endpoint, and until
+    /// when (unix ms).
+    waiting_pairs: HashMap<(String, Pair), u128>,
+    /// Entries not yet due, by (due unix ms, received unix ms, arrival order):
+    /// a retry goes before the later messages that waited for it.
+    parked: BTreeMap<(u128, u128, u64), ForwardQueueEntry>,
+    parked_by_endpoint: HashMap<String, usize>,
     arrivals: u64,
     queued: HashMap<String, VecDeque<ForwardQueueEntry>>,
     waiting: VecDeque<String>,
-    busy: HashSet<String>,
+    /// The delivery tasks running for each endpoint, and how many it was given
+    /// since it last had none.
+    busy: HashMap<String, (Vec<Running>, usize)>,
 }
 
 impl Scheduler {
@@ -461,15 +565,19 @@ impl Scheduler {
             batch_size,
             max_held,
             max_held_per_endpoint: (max_held / 2).max(batch_size),
+            max_waiting_per_endpoint: ((max_held / 2).max(batch_size) / 2).max(1),
             park_horizon_ms: config.max_backoff_ms.max(config.initial_backoff_ms) as u128,
             held: HashSet::new(),
             held_by_endpoint: HashMap::new(),
             backing_off: HashMap::new(),
+            failing: HashSet::new(),
+            waiting_pairs: HashMap::new(),
             parked: BTreeMap::new(),
+            parked_by_endpoint: HashMap::new(),
             arrivals: 0,
             queued: HashMap::new(),
             waiting: VecDeque::new(),
-            busy: HashSet::new(),
+            busy: HashMap::new(),
         }
     }
 
@@ -497,9 +605,30 @@ impl Scheduler {
             .unwrap_or(0)
     }
 
+    /// How many of `endpoint_url`'s held entries are parked until due.
+    fn waiting_for(&self, endpoint_url: &str) -> usize {
+        self.parked_by_endpoint
+            .get(endpoint_url)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `entry` is no longer parked.
+    fn unpark(&mut self, endpoint_url: &str) {
+        if let Some(count) = self.parked_by_endpoint.get_mut(endpoint_url) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.parked_by_endpoint.remove(endpoint_url);
+            }
+        }
+    }
+
     /// Forget backoffs that have ended.
     fn prune_backoffs(&mut self, now_ms: u128) {
         self.backing_off.retain(|_, until| *until > now_ms);
+        self.waiting_pairs.retain(|_, until| *until > now_ms);
+        let held = &self.held_by_endpoint;
+        self.failing.retain(|endpoint| held.contains_key(endpoint));
     }
 
     fn held_ids(&self) -> Vec<String> {
@@ -529,8 +658,12 @@ impl Scheduler {
     /// Take newly claimed entries: due ones are queued for their endpoint,
     /// the rest parked until due. An entry already held is ignored, so a
     /// repeat (a read and a reclaim of the same entry) is handled once.
+    ///
+    /// The endpoint comes from a DID document and is named in log lines, so
+    /// control characters in it are dropped. A valid URL has none.
     fn accept(&mut self, entries: Vec<ForwardQueueEntry>, now_ms: u128) {
-        for entry in entries {
+        for mut entry in entries {
+            entry.endpoint_url.retain(|c| !c.is_control());
             if self.held.contains(&entry.stream_id) {
                 debug!(
                     "FORWARD_Q entry {} is already held; ignoring the repeat",
@@ -547,7 +680,9 @@ impl Scheduler {
                 continue;
             }
             let held_here = self.held_for(&entry.endpoint_url);
-            if held_here >= self.endpoint_cap(&entry.endpoint_url, now_ms) {
+            if held_here >= self.endpoint_cap(&entry.endpoint_url, now_ms)
+                && !self.make_room(&entry)
+            {
                 debug!(
                     "Endpoint {} already holds {} entries; leaving {} for the reclaim sweep",
                     entry.endpoint_url, held_here, entry.stream_id
@@ -555,7 +690,14 @@ impl Scheduler {
                 continue;
             }
             let due = due_at_ms(&entry);
-            if due <= now_ms {
+            let pair = (entry.endpoint_url.clone(), pair_of(&entry));
+            let waits = self.waiting_pairs.get(&pair).filter(|u| **u > now_ms);
+            if let Some(until) = waits.copied()
+                && due <= now_ms
+            {
+                self.hold(&entry);
+                self.park_or_leave(until, entry);
+            } else if due <= now_ms {
                 self.hold(&entry);
                 self.enqueue(entry);
             } else if entry.not_before_ms == 0 && due - now_ms > self.park_horizon_ms {
@@ -564,6 +706,11 @@ impl Scheduler {
                     entry.stream_id,
                     due - now_ms,
                     self.park_horizon_ms
+                );
+            } else if self.waiting_for(&entry.endpoint_url) >= self.max_waiting_per_endpoint {
+                debug!(
+                    "Endpoint {} already holds {} entries that are not due; leaving {} for the reclaim sweep",
+                    entry.endpoint_url, self.max_waiting_per_endpoint, entry.stream_id
                 );
             } else {
                 // A retry's not-before is at most `max_backoff_ms` ahead when
@@ -577,7 +724,67 @@ impl Scheduler {
 
     fn park(&mut self, until_ms: u128, entry: ForwardQueueEntry) {
         self.arrivals += 1;
-        self.parked.insert((until_ms, self.arrivals), entry);
+        *self
+            .parked_by_endpoint
+            .entry(entry.endpoint_url.clone())
+            .or_default() += 1;
+        self.parked
+            .insert((until_ms, entry.received_at_ms, self.arrivals), entry);
+    }
+
+    /// Make room for `entry` at an endpoint that holds all it may: if another
+    /// sender has more queued there than this one, its newest entry is left to
+    /// the reclaim sweep instead.
+    fn make_room(&mut self, entry: &ForwardQueueEntry) -> bool {
+        let Some(queue) = self.queued.get_mut(&entry.endpoint_url) else {
+            return false;
+        };
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for queued in queue.iter() {
+            *count.entry(&queued.from_did_hash).or_default() += 1;
+        }
+        let own = count.get(entry.from_did_hash.as_str()).copied();
+        let Some((most, held)) = count.into_iter().max_by_key(|(_, held)| *held) else {
+            return false;
+        };
+        if held <= own.unwrap_or(0) + 1 {
+            return false;
+        }
+        let Some(at) = queue.iter().rposition(|q| q.from_did_hash == most) else {
+            return false;
+        };
+        let Some(dropped) = queue.remove(at) else {
+            return false;
+        };
+        self.release(&dropped.stream_id, &dropped.endpoint_url);
+        true
+    }
+
+    /// Hold back what is queued from and to `pair` at `endpoint_url`, for a
+    /// retry due at `until_ms`.
+    fn wait_for_retry(&mut self, endpoint_url: &str, pair: Pair, until_ms: u128) {
+        let queue = self.queued.remove(endpoint_url).unwrap_or_default();
+        let (wait, go): (VecDeque<_>, _) = queue.into_iter().partition(|e| pair_of(e) == pair);
+        if !go.is_empty() {
+            self.queued.insert(endpoint_url.to_string(), go);
+        }
+        for entry in wait {
+            self.park_or_leave(until_ms, entry);
+        }
+        self.waiting_pairs
+            .insert((endpoint_url.to_string(), pair), until_ms);
+    }
+
+    /// Park a held `entry` that waits for a retry, or leave it to the reclaim
+    /// sweep: such entries take at most half of what may be parked for an
+    /// endpoint, so that the retry itself finds room.
+    fn park_or_leave(&mut self, until_ms: u128, entry: ForwardQueueEntry) {
+        let most = (self.max_waiting_per_endpoint / 2).max(1);
+        if self.waiting_for(&entry.endpoint_url) < most {
+            self.park(until_ms, entry);
+        } else {
+            self.release(&entry.stream_id, &entry.endpoint_url);
+        }
     }
 
     /// Move parked entries that are now due onto their endpoint's queue.
@@ -587,39 +794,112 @@ impl Scheduler {
                 break;
             }
             let entry = first.remove();
+            self.unpark(&entry.endpoint_url);
             self.enqueue(entry);
         }
     }
 
     fn enqueue(&mut self, entry: ForwardQueueEntry) {
         let endpoint_url = entry.endpoint_url.clone();
-        let queue = self.queued.entry(endpoint_url.clone()).or_default();
-        let was_empty = queue.is_empty();
-        queue.push_back(entry);
-        if was_empty && !self.busy.contains(&endpoint_url) {
+        self.queued
+            .entry(endpoint_url.clone())
+            .or_default()
+            .push_back(entry);
+        self.may_go(endpoint_url);
+    }
+
+    /// `endpoint_url` has queued entries, one of which may be able to go out.
+    fn may_go(&mut self, endpoint_url: String) {
+        if !self.waiting.contains(&endpoint_url) {
             self.waiting.push_back(endpoint_url);
         }
     }
 
     /// The next endpoint to deliver to and up to `batch_size` of its entries,
-    /// marking it busy. Endpoints take turns in the order they became ready.
+    /// all from one sender to one recipient. Endpoints take turns in the order
+    /// they became ready.
     fn next_batch(&mut self) -> Option<(String, Vec<ForwardQueueEntry>)> {
-        while let Some(endpoint_url) = self.waiting.pop_front() {
-            let Some(queue) = self.queued.get_mut(&endpoint_url) else {
+        let full = self.busy.len() >= self.max_concurrent;
+        // While another endpoint waits for one of the `max_concurrent` places,
+        // a busy one gives its place up after a full round of deliveries.
+        let wanted = full && self.waiting.iter().any(|e| !self.busy.contains_key(e));
+        let mut at = 0;
+        while let Some(endpoint_url) = self.waiting.get(at).cloned() {
+            let given = self.busy.get(&endpoint_url).map(|(_, given)| *given);
+            if given.map_or(full, |given| wanted && given >= PER_ENDPOINT) {
+                at += 1;
+                continue;
+            }
+            self.waiting.remove(at);
+            let Some(batch) = self.take_batch(&endpoint_url) else {
                 continue;
             };
-            let take = queue.len().min(self.batch_size);
-            let batch: Vec<_> = queue.drain(..take).collect();
-            if queue.is_empty() {
-                self.queued.remove(&endpoint_url);
+            let (tasks, given) = self.busy.entry(endpoint_url.clone()).or_default();
+            *given += 1;
+            tasks.push(Running {
+                pair: pair_of(&batch[0]),
+                retry: batch.iter().any(|e| e.retry_count > 0),
+                first: batch[0].stream_id.clone(),
+            });
+            if self.queued.contains_key(&endpoint_url) {
+                self.waiting.push_back(endpoint_url.clone());
             }
-            if batch.is_empty() {
-                continue;
-            }
-            self.busy.insert(endpoint_url.clone());
             return Some((endpoint_url, batch));
         }
         None
+    }
+
+    /// Take the entries of the first sender and recipient queued for
+    /// `endpoint_url` that may go out beside its running tasks.
+    fn take_batch(&mut self, endpoint_url: &str) -> Option<Vec<ForwardQueueEntry>> {
+        let queue = self.queued.get_mut(endpoint_url)?;
+        let none = Vec::new();
+        let running = self
+            .busy
+            .get(endpoint_url)
+            .map_or(&none, |(tasks, _)| tasks);
+        let most = if self.failing.contains(endpoint_url) {
+            1
+        } else {
+            PER_ENDPOINT
+        };
+        if running.len() >= most {
+            return None;
+        }
+        let retries = running.iter().filter(|r| r.retry).count();
+        // A pair is passed over as a whole, or a later entry of it could go
+        // before a retry.
+        let mut passed: HashSet<Pair> = running.iter().map(|r| r.pair.clone()).collect();
+        let pair = queue.iter().find_map(|entry| {
+            let pair = pair_of(entry);
+            let of_sender = running.iter().filter(|r| r.pair.0 == pair.0);
+            let retried = of_sender.clone().any(|r| r.retry);
+            if passed.contains(&pair) {
+                return None;
+            }
+            if of_sender.count() >= PER_SENDER
+                || (entry.retry_count > 0 && (retried || retries >= PER_RETRIES))
+            {
+                passed.insert(pair);
+                return None;
+            }
+            Some(pair)
+        })?;
+        let mut batch = Vec::new();
+        let mut rest = VecDeque::new();
+        for entry in queue.drain(..) {
+            if batch.len() < self.batch_size && pair_of(&entry) == pair {
+                batch.push(entry);
+            } else {
+                rest.push_back(entry);
+            }
+        }
+        if rest.is_empty() {
+            self.queued.remove(endpoint_url);
+        } else {
+            *queue = rest;
+        }
+        Some(batch)
     }
 
     /// A delivery task for `endpoint_url` has finished with `stream_ids`.
@@ -639,9 +919,11 @@ impl Scheduler {
         match outcome.backing_off_until {
             Some(until) => {
                 self.backing_off.insert(endpoint_url.to_string(), until);
+                self.failing.insert(endpoint_url.to_string());
             }
             None => {
                 self.backing_off.remove(endpoint_url);
+                self.failing.remove(endpoint_url);
             }
         }
         let cap = self.endpoint_cap(endpoint_url, now_ms);
@@ -654,11 +936,24 @@ impl Scheduler {
                 continue;
             }
             self.hold(&entry);
-            self.park(until_ms, entry);
+            if outcome.pair_waits_until.is_some() {
+                self.park_or_leave(until_ms, entry);
+            } else {
+                self.park(until_ms, entry);
+            }
         }
-        self.busy.remove(endpoint_url);
-        if self.queued.get(endpoint_url).is_some_and(|q| !q.is_empty()) {
-            self.waiting.push_back(endpoint_url.to_string());
+        if let Some((tasks, _)) = self.busy.get_mut(endpoint_url) {
+            let done = tasks.iter().position(|r| stream_ids.contains(&r.first));
+            let done = done.map(|at| tasks.swap_remove(at));
+            if tasks.is_empty() {
+                self.busy.remove(endpoint_url);
+            }
+            if let Some((done, until_ms)) = done.zip(outcome.pair_waits_until) {
+                self.wait_for_retry(endpoint_url, done.pair, until_ms);
+            }
+        }
+        if self.queued.contains_key(endpoint_url) {
+            self.may_go(endpoint_url.to_string());
         }
     }
 
@@ -676,6 +971,9 @@ impl Scheduler {
             }
             keep
         });
+        for (_, endpoint_url) in &dropped {
+            self.unpark(endpoint_url);
+        }
         for queue in self.queued.values_mut() {
             queue.retain(|entry| {
                 let keep = !lost.contains(entry.stream_id.as_str());
@@ -699,7 +997,7 @@ impl Scheduler {
     }
 
     fn next_due_ms(&self) -> Option<u128> {
-        self.parked.keys().next().map(|(due, _)| *due)
+        self.parked.keys().next().map(|(due, _, _)| *due)
     }
 }
 
@@ -712,7 +1010,7 @@ pub struct ForwardingProcessor {
     endpoints: Arc<RwLock<HashMap<String, EndpointState>>>,
     http_pool: Arc<HttpClientPool>,
     /// WebSocket connection pool keyed by endpoint URL
-    ws_pool: Arc<Mutex<HashMap<String, PooledWebSocket>>>,
+    ws_pool: Arc<WsPool>,
     /// How mediator-authored messages (the forwarding-failure problem report)
     /// are encrypted for their recipient. `None` when the host has no mediator
     /// identity to pack with — see [`SystemMessagePacker`].
@@ -808,15 +1106,16 @@ impl ForwardingProcessor {
     /// the queue, and periodically reclaims entries left idle (a crashed or
     /// restarted processor's, a long requested delay, an endpoint's
     /// overflow). This loop sorts each entry into "ready now" or "parked until
-    /// its not-before", and hands ready entries to one delivery task per
-    /// endpoint, at most `max_concurrent_endpoints` at a time. A slow or
-    /// failing endpoint therefore occupies one slot, and its backoff is a
-    /// not-before on its own entries rather than a pause of the whole loop.
+    /// its not-before", and hands ready entries to delivery tasks, for at most
+    /// `max_concurrent_endpoints` endpoints and `PER_ENDPOINT` each at a
+    /// time. A slow or failing endpoint therefore occupies one slot, and its
+    /// backoff is a not-before on its own entries rather than a pause of the
+    /// whole loop. One that failed gets one task at a time until it answers.
     ///
     /// Every claimed entry is held in exactly one place — parked, queued for
-    /// its endpoint, or inside that endpoint's delivery task — and only the
-    /// delivery task acks or deletes it, once. An endpoint never has two
-    /// delivery tasks at a time, which keeps its pooled WebSocket single-user.
+    /// its endpoint, or inside a delivery task — and only the delivery task
+    /// acks or deletes it, once. A sender and recipient never have two
+    /// delivery tasks at a time, which keeps their messages in order.
     ///
     /// Held entries have their claims refreshed every quarter of
     /// `reclaim_idle_seconds`, so another processor's reclaim sweep (which only
@@ -900,24 +1199,27 @@ impl ForwardingProcessor {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 let mut pool = ws_pool.lock().await;
                 let now = Instant::now();
-                let before = pool.len();
-                pool.retain(|endpoint, ws| {
-                    if now.duration_since(ws.last_used) > idle_timeout {
-                        info!(
-                            "Closing idle WebSocket to {} (idle {}s)",
-                            endpoint,
-                            now.duration_since(ws.last_used).as_secs()
-                        );
-                        // Dropping the writer closes the connection
-                        false
-                    } else {
-                        true
-                    }
+                let mut closed = 0;
+                pool.retain(|endpoint, sockets| {
+                    sockets.retain(|ws| {
+                        if now.duration_since(ws.last_used) > idle_timeout {
+                            info!(
+                                "Closing idle WebSocket to {} (idle {}s)",
+                                sanitize(endpoint),
+                                now.duration_since(ws.last_used).as_secs()
+                            );
+                            // Dropping the writer closes the connection
+                            closed += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    !sockets.is_empty()
                 });
-                let closed = before - pool.len();
                 if closed > 0 {
                     debug!(
-                        "Closed {} idle WebSocket connections ({} remaining)",
+                        "Closed {} idle WebSocket connections ({} endpoints remaining)",
                         closed,
                         pool.len()
                     );
@@ -1047,7 +1349,10 @@ impl ForwardingProcessor {
                             }
                         }
                         Err(e) => {
-                            error!("Error reading from FORWARD_Q: {}. Retrying in 1s...", e);
+                            error!(
+                                "Error reading from FORWARD_Q: {}. Retrying in 1s...",
+                                sanitize(&e.to_string())
+                            );
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     }
@@ -1067,10 +1372,7 @@ impl ForwardingProcessor {
             let now_ms = unix_timestamp_millis();
             scheduler.release_due(now_ms);
 
-            while deliveries.len() < scheduler.max_concurrent {
-                let Some((endpoint_url, batch)) = scheduler.next_batch() else {
-                    break;
-                };
+            while let Some((endpoint_url, batch)) = scheduler.next_batch() {
                 let ids = batch.iter().map(|m| m.stream_id.clone()).collect();
                 let processor = this.clone();
                 let task_endpoint = endpoint_url.clone();
@@ -1288,7 +1590,9 @@ impl ForwardingProcessor {
                 Ok(true) => {
                     info!(
                         "FORWARD_EXPIRED: to_did_hash={} from_did_hash={} endpoint={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url
+                        msg.to_did_hash,
+                        msg.from_did_hash,
+                        sanitize(endpoint_url)
                     );
                     self.observe(msg, ForwardOutcome::Expired);
                 }
@@ -1341,6 +1645,11 @@ impl ForwardingProcessor {
         let mut attempted = 0u32;
 
         for msg in ready {
+            // An earlier message of the batch waits for a retry: so does this.
+            if let Some(until_ms) = outcome.pair_waits_until {
+                outcome.deferred.push((until_ms, msg));
+                continue;
+            }
             if self.is_revoked(&msg.stream_id) {
                 debug!(
                     "FORWARD_Q entry {} was taken over by another processor; not sending it",
@@ -1399,7 +1708,7 @@ impl ForwardingProcessor {
                         "FORWARD_DELIVERED: to_did_hash={} from_did_hash={} endpoint={} transport={} forward_time={}ms{}",
                         msg.to_did_hash,
                         msg.from_did_hash,
-                        endpoint_url,
+                        sanitize(endpoint_url),
                         transport,
                         forward_time_ms,
                         delay_info,
@@ -1424,17 +1733,45 @@ impl ForwardingProcessor {
                 Err(RelayFailure::Refused { status, reason }) => {
                     warn!(
                         "FORWARD_REFUSED: to_did_hash={} from_did_hash={} endpoint={} status={} error={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url, status, reason
+                        msg.to_did_hash,
+                        msg.from_did_hash,
+                        sanitize(endpoint_url),
+                        status,
+                        sanitize(&reason)
                     );
                     self.drop_final(&msg, endpoint_url, ForwardOutcome::Refused { status })
                         .await;
                 }
-                // So is an endpoint we will not send to: no retry changes the
+                // The peer could not resolve a DID in time. It answered, so the
+                // endpoint does not back off and only this message is tried
+                // again. TSP needs its messages in order (a request before
+                // what it asks for), so there later ones wait for one retry.
+                Err(RelayFailure::Unresolved(reason)) => {
+                    info!(
+                        "FORWARD_UNRESOLVED: to={} from={} endpoint={} error={} retry_count={}",
+                        msg.to_did_hash,
+                        msg.from_did_hash,
+                        sanitize(endpoint_url),
+                        sanitize(&reason),
+                        msg.retry_count
+                    );
+                    let wait = self.calculate_backoff(msg.retry_count.saturating_add(1));
+                    let until_ms = unix_timestamp_millis() + wait.as_millis();
+                    self.retry_or_abandon(&msg, endpoint_url, until_ms).await;
+                    let in_order = decode_tsp_forward(&msg.message).is_some();
+                    if in_order && msg.retry_count == 0 && self.config.max_retries > 0 {
+                        outcome.pair_waits_until = Some(until_ms);
+                    }
+                }
+                // An endpoint we will not send to is final too: no retry changes the
                 // URL or the policy, and nothing was sent.
                 Err(RelayFailure::NotPermitted(reason)) => {
                     warn!(
                         "FORWARD_NOT_PERMITTED: to_did_hash={} from_did_hash={} endpoint={} error={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url, reason
+                        msg.to_did_hash,
+                        msg.from_did_hash,
+                        sanitize(endpoint_url),
+                        sanitize(&reason)
                     );
                     self.drop_final(&msg, endpoint_url, ForwardOutcome::NotPermitted)
                         .await;
@@ -1453,7 +1790,11 @@ impl ForwardingProcessor {
                 Err(e @ RelayFailure::Retryable(_)) => {
                     warn!(
                         "FORWARD_FAILED: to_did_hash={} from_did_hash={} endpoint={} error={} retry_count={}",
-                        msg.to_did_hash, msg.from_did_hash, endpoint_url, e, msg.retry_count
+                        msg.to_did_hash,
+                        msg.from_did_hash,
+                        sanitize(endpoint_url),
+                        sanitize(&e.to_string()),
+                        msg.retry_count
                     );
                     let retry_after_ms = self.record_endpoint_failure(endpoint_url).await;
 
@@ -1507,6 +1848,10 @@ impl ForwardingProcessor {
         let state = endpoints
             .entry(endpoint_url.to_string())
             .or_insert_with(|| EndpointState::new(self.config.rate_window_seconds));
+        // Deliveries that failed side by side are one failure.
+        if state.retry_after_ms > unix_timestamp_millis() {
+            return state.retry_after_ms;
+        }
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         let backoff = self.calculate_backoff(state.consecutive_failures);
         state.retry_after_ms = unix_timestamp_millis() + backoff.as_millis();
@@ -1567,7 +1912,10 @@ impl ForwardingProcessor {
             }
             warn!(
                 "FORWARD_ABANDONED: to_did_hash={} from_did_hash={} endpoint={} retries={}",
-                msg.to_did_hash, msg.from_did_hash, endpoint_url, msg.retry_count
+                msg.to_did_hash,
+                msg.from_did_hash,
+                sanitize(endpoint_url),
+                msg.retry_count
             );
             self.observe(
                 msg,
@@ -1753,8 +2101,8 @@ impl ForwardingProcessor {
             warn!(
                 "FORWARD_PROBLEM_REPORT_UNSENT: the abandoned forward to {} (endpoint {}) has no \
                  sender with an account on this mediator to report to",
-                Self::destination_label(msg),
-                endpoint_url
+                sanitize(Self::destination_label(msg)),
+                sanitize(endpoint_url)
             );
             return;
         }
@@ -1763,9 +2111,9 @@ impl ForwardingProcessor {
             error!(
                 "FORWARD_PROBLEM_REPORT_UNSENT: no system message packer configured, so the \
                  abandoned forward to {} (sender {}, endpoint {}) cannot be reported to its sender",
-                Self::destination_label(msg),
+                sanitize(Self::destination_label(msg)),
                 msg.from_did_hash,
-                endpoint_url
+                sanitize(endpoint_url)
             );
             return;
         };
@@ -1789,9 +2137,9 @@ impl ForwardingProcessor {
                     "FORWARD_PROBLEM_REPORT_UNSENT: couldn't pack the abandonment report for \
                      sender {} (abandoned forward to {}, endpoint {}): {}",
                     msg.from_did_hash,
-                    Self::destination_label(msg),
-                    endpoint_url,
-                    e
+                    sanitize(Self::destination_label(msg)),
+                    sanitize(endpoint_url),
+                    sanitize(&e.to_string())
                 );
                 return;
             }
@@ -1873,6 +2221,9 @@ impl ForwardingProcessor {
                     // refusal carries a mediator error code, not an HTTP
                     // status, so the REST answer is what classifies it as
                     // final or retryable.
+                    if nack_code(&ws_err).is_some_and(|code| UNRESOLVED_CODES.contains(&code)) {
+                        return Err(RelayFailure::Unresolved(ws_err));
+                    }
                     if is_frame_budget_refusal(&ws_err) {
                         // The peer's per-socket frame budget refused this one
                         // frame. The socket is fine and the next frame may be
@@ -1889,8 +2240,8 @@ impl ForwardingProcessor {
                             warn!(
                                 "WebSocket delivery to {} failed ({}). Falling back to REST and \
                                  suppressing WebSocket for {}s.",
-                                endpoint_url,
-                                ws_err,
+                                sanitize(endpoint_url),
+                                sanitize(&ws_err),
                                 WS_SUPPRESSION_WINDOW.as_secs()
                             );
                         } else {
@@ -1990,6 +2341,7 @@ impl ForwardingProcessor {
             let body = super::peer_text::bounded_body(response).await;
             Err(RelayFailure::from_status(
                 status.as_u16(),
+                &body,
                 format!("Remote mediator {inbound_url} returned HTTP {status}: {body}"),
             ))
         }
@@ -2119,7 +2471,7 @@ fn ws_limits_for(delivery_timeout: Duration) -> WsLimits {
 /// Relay one frame over the endpoint's pooled socket, or a new one, and wait
 /// for the peer's [`RelayAck`].
 ///
-/// The pooled socket is taken out of `pool` before any network I/O and put
+/// A pooled socket is taken out of `pool` before any network I/O and put
 /// back only once the exchange is over, so the pool lock is never held across
 /// an await on the network and no two deliveries use one socket at the same
 /// time. A socket that failed is not put back.
@@ -2128,7 +2480,7 @@ fn ws_limits_for(delivery_timeout: Duration) -> WsLimits {
 /// a new connection is made to one of those, never to a fresh lookup of the
 /// name. It is only called when there is no usable pooled socket.
 async fn relay_frame<R, F>(
-    pool: &Mutex<HashMap<String, PooledWebSocket>>,
+    pool: &WsPool,
     endpoint_url: &str,
     ws_url: &str,
     resolve: R,
@@ -2142,12 +2494,11 @@ where
 {
     let deadline = tokio::time::Instant::now() + limits.attempt;
 
-    let pooled = pool.lock().await.remove(endpoint_url);
+    let pooled = pool.lock().await.get_mut(endpoint_url).and_then(Vec::pop);
     if let Some(mut ws) = pooled {
         match send_and_await_ack(&mut ws.stream, frame, id, deadline).await {
             Ok(()) => {
-                ws.last_used = Instant::now();
-                pool.lock().await.insert(endpoint_url.to_string(), ws);
+                keep_socket(pool, endpoint_url, ws.stream).await;
                 debug!("Relayed via pooled WebSocket to {} (acked)", endpoint_url);
                 return Ok(());
             }
@@ -2155,8 +2506,7 @@ where
                 // The peer answered, and refused. The connection is fine; the
                 // message is not. Keep the socket, fail the message —
                 // retry/abandonment is the caller's job, as on REST.
-                ws.last_used = Instant::now();
-                pool.lock().await.insert(endpoint_url.to_string(), ws);
+                keep_socket(pool, endpoint_url, ws.stream).await;
                 return Err(reason);
             }
             Err(AckFailure::Transport(e)) => {
@@ -2166,7 +2516,8 @@ where
                 }
                 warn!(
                     "Pooled WebSocket relay to {} failed: {}. Reconnecting...",
-                    endpoint_url, e
+                    sanitize(endpoint_url),
+                    sanitize(&e.to_string())
                 );
             }
         }
@@ -2210,29 +2561,20 @@ where
         return Err(reason);
     }
 
-    info!("WebSocket connected to {} (relay-ack, pool)", endpoint_url);
+    info!(
+        "WebSocket connected to {} (relay-ack, pool)",
+        sanitize(endpoint_url)
+    );
 
     // A transport failure means the socket is not worth keeping; a rejection
     // is about the message and leaves the connection usable.
     match send_and_await_ack(&mut stream, frame, id, deadline).await {
         Ok(()) => {
-            pool.lock().await.insert(
-                endpoint_url.to_string(),
-                PooledWebSocket {
-                    stream,
-                    last_used: Instant::now(),
-                },
-            );
+            keep_socket(pool, endpoint_url, stream).await;
             Ok(())
         }
         Err(AckFailure::Rejected(reason)) => {
-            pool.lock().await.insert(
-                endpoint_url.to_string(),
-                PooledWebSocket {
-                    stream,
-                    last_used: Instant::now(),
-                },
-            );
+            keep_socket(pool, endpoint_url, stream).await;
             Err(reason)
         }
         Err(AckFailure::Transport(e)) => {
@@ -2240,6 +2582,16 @@ where
             Err(e)
         }
     }
+}
+
+/// Put a socket that was just used back into `pool`.
+async fn keep_socket(pool: &WsPool, endpoint_url: &str, stream: RelaySocket) {
+    let ws = PooledWebSocket {
+        stream,
+        last_used: Instant::now(),
+    };
+    let mut pool = pool.lock().await;
+    pool.entry(endpoint_url.to_string()).or_default().push(ws);
 }
 
 /// Resolve `ws_url`'s host to addresses and open the relay socket on the first
@@ -2447,7 +2799,11 @@ async fn send_and_await_ack(
 /// Drop a relay socket that is no longer usable, after a bounded close
 /// handshake on a task of its own so the caller never waits on the peer.
 fn discard_socket(mut stream: RelaySocket, endpoint_url: &str, reason: &str, close: Duration) {
-    info!("Discarding WebSocket relay connection to {endpoint_url}: {reason}");
+    info!(
+        "Discarding WebSocket relay connection to {}: {}",
+        sanitize(endpoint_url),
+        sanitize(reason)
+    );
     tokio::spawn(async move {
         let _ = tokio::time::timeout(close, stream.close(None)).await;
     });
@@ -2586,7 +2942,7 @@ mod tests {
         for status in [400, 401, 403, 404, 413, 422] {
             assert!(
                 matches!(
-                    RelayFailure::from_status(status, String::new()),
+                    RelayFailure::from_status(status, "", String::new()),
                     RelayFailure::Refused { status: s, .. } if s == status
                 ),
                 "{status} is final"
@@ -2595,11 +2951,49 @@ mod tests {
         for status in [408, 425, 429, 500, 502, 503, 504, 302] {
             assert!(
                 matches!(
-                    RelayFailure::from_status(status, String::new()),
+                    RelayFailure::from_status(status, "", String::new()),
                     RelayFailure::Retryable(_)
                 ),
                 "{status} is retried"
             );
+        }
+    }
+
+    /// The body of a mediator's error response: the report as a JSON string in
+    /// `message`.
+    fn error_body(code: &str) -> String {
+        let report = serde_json::json!({ "code": code, "comment": "", "args": [] }).to_string();
+        serde_json::json!({ "httpCode": 503, "errorCode": 95, "message": report }).to_string()
+    }
+
+    /// A DID the peer could not resolve concerns one message; another error
+    /// that quotes the code does not.
+    #[test]
+    fn an_unresolved_did_is_not_a_failure_of_the_endpoint() {
+        for code in [
+            "e.p.did.resolve",
+            "e.p.message.tsp.resolve",
+            "e.p.message.tsp.mediator.unresolvable",
+        ] {
+            let failure = RelayFailure::from_status(503, &error_body(code), String::new());
+            assert!(matches!(failure, RelayFailure::Unresolved(_)), "{code}");
+        }
+        let quoted = serde_json::json!({ "message": "see did.resolve" }).to_string();
+        let failure = RelayFailure::from_status(503, &quoted, String::new());
+        assert!(matches!(failure, RelayFailure::Retryable(_)));
+    }
+
+    #[test]
+    fn the_code_of_a_negative_ack_is_read() {
+        assert_eq!(
+            nack_code("peer refused the relayed message: full (soon) (code 95)"),
+            Some(95)
+        );
+        for other in [
+            "peer refused the relayed message: no reason given (code -)",
+            "no relay-ack within 30s (code 95)",
+        ] {
+            assert_eq!(nack_code(other), None, "{other}");
         }
     }
 
@@ -2671,6 +3065,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_endpoint_is_held_without_control_characters() {
+        let mut s = scheduler(10, 4);
+        s.accept(vec![queued("1-0", "https://a.example/\nx")], 5_000);
+        let (endpoint, batch) = s.next_batch().unwrap();
+        assert_eq!(endpoint, "https://a.example/x");
+        assert_eq!(batch[0].endpoint_url, endpoint);
+    }
+
     /// While one endpoint's delivery is still running, another endpoint's
     /// entries are handed out regardless.
     #[test]
@@ -2705,6 +3108,148 @@ mod tests {
         assert_eq!(batch[0].stream_id, "3-0");
     }
 
+    /// As [`queued`], for one endpoint, from `from` to `to`.
+    fn between(id: &str, from: &str, to: &str) -> ForwardQueueEntry {
+        ForwardQueueEntry {
+            from_did_hash: from.into(),
+            to_did_hash: to.into(),
+            ..queued(id, "https://peer")
+        }
+    }
+
+    /// The ids of the batches that may go out now.
+    fn batches(s: &mut Scheduler) -> Vec<Vec<String>> {
+        std::iter::from_fn(|| s.next_batch())
+            .map(|(_, batch)| batch.into_iter().map(|e| e.stream_id).collect())
+            .collect()
+    }
+
+    /// An endpoint gets several deliveries at once: one for a sender and
+    /// recipient, two for a sender, two for retries, eight in all.
+    #[test]
+    fn deliveries_to_one_endpoint_run_side_by_side() {
+        let mut s = scheduler(50, 4);
+        s.accept(
+            vec![
+                between("1-0", "a", "x"),
+                between("2-0", "a", "x"),
+                between("3-0", "a", "y"),
+                between("4-0", "a", "z"),
+                between("5-0", "b", "x"),
+            ],
+            5_000,
+        );
+        let expected = vec![vec!["1-0", "2-0"], vec!["3-0"], vec!["5-0"]];
+        assert_eq!(batches(&mut s), expected);
+        let done = BatchOutcome::default();
+        s.finished("https://peer", &["3-0".to_string()], done, 5_000);
+        assert_eq!(batches(&mut s), vec![vec!["4-0"]]);
+
+        let retries = (10..14).map(|i| ForwardQueueEntry {
+            retry_count: 1,
+            ..between(&format!("{i}-0"), &format!("r{i}"), "x")
+        });
+        s.accept(retries.collect(), 5_000);
+        assert_eq!(batches(&mut s), vec![vec!["10-0"], vec!["11-0"]]);
+        let others = (20..30).map(|i| between(&format!("{i}-0"), &format!("n{i}"), "x"));
+        s.accept(others.collect(), 5_000);
+        assert_eq!(batches(&mut s).len(), PER_ENDPOINT - 5);
+    }
+
+    /// Later messages to the same recipient wait for a retry and go after it;
+    /// others go on.
+    #[test]
+    fn a_retry_holds_back_only_its_sender_and_recipient() {
+        let mut s = scheduler(50, 4);
+        let mut first = between("1-0", "a", "x");
+        first.received_at_ms = 900;
+        s.accept(vec![first.clone(), between("2-0", "a", "x")], 5_000);
+        assert_eq!(batches(&mut s).len(), 1);
+        s.accept(vec![between("3-0", "a", "x")], 5_000);
+        let outcome = BatchOutcome {
+            deferred: vec![(9_000, between("2-0", "a", "x"))],
+            pair_waits_until: Some(9_000),
+            ..Default::default()
+        };
+        let ids = ["1-0".to_string(), "2-0".to_string()];
+        s.finished("https://peer", &ids, outcome, 5_000);
+        s.accept(
+            vec![between("4-0", "a", "x"), between("5-0", "a", "y")],
+            5_000,
+        );
+        assert_eq!(batches(&mut s), vec![vec!["5-0"]]);
+
+        first.stream_id = "6-0".into();
+        first.retry_count = 1;
+        first.not_before_ms = 9_000;
+        s.accept(vec![first], 5_000);
+        s.release_due(9_000);
+        assert_eq!(batches(&mut s), vec![vec!["6-0", "2-0", "3-0", "4-0"]]);
+        let ids = ["6-0", "2-0", "3-0", "4-0"].map(String::from);
+        s.finished("https://peer", &ids, BatchOutcome::default(), 9_000);
+
+        // From its second retry on it is on its own; one such at a time.
+        let again = |id: &str| ForwardQueueEntry {
+            retry_count: 2,
+            ..between(id, "a", "x")
+        };
+        let done = BatchOutcome::default();
+        s.finished("https://peer", &["5-0".to_string()], done, 9_000);
+        let more = vec![again("7-0"), again("8-0"), between("9-0", "a", "x")];
+        s.accept(more, 9_000);
+        assert_eq!(batches(&mut s), vec![vec!["7-0"], vec!["9-0"]]);
+    }
+
+    /// An endpoint whose last attempt failed is tried with one delivery until
+    /// it answers.
+    #[test]
+    fn a_failing_endpoint_gets_one_delivery_at_a_time() {
+        let mut s = scheduler(50, 4);
+        s.accept(vec![between("1-0", "a", "x")], 5_000);
+        assert_eq!(batches(&mut s).len(), 1);
+        let failed = BatchOutcome {
+            backing_off_until: Some(6_000),
+            ..Default::default()
+        };
+        s.finished("https://peer", &["1-0".to_string()], failed, 5_000);
+        let more = (2..6).map(|i| between(&format!("{i}-0"), &format!("s{i}"), "x"));
+        s.accept(more.collect(), 6_001);
+        assert_eq!(batches(&mut s).len(), 1);
+        let answered = BatchOutcome::default();
+        s.finished("https://peer", &["2-0".to_string()], answered, 6_001);
+        assert_eq!(batches(&mut s).len(), 3);
+    }
+
+    /// A busy endpoint gives its place to a waiting one after a round.
+    #[test]
+    fn an_endpoint_that_is_always_busy_gives_up_its_place() {
+        let mut s = scheduler(50, 1);
+        let many = (0..30).map(|i| between(&format!("{i}-0"), &format!("s{i}"), "x"));
+        s.accept(many.collect(), 5_000);
+        assert_eq!(batches(&mut s).len(), PER_ENDPOINT);
+        s.accept(vec![queued("99-0", "https://other")], 5_000);
+        for i in 0..PER_ENDPOINT {
+            assert!(s.next_batch().is_none());
+            let done = BatchOutcome::default();
+            s.finished("https://peer", &[format!("{i}-0")], done, 5_000);
+        }
+        assert_eq!(s.next_batch().expect("a batch").0, "https://other");
+    }
+
+    /// One sender's backlog does not keep another sender's message out.
+    #[test]
+    fn a_senders_backlog_makes_room_for_others() {
+        // 8 x 2 = 16 held at most, 8 for the endpoint.
+        let mut s = scheduler(8, 2);
+        let backlog = (0..20).map(|i| between(&format!("{i}-0"), "a", &format!("r{i}")));
+        s.accept(backlog.collect(), 5_000);
+        assert_eq!(s.held_for("https://peer"), 8);
+        s.accept(vec![between("50-0", "b", "x")], 5_000);
+        assert_eq!(s.held_for("https://peer"), 8);
+        assert!(!s.held.contains("7-0"), "the newest is left to the sweep");
+        assert_eq!(batches(&mut s).concat(), ["0-0", "1-0", "50-0"]);
+    }
+
     /// A retry is held back until its not-before, then released.
     #[test]
     fn a_retry_waits_for_its_not_before() {
@@ -2722,6 +3267,35 @@ mod tests {
         s.release_due(9_000);
         let (_, batch) = s.next_batch().expect("due now");
         assert_eq!(batch[0].stream_id, "1-0");
+    }
+
+    /// Retries waiting for an endpoint leave room for what can be sent to it
+    /// now, and give it back when they are due or taken over.
+    #[test]
+    fn waiting_retries_take_only_part_of_an_endpoints_share() {
+        // 4 x 4 = 16 held at most; 8 for an endpoint, 4 of them not yet due.
+        let mut s = scheduler(4, 4);
+        let retries = |from: usize| -> Vec<_> {
+            (from..from + 10)
+                .map(|i| {
+                    let mut retry = queued(&format!("{i}-0"), "https://peer");
+                    retry.not_before_ms = 9_000;
+                    retry
+                })
+                .collect()
+        };
+        s.accept(retries(0), 5_000);
+        assert_eq!(s.held_for("https://peer"), 4);
+
+        s.accept(vec![queued("50-0", "https://peer")], 5_000);
+        let (_, batch) = s.next_batch().expect("what is due goes out");
+        assert_eq!(batch[0].stream_id, "50-0");
+
+        assert!(s.forget(&["0-0".to_string()]).is_empty());
+        s.accept(retries(10), 5_000);
+        assert_eq!(s.waiting_for("https://peer"), 4, "one place came free");
+        s.release_due(9_000);
+        assert_eq!(s.waiting_for("https://peer"), 0);
     }
 
     /// An entry read twice is held once, so it cannot be delivered (or
@@ -2797,6 +3371,7 @@ mod tests {
             BatchOutcome {
                 deferred,
                 backing_off_until: Some(60_000),
+                ..Default::default()
             },
             5_000,
         );
@@ -2853,6 +3428,7 @@ mod tests {
             BatchOutcome {
                 deferred: vec![(9_000, held_back)],
                 backing_off_until: Some(9_000),
+                ..Default::default()
             },
             5_000,
         );
@@ -3137,7 +3713,7 @@ mod tests {
 
     // --- WebSocket relay ---
 
-    type Pool = Arc<Mutex<HashMap<String, PooledWebSocket>>>;
+    type Pool = Arc<WsPool>;
 
     fn limits(attempt_ms: u64, connect_ms: u64) -> WsLimits {
         WsLimits {
@@ -3318,7 +3894,7 @@ mod tests {
         )
         .await
         .expect("first frame acked");
-        assert_eq!(pool.lock().await.len(), 1);
+        assert_eq!(pool.lock().await["peer"].len(), 1);
 
         let in_flight = pool.clone();
         let url = ws_url.clone();
@@ -3337,10 +3913,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         {
             let guard = pool.try_lock().expect("pool lock is free during I/O");
-            assert!(guard.is_empty(), "the socket in use is not in the pool");
+            assert!(
+                guard["peer"].is_empty(),
+                "the socket in use is not in the pool"
+            );
         }
         second.await.expect("join").expect("second frame acked");
-        assert_eq!(pool.lock().await.len(), 1);
+        assert_eq!(pool.lock().await["peer"].len(), 1);
         assert_eq!(peer.hosts.lock().expect("hosts").len(), 1, "one connection");
     }
 
@@ -3550,7 +4129,7 @@ mod tests {
             2,
             "reconnected once"
         );
-        assert_eq!(pool.lock().await.len(), 1);
+        assert_eq!(pool.lock().await["peer"].len(), 1);
     }
 
     #[test]

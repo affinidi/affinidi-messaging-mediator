@@ -46,8 +46,13 @@ pub(crate) async fn bounded_body(mut response: reqwest::Response) -> String {
 /// character escaped (`\n`, `\u{1b}`, `\u{202e}`, ...), so it stays on one
 /// log line and reads as what it is.
 pub fn sanitize(text: &str) -> String {
-    let (kept, truncated) = if text.len() > PEER_TEXT_LIMIT {
-        let mut end = PEER_TEXT_LIMIT;
+    sanitize_to(text, PEER_TEXT_LIMIT)
+}
+
+/// [`sanitize`], cutting at `limit` bytes instead.
+pub(crate) fn sanitize_to(text: &str, limit: usize) -> String {
+    let (kept, truncated) = if text.len() > limit {
+        let mut end = limit;
         while !text.is_char_boundary(end) {
             end -= 1;
         }

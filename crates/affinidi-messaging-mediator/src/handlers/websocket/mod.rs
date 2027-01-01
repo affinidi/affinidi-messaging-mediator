@@ -1,3 +1,5 @@
+#[cfg(feature = "tsp")]
+use crate::common::metrics::names::WS_TSP_UNREPORTED_TOTAL;
 use crate::common::metrics::names::{
     ACTIVE_WEBSOCKET_CONNECTIONS, MUX_LIVE_FRAMES_WITHHELD_TOTAL, RELAY_CONNECTIONS_REFUSED_TOTAL,
     RELAY_FRAMES_THROTTLED_TOTAL, WS_LIVE_RESYNC_SENT, WS_LIVE_RESYNC_SUPPRESSED,
@@ -251,7 +253,7 @@ pub async fn websocket_handler(
     let origin = headers.get(ORIGIN);
     if !ws_origin_allowed(&state.config.security.cors_origins, origin) {
         warn!(
-            ?origin,
+            origin = origin.map(|o| crate::log_events::sender_text(String::from_utf8_lossy(o.as_bytes()))),
             policy = ?state.config.security.cors_origins,
             "WebSocket upgrade rejected: Origin not permitted by CORS policy. \
              A client sending no Origin is admitted; one sending an unlisted \

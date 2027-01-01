@@ -1002,14 +1002,15 @@ initial_backoff_ms = "1000"
 max_backoff_ms = "60000"
 
 ### Env: PROCESSOR_FORWARDING_MAX_CONCURRENT_ENDPOINTS
-### How many next-hop endpoints are delivered to at once. Messages for one
-### endpoint go out one at a time, usually in queue order (a retried message
-### can go after later ones); different endpoints proceed in parallel up to
-### this limit, so a slow endpoint holds one slot instead of the whole
-### processor. A processor holds at most batch_size x this many claimed
-### entries, and one endpoint at most half of that; an endpoint's entries
-### beyond its share are picked up again by the reclaim sweep (see
-### reclaim_idle_seconds). Must be at least 1.
+### How many next-hop endpoints are delivered to at once. Up to
+### eight messages go to one endpoint at a time, one at a time from a sender
+### to a recipient, usually in queue order (a retried message can go after
+### later ones); different endpoints proceed in parallel up to this limit, so
+### a slow endpoint holds one slot instead of the whole processor. A
+### processor holds at most batch_size x this many claimed entries, and one
+### endpoint at most half of that; an endpoint's entries beyond its share are
+### picked up again by the reclaim sweep (see reclaim_idle_seconds). Must be
+### at least 1.
 ### Scale: raise for relay/hub mediators forwarding to many peers.
 max_concurrent_endpoints = "32"
 

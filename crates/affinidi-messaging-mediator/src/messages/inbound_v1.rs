@@ -202,7 +202,7 @@ pub(crate) async fn handle_inbound_didcomm_v1(
                 "message.didcomm_v1.not_forward",
                 format!(
                     "the mediator only accepts DIDComm v1 `routing/1.0/forward` messages, got `{}`",
-                    message.typ
+                    crate::log_events::sender_text(&message.typ)
                 ),
                 StatusCode::BAD_REQUEST,
             ));

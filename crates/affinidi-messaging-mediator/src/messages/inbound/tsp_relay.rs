@@ -98,13 +98,9 @@ pub(super) async fn forward_to_next(
     bytes: &[u8],
     destination: Destination,
 ) -> Result<InboundMessageResponse, MediatorError> {
-    if state
-        .database
-        .account_exists(&affinidi_messaging_mediator_common::did_identity::did_hash(
-            next,
-        ))
-        .await?
-    {
+    let next_hash = affinidi_messaging_mediator_common::did_identity::did_hash(next);
+    crate::lookups::for_recipient(&session.did_hash, &next_hash).await;
+    if state.database.account_exists(&next_hash).await? {
         // Local delivery works entirely on hashes and persists no plaintext
         // VID, so it satisfies §5.3.3 without needing to know which kind of
         // destination this is.
@@ -165,6 +161,10 @@ async fn forward_tsp_remote(
 
     let resolved = resolve_tsp_vid(state, next, &session.session_id).await?;
     let endpoint_url = tsp_forward_endpoint(state, session, next, &resolved).await?;
+    // The sender may have been blocked while the look-ups ran.
+    if session.authenticated && crate::lookups::waited() {
+        super::tsp::check_send_forwarded(state, session, &session.did_hash).await?;
+    }
 
     let entry = ForwardQueueEntry {
         stream_id: String::new(),
@@ -209,7 +209,7 @@ async fn forward_tsp_remote(
         &entry.message,
         crate::monitor::Protocol::Tsp,
     );
-    tracing::info!(%next, %endpoint_url, "TSP message enqueued for remote forwarding");
+    tracing::info!(next = %crate::log_events::sender_text(next), endpoint_url = %crate::log_events::sender_text(&endpoint_url), "TSP message enqueued for remote forwarding");
     Ok(InboundMessageResponse::Forwarded)
 }
 

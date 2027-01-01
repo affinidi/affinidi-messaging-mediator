@@ -1,4 +1,5 @@
 use crate::error_codes;
+use crate::tasks::forwarding::peer_text::{sanitize, sanitize_to};
 use crate::types::{
     messages::GenericDataStruct,
     problem_report::{ProblemReport, ProblemReportScope, ProblemReportSorter},
@@ -91,68 +92,68 @@ pub enum ProcessorError {
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum MediatorError {
-    #[error("Internal error handling failure: {2}")]
+    #[error("Internal error handling failure: {}", sanitize(.2))]
     /// Handling another error failed; HTTP 500.
     ErrorHandlingError(ErrorCode, SessId, String),
-    #[error("{2}")]
+    #[error("{}", sanitize(.2))]
     /// An unexpected internal failure; HTTP 500.
     InternalError(ErrorCode, SessId, String),
-    #[error("Couldn't parse ({2}). Reason: {3}")]
+    #[error("Couldn't parse ({}). Reason: {}", sanitize(.2), sanitize(.3))]
     /// Input could not be parsed; HTTP 400. Fields: code, session, what was
     /// being parsed, why it failed.
     ParseError(ErrorCode, SessId, String, String),
-    #[error("Permission Error: {2}")]
+    #[error("Permission Error: {}", sanitize(.2))]
     /// The caller lacks permission for the operation; HTTP 403.
     PermissionError(ErrorCode, SessId, String),
-    #[error("Request is invalid: {2}")]
+    #[error("Request is invalid: {}", sanitize(.2))]
     /// The request is malformed or inconsistent; HTTP 400.
     RequestDataError(ErrorCode, SessId, String),
-    #[error("Service Limit exceeded: {2}")]
+    #[error("Service Limit exceeded: {}", sanitize(.2))]
     /// A configured limit (size, count, queue depth) was exceeded; HTTP 400.
     ServiceLimitError(ErrorCode, SessId, String),
-    #[error("Unauthorized: {2}")]
+    #[error("Unauthorized: {}", sanitize(.2))]
     /// Not authorised (no or bad credentials); HTTP 401.
     Unauthorized(ErrorCode, SessId, String),
-    #[error("DID error: did({2}) Reason: {3}")]
+    #[error("DID error: did({}) Reason: {}", sanitize(.2), sanitize(.3))]
     /// A DID could not be resolved or used; HTTP 400. Fields: code,
     /// session, the DID, why.
     DIDError(ErrorCode, SessId, String, String),
-    #[error("Configuration Error: {2}")]
+    #[error("Configuration Error: {}", sanitize(.2))]
     /// The mediator's configuration is invalid or incomplete; HTTP 503.
     ConfigError(ErrorCode, SessId, String),
-    #[error("Database Error: {2}")]
+    #[error("Database Error: {}", sanitize(.2))]
     /// A storage operation failed; HTTP 503. Build with
     /// `MediatorError::database_from_redis` where a Redis error is the cause.
     DatabaseError(ErrorCode, SessId, String),
-    #[error("Failed to unpack message: {2}")]
+    #[error("Failed to unpack message: {}", sanitize(.2))]
     /// An inbound message could not be unpacked (decrypted or verified); HTTP 400.
     MessageUnpackError(ErrorCode, SessId, String),
-    #[error("MessageExpired: expiry({2}) now({3})")]
+    #[error("MessageExpired: expiry({}) now({})", sanitize(.2), sanitize(.3))]
     /// The message is past its expiry; HTTP 422. Fields: code, session, the
     /// message's expiry, the time now.
     MessageExpired(ErrorCode, SessId, String, String),
-    #[error("Failed to pack message: {2}")]
+    #[error("Failed to pack message: {}", sanitize(.2))]
     /// A message could not be packed (encrypted or signed); HTTP 400.
     MessagePackError(ErrorCode, SessId, String),
-    #[error("Feature not implemented: {2}")]
+    #[error("Feature not implemented: {}", sanitize(.2))]
     /// The requested feature is not implemented; HTTP 501.
     NotImplemented(ErrorCode, SessId, String),
-    #[error("Authorization Session ({1}) error: {2}")]
+    #[error("Authorization Session ({}) error: {}", .1, sanitize(.2))]
     /// The authentication session is missing, expired or invalid; HTTP 406.
     SessionError(ErrorCode, SessId, String),
-    #[error("Anonymous message error: {2}")]
+    #[error("Anonymous message error: {}", sanitize(.2))]
     /// An anonymous message was refused or could not be handled; HTTP 406.
     AnonymousMessageError(ErrorCode, SessId, String),
-    #[error("Forwarding/Routing message error: {2}")]
+    #[error("Forwarding/Routing message error: {}", sanitize(.2))]
     /// A forward (routing) message could not be handled; HTTP 406.
     ForwardMessageError(ErrorCode, SessId, String),
-    #[error("Authentication error: {1}")]
+    #[error("Authentication error: {}", sanitize(.1))]
     /// Authentication failed; HTTP 401. Fields: code, reason (no session yet).
     AuthenticationError(ErrorCode, String),
-    #[error("ACL denied: {1}")]
+    #[error("ACL denied: {}", sanitize(.1))]
     /// The access-control list refused the operation; HTTP 401.
     ACLDenied(ErrorCode, String),
-    #[error("Processor ({1}) error: {2}")]
+    #[error("Processor ({}) error: {}", sanitize(&.1.to_string()), sanitize(.2))]
     /// A background processor failed; HTTP 500. Fields: code, the
     /// processor's error, context.
     ProcessorError(ErrorCode, ProcessorError, String),
@@ -164,7 +165,7 @@ pub enum MediatorError {
     /// `ProblemReport` - DIDComm Problem Report
     /// `u16` - HTTP status code
     /// `String` - Log message
-    #[error("Mediator Error: code({3}): {4}")]
+    #[error("Mediator Error: code({}): {}", sanitize(&.3.to_string()), .4)]
     MediatorError(
         ErrorCode,
         SessId,
@@ -431,6 +432,67 @@ impl MediatorError {
     }
 }
 
+/// Most bytes of a problem report's comment, or of one of its arguments, that
+/// a client is sent: room for a DID URL whose DID is 8,192 characters long.
+pub const REPORT_TEXT_LIMIT: usize = 9 * 1024;
+
+/// `report` as a client is sent it: the comment and each argument at most
+/// [`REPORT_TEXT_LIMIT`] bytes, with control characters escaped.
+pub fn bounded_report(mut report: ProblemReport) -> ProblemReport {
+    report.comment = sanitize_to(&report.comment, REPORT_TEXT_LIMIT);
+    for arg in &mut report.args {
+        *arg = sanitize_to(arg, REPORT_TEXT_LIMIT);
+    }
+    report
+}
+
+impl MediatorError {
+    /// The error as a log line shows it. A problem report shows its log
+    /// message; any other error its `Display`. Both can quote what a client
+    /// sent, so both go through [`sanitize`]: one line, of a bounded length.
+    pub fn log_text(&self) -> String {
+        match self {
+            Self::MediatorError(.., log) => sanitize(log),
+            other => other.to_string(),
+        }
+    }
+
+    /// The error with every text in it through [`sanitize`], and its problem
+    /// report through [`bounded_report`], for an answer and its log line. The
+    /// answer cuts the DID of a `DIDError` itself.
+    fn bounded(self) -> Self {
+        let text = |text: String| sanitize(&text);
+        match self {
+            Self::ErrorHandlingError(c, s, m) => Self::ErrorHandlingError(c, s, text(m)),
+            Self::InternalError(c, s, m) => Self::InternalError(c, s, text(m)),
+            Self::ParseError(c, s, what, m) => Self::ParseError(c, s, text(what), text(m)),
+            Self::PermissionError(c, s, m) => Self::PermissionError(c, s, text(m)),
+            Self::RequestDataError(c, s, m) => Self::RequestDataError(c, s, text(m)),
+            Self::ServiceLimitError(c, s, m) => Self::ServiceLimitError(c, s, text(m)),
+            Self::Unauthorized(c, s, m) => Self::Unauthorized(c, s, text(m)),
+            Self::DIDError(c, s, did, m) => Self::DIDError(c, s, did, text(m)),
+            Self::ConfigError(c, s, m) => Self::ConfigError(c, s, text(m)),
+            Self::DatabaseError(c, s, m) => Self::DatabaseError(c, s, text(m)),
+            Self::MessageUnpackError(c, s, m) => Self::MessageUnpackError(c, s, text(m)),
+            Self::MessageExpired(c, s, expired, now) => {
+                Self::MessageExpired(c, s, text(expired), text(now))
+            }
+            Self::MessagePackError(c, s, m) => Self::MessagePackError(c, s, text(m)),
+            Self::NotImplemented(c, s, m) => Self::NotImplemented(c, s, text(m)),
+            Self::SessionError(c, s, m) => Self::SessionError(c, s, text(m)),
+            Self::AnonymousMessageError(c, s, m) => Self::AnonymousMessageError(c, s, text(m)),
+            Self::ForwardMessageError(c, s, m) => Self::ForwardMessageError(c, s, text(m)),
+            Self::AuthenticationError(c, m) => Self::AuthenticationError(c, text(m)),
+            Self::ACLDenied(c, m) => Self::ACLDenied(c, text(m)),
+            Self::ProcessorError(c, processor, m) => Self::ProcessorError(c, processor, text(m)),
+            Self::MediatorError(c, s, msg_id, report, http, log) => {
+                let report = Box::new(bounded_report(*report));
+                Self::MediatorError(c, s, msg_id, report, http, text(log))
+            }
+        }
+    }
+}
+
 impl From<MediatorError> for ProcessorError {
     fn from(error: MediatorError) -> Self {
         ProcessorError::CommonError(error.to_string())
@@ -481,7 +543,7 @@ impl IntoResponse for AppError {
         // `Retry-After` header below.
         let mut retry_after_secs: Option<u64> = None;
 
-        let response = match self.error {
+        let response = match self.error.bounded() {
             MediatorError::ErrorHandlingError(error_code, session_id, msg) => {
                 event!(
                     Level::WARN,
@@ -598,7 +660,7 @@ impl IntoResponse for AppError {
                     "{}: DIDError({}): did({}) Error: {}{}",
                     session_id,
                     error_code,
-                    did,
+                    sanitize(&did),
                     msg,
                     ctx_log
                 );
@@ -608,7 +670,10 @@ impl IntoResponse for AppError {
                     request_id,
                     error_code,
                     error_code_str: "DIDError".to_string(),
-                    message: format!("did({did}) Error: invalid or unresolvable DID"),
+                    message: format!(
+                        "did({}) Error: invalid or unresolvable DID",
+                        sanitize_to(&did, REPORT_TEXT_LIMIT)
+                    ),
                 }
             }
             MediatorError::ConfigError(error_code, session_id, message) => {
@@ -1381,6 +1446,45 @@ mod tests {
                 assert_eq!(log, "Couldn't serialize message");
             }
             _ => panic!("Expected MediatorError::MediatorError variant"),
+        }
+    }
+
+    /// Text a client sent is one bounded line in the log and in the answer.
+    #[tokio::test]
+    async fn a_quoted_text_is_bounded_and_on_one_line() {
+        let quoted = format!("a\nFORGED{}", "x".repeat(50_000));
+        let did = format!("did:example:{}", "d".repeat(8_192));
+        for err in [
+            MediatorError::RequestDataError(1, "s".into(), quoted.clone()),
+            MediatorError::ParseError(1, "s".into(), quoted.clone(), quoted.clone()),
+            MediatorError::DIDError(1, "s".into(), did.clone(), format!("no {did}: {quoted}")),
+            MediatorError::DIDError(1, "s".into(), quoted.clone(), "no".into()),
+            MediatorError::problem_with_log(
+                1,
+                "s",
+                None,
+                ProblemReportSorter::Error,
+                ProblemReportScope::Protocol,
+                "a.code",
+                "{1} and {2}",
+                vec![did.clone(), quoted.clone()],
+                StatusCode::BAD_REQUEST,
+                quoted.clone(),
+            ),
+        ] {
+            let log = err.log_text();
+            assert!(log.len() < 4_300, "{}", log.len());
+            assert!(!err.to_string().contains('\n') && err.to_string().len() < 4_300);
+            assert!(!log.contains('\n'), "{log}");
+            let names_did = matches!(&err, MediatorError::DIDError(_, _, d, _) if *d == did)
+                || matches!(&err, MediatorError::MediatorError(..));
+            let body = AppError::from(err).into_response().into_body();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            assert!(body.len() < 20_000, "{}", body.len());
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let told: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(!told["message"].as_str().unwrap().contains('\n'));
+            assert_eq!(body.contains(&did), names_did, "a DID is told whole");
         }
     }
 

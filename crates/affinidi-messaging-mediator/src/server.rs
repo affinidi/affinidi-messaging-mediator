@@ -323,6 +323,16 @@ pub async fn serve_internal(
     // loops with no shutdown `select!` — it aborts them on shutdown.
     let supervisor = TaskSupervisor::new(shutdown_token.clone());
 
+    if let Some(handle) = metrics_handle.clone() {
+        supervisor.spawn::<_, _, String>("metrics_upkeep", false, move || {
+            let handle = handle.clone();
+            async move {
+                metrics::keep_up(|| handle.run_upkeep()).await;
+                Ok(())
+            }
+        });
+    }
+
     #[cfg(feature = "redis-backend")]
     report_lua_integrity(&supervisor, lua_integrity.as_ref());
 
@@ -423,6 +433,7 @@ pub async fn serve_internal(
         #[cfg(feature = "didcomm-v1")]
         didcomm_v1_identity: Arc::new(tokio::sync::OnceCell::new()),
         wake: Default::default(),
+        lookups: crate::lookups::Lookups::new(shutdown_token.clone()),
     };
 
     start_mux(&shared_state, &supervisor)?;
@@ -442,6 +453,11 @@ pub async fn serve_internal(
     // `wait_for_shutdown`).
     let open_sockets = shared_state.active_websocket_count.clone();
     let task_health = shared_state.component_health.clone();
+    let lookups = shared_state.lookups.clone();
+    let stopped = async move {
+        lookups.finish().await;
+        wait_for_shutdown(&open_sockets, &task_health).await;
+    };
 
     let app = build_router(
         &config,
@@ -457,8 +473,7 @@ pub async fn serve_internal(
         opts.tls,
         &config.limits,
         &shutdown_token,
-        open_sockets,
-        task_health,
+        stopped,
     )?;
     let (http_endpoint, ws_endpoint) = endpoints(scheme, ws_scheme, bound_addr, &api_prefix)?;
 
@@ -945,6 +960,8 @@ async fn build_did_resolver(config: &mut Config) -> Result<DIDCacheClient, Media
                 format!("Failed to create DID resolver: {e}"),
             )
         })?;
+    #[cfg(feature = "test-hooks")]
+    crate::mux::connection::test_hooks::did_resolver_created(&mut did_resolver);
 
     // If TSP is enabled, make sure our served DID document advertises a
     // `TSPTransport` service so peers can discover our TSP endpoint. Runs here, on the
@@ -1319,15 +1336,15 @@ fn bind_listener(
 
 /// The server task serving `app` on `std_listener`, plain or TLS, and the
 /// URL schemes it answers on. The task drains on `shutdown_token` and then
-/// waits for the open sockets and supervised tasks (`wait_for_shutdown`).
+/// waits for `stopped`: the frames being handled, the open sockets and the
+/// supervised tasks.
 fn serve(
     app: Router,
     std_listener: std::net::TcpListener,
     tls: TlsMode,
     limits: &LimitsConfig,
     shutdown_token: &CancellationToken,
-    open_sockets: Arc<AtomicUsize>,
-    task_health: crate::tasks::supervisor::HealthRegistry,
+    stopped: impl Future<Output = ()> + Send + 'static,
 ) -> Result<ServerTask, MediatorError> {
     // Graceful shutdown: when the token cancels, signal axum_server to
     // drain. 30s drain matches the previous (TOML-only) behaviour.
@@ -1371,7 +1388,7 @@ fn serve(
                             format!("HTTP server error: {e}"),
                         )
                     })?;
-                wait_for_shutdown(&open_sockets, &task_health).await;
+                stopped.await;
                 info!("Mediator shutdown complete.");
                 Ok(())
             });
@@ -1404,7 +1421,7 @@ fn serve(
                             format!("HTTPS server error: {e}"),
                         )
                     })?;
-                wait_for_shutdown(&open_sockets, &task_health).await;
+                stopped.await;
                 info!("Mediator shutdown complete.");
                 Ok(())
             });
@@ -1618,8 +1635,8 @@ fn request_span<B>(request: &http::Request<B>) -> tracing::Span {
     tracing::span!(
         Level::INFO,
         "request",
-        method = %request.method(),
-        path = %request.uri().path(),
+        method = %crate::log_events::sender_text(request.method()),
+        path = %crate::log_events::sender_text(request.uri().path()),
         request_id = %request_id,
     )
 }

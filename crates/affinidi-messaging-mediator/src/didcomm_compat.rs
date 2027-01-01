@@ -333,11 +333,11 @@ impl MetaEnvelope {
         };
 
         warn!(
-            sender = %sender,
+            sender = %crate::log_events::sender_text(sender),
             sender_source = %sender_source,
-            recipient = %self.to_did.as_deref().unwrap_or("<unknown>"),
-            message_id = %msg.id,
-            message_type = %msg.typ,
+            recipient = %crate::log_events::sender_text(self.to_did.as_deref().unwrap_or("<unknown>")),
+            message_id = %crate::log_events::sender_text(&msg.id),
+            message_type = %crate::log_events::sender_text(&msg.typ),
             layers = %describe_layers(layers),
             sha256_hash = %self.sha256_hash,
             "Non-conformant DIDComm envelope layering accepted (observability only, not \
@@ -730,13 +730,13 @@ async fn resolve_authentication_vm(
     prefer_kid: Option<&str>,
     did_resolver: &DIDCacheClient,
 ) -> Option<VerificationMethod> {
-    let doc = did_resolver.resolve(did).await.ok()?;
-    let auth = doc.doc.find_authentication(None);
+    let doc = crate::lookups::document(did_resolver, did).await.ok()?.0;
+    let auth = doc.find_authentication(None);
     let kid = prefer_kid
         .filter(|k| auth.iter().any(|a| a == k))
         .map(|k| k.to_string())
         .or_else(|| auth.first().map(|k| k.to_string()))?;
-    doc.doc.get_verification_method(&kid).cloned()
+    doc.get_verification_method(&kid).cloned()
 }
 
 /// Resolve a DID's Ed25519 verification (signing) public key as raw 32 bytes.
@@ -863,8 +863,8 @@ async fn resolve_did_key_agreement_by_skid(
     if did.is_empty() || fragment.is_empty() {
         return None;
     }
-    let doc = did_resolver.resolve(did).await.ok()?;
-    resolve_public_key(&doc.doc, skid)
+    let doc = crate::lookups::document(did_resolver, did).await.ok()?.0;
+    resolve_public_key(&doc, skid)
 }
 
 /// The public key of the `keyAgreement` entry `kid` names, embedded or by
