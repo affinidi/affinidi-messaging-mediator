@@ -74,17 +74,13 @@ trust-tasks-rs = { version = "0.49.4", default-features = false }
 # in step with it: SDK 0.63 is on trust-tasks-rs 0.49, trust-tasks-proof 0.51
 # and trust-tasks-build 0.5. The console uses `account_update_v0_3` (0.58.1+).
 #
-# vta-sdk 0.122 is still on the SDK 0.60 / affinidi-tdk 0.62 generation, so the
-# `vta` feature and mediator-setup's dev-dependency bring a second SDK,
-# affinidi-tdk, trust-tasks-rs and trust-tasks-proof in until vta-sdk moves; all
-# four are allow-listed, with a review-by date, in
-# scripts/version-duplicates-allow.txt. No SDK or Trust Tasks type crosses the
-# vta-sdk API here. Move vta-sdk to the release on SDK 0.63 and drop those
-# entries. scripts/check-workspace-duplicates.sh fails if it drifts further.
+# vta-sdk 0.125 is on the same generation, so the `vta` feature brings in no
+# second SDK. Move the two together: scripts/check-workspace-duplicates.sh fails
+# on a second copy that scripts/version-duplicates-allow.txt does not list.
 #
 # `default-features = false`: the default is every Trust Tasks family; the
 # features each crate names already pull in the ones they need.
-vta-sdk = { version = "0.122", default-features = false }
+vta-sdk = { version = "0.125", default-features = false }
 
 # ── AWS SDK ──────────────────────────────────────────────────────────────
 aws-config = "1.13"

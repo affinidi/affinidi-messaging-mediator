@@ -165,6 +165,9 @@ pub async fn run(config_path: &str, dry_run: bool) -> Result<(), Box<dyn std::er
             mediator_did: None,
             transport_preference,
             did_resolver: None,
+            // Not read here: `authenticate` fetches no keys.
+            key_release: vta_sdk::integration::KeyRelease::UnsealedForSelfServedDid,
+            expected_did: None,
         },
     };
     let client = authenticate(&svc)
