@@ -27,6 +27,7 @@ use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::did_identity::did_hash;
 use affinidi_messaging_mediator_common::store::mux::{MuxGrant, MuxGrantState, MuxScope};
+use affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize;
 use serde::Deserialize;
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{
@@ -345,7 +346,9 @@ impl StatementVerifier {
     /// Whether `kid` is still an authentication key of its DID with the same
     /// public key it had when the grant was stored (design §5.1). `Ok(false)`
     /// means stale; `Err` means it could not be determined (resolver down),
-    /// which the caller must not treat as stale *or* as fine.
+    /// which the caller must not treat as stale *or* as fine. That error is
+    /// one line of a bounded length, as a log shows it: it can quote what the
+    /// DID's host answered.
     pub async fn key_is_current(&self, kid: &str, key_fp: &str) -> Result<bool, String> {
         // Resolve the DID first, on its own: failing *that* is "could not
         // find out". Once the document is in hand (and cached), any refusal
@@ -356,7 +359,7 @@ impl StatementVerifier {
             .client()
             .resolve(did)
             .await
-            .map_err(|e| format!("resolve {did}: {e}"))?;
+            .map_err(|e| sanitize(&format!("resolve {did}: {e}")))?;
         Ok(self.listed_now(kid, key_fp).await)
     }
 
@@ -521,6 +524,7 @@ mod tests {
     use super::*;
     use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
     use affinidi_messaging_mediator_common::store::mux::MuxCapability;
+    use affinidi_messaging_mediator_common::tasks::forwarding::peer_text::PEER_TEXT_LIMIT;
     use affinidi_secrets_resolver::secrets::Secret;
     use serde_json::json;
     use trust_tasks_proof::affinidi::{SignOptions, sign_trust_task};
@@ -758,6 +762,22 @@ mod tests {
                 .code(),
             "malformedRequest"
         );
+    }
+
+    /// Why a key could not be looked up is one bounded line for the log.
+    #[tokio::test]
+    async fn a_failed_look_up_of_a_key_is_one_bounded_line() {
+        let v = verifier().await;
+        let long = "x".repeat(100_000);
+        for did in ["did:none:a\nforged\u{202e}", &format!("did:none:{long}")] {
+            let why = v
+                .key_is_current(&format!("{did}#key-1"), "")
+                .await
+                .expect_err("no such method");
+            assert!(why.starts_with("resolve did:none:"), "{why}");
+            assert!(!why.contains(['\n', '\u{202e}']), "{why}");
+            assert!(why.len() < 2 * PEER_TEXT_LIMIT, "{}", why.len());
+        }
     }
 
     #[tokio::test]

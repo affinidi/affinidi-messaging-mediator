@@ -174,18 +174,16 @@ async fn handle_tsp(
     }
 
     let identity = state.tsp_identity().await?;
-    let sender = resolve_tsp_vid(state, &meta.sender, &session.session_id).await?;
-    let unpacked =
-        affinidi_tsp::message::direct::unpack(raw, &identity.decryption_key, &sender.signing_key)
-            .map_err(|e| {
-            tsp_problem(
-                session,
-                error_codes::MESSAGE_ENVELOPE_READ,
-                "message.tsp.unpack",
-                format!("couldn't unpack TSP layer addressed to mediator: {e}"),
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
+    let (resolver, sender) = resolve_tsp_keys(state, &meta.sender, &session.session_id).await?;
+    let unpacked = open_layer(raw, &identity.decryption_key, &resolver, &sender).map_err(|e| {
+        tsp_problem(
+            session,
+            error_codes::MESSAGE_ENVELOPE_READ,
+            "message.tsp.unpack",
+            format!("couldn't unpack TSP layer addressed to mediator: {e}"),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
 
     if let Some(refused) = member_refusal
         && !matches!(
@@ -754,6 +752,38 @@ pub(super) async fn deliver_opaque(
     Ok(InboundMessageResponse::Stored(stored))
 }
 
+/// Open `raw`, a layer `sender` sealed to the mediator.
+///
+/// It is checked with the sender's first listed key. Only when the signature
+/// does not verify are the others searched that the same document lists
+/// (`resolver`): a VID that is replacing its key lists two. The library bounds
+/// that search by the size of the message.
+#[cfg(feature = "tsp")]
+fn open_layer(
+    raw: &[u8],
+    decryption_key: &[u8; 32],
+    resolver: &affinidi_tsp::DidVidResolver,
+    sender: &affinidi_tsp::ResolvedVid,
+) -> Result<affinidi_tsp::message::direct::UnpackedMessage, affinidi_tsp::TspError> {
+    use affinidi_tsp::message::direct::{VerifyingKey, signing_key_index, unpack};
+    use affinidi_tsp::{TspError, VidResolver};
+
+    let first = match unpack(raw, decryption_key, &sender.signing_key) {
+        Err(e @ (TspError::Verification(_) | TspError::RevisionMismatch { .. })) => e,
+        opened => return opened,
+    };
+    let others: Vec<_> = resolver
+        .ed25519_keys(&sender.id)
+        .into_iter()
+        .filter(|key| *key != sender.signing_key)
+        .collect();
+    let keys: Vec<_> = others.iter().map(VerifyingKey::Ed25519).collect();
+    match signing_key_index(raw, &keys) {
+        Some(index) => unpack(raw, decryption_key, &others[index]),
+        None => Err(first),
+    }
+}
+
 /// Resolve a DID-based TSP VID to its keys + endpoints.
 #[cfg(feature = "tsp")]
 pub(crate) async fn resolve_tsp_vid(
@@ -761,13 +791,28 @@ pub(crate) async fn resolve_tsp_vid(
     did: &str,
     session_id: &str,
 ) -> Result<affinidi_tsp::ResolvedVid, MediatorError> {
+    resolve_tsp_keys(state, did, session_id)
+        .await
+        .map(|(_, vid)| vid)
+}
+
+/// As [`resolve_tsp_vid`], with the resolver that holds the other signing keys
+/// of the same document.
+#[cfg(feature = "tsp")]
+async fn resolve_tsp_keys(
+    state: &SharedData,
+    did: &str,
+    session_id: &str,
+) -> Result<(affinidi_tsp::DidVidResolver, affinidi_tsp::ResolvedVid), MediatorError> {
     crate::lookups::document(&state.did_resolver, did)
         .await
         .map_err(|e| tsp_resolve_problem(did, session_id, &e))?;
-    affinidi_tsp::DidVidResolver::new(state.did_resolver.clone())
+    let resolver = affinidi_tsp::DidVidResolver::new(state.did_resolver.clone());
+    let vid = resolver
         .resolve_did(did)
         .await
-        .map_err(|e| tsp_resolve_problem(did, session_id, &e.to_string()))
+        .map_err(|e| tsp_resolve_problem(did, session_id, &e.to_string()))?;
+    Ok((resolver, vid))
 }
 
 /// The problem report for a TSP VID that does not resolve to usable keys.
