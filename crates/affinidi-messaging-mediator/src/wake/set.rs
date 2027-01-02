@@ -94,7 +94,8 @@ async fn gateway_reachable(state: &SharedData, gateway: &str) -> bool {
                     && !resolved.doc.key_agreement.is_empty()
             }
             Err(e) => {
-                tracing::debug!(%gateway, error = %e, "wake gateway does not resolve");
+                let (gateway, error) = failed_look_up(gateway, &e);
+                tracing::debug!(%gateway, %error, "wake gateway does not resolve");
                 false
             }
         }
@@ -104,5 +105,37 @@ async fn gateway_reachable(state: &SharedData, gateway: &str) -> bool {
     {
         let _ = (state, gateway);
         false
+    }
+}
+
+/// A gateway that does not resolve and why, as the log shows them: each one line
+/// of a bounded length. An account chose the gateway, and the error can quote
+/// what the gateway's host answered.
+#[cfg(feature = "didcomm")]
+fn failed_look_up(gateway: &str, error: &impl std::fmt::Display) -> (String, String) {
+    (
+        crate::log_events::sender_text(gateway),
+        crate::log_events::error_text(&error.to_string()),
+    )
+}
+
+#[cfg(all(test, feature = "didcomm"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_look_up_is_two_short_lines() {
+        let plain = failed_look_up("did:web:gateway.example", &"timed out");
+        assert_eq!(
+            plain,
+            ("did:web:gateway.example".into(), "timed out".into())
+        );
+        let text = format!("a\nforged\u{202e}{}", "é".repeat(100_000));
+        let (gateway, error) = failed_look_up(&text, &text);
+        for shown in [gateway, error] {
+            assert!(shown.starts_with("a\\nforged"), "{shown}");
+            assert!(!shown.contains(['\n', '\u{202e}']), "{shown}");
+            assert!(shown.len() < 3_000, "{}", shown.len());
+        }
     }
 }
