@@ -20,7 +20,8 @@ use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::error::VtaError;
 use vta_sdk::integration::{
-    self, SecretCache, SecretSource, TransportPreference, VtaIntegrationError, VtaServiceConfig,
+    self, KeptSecrets, KeyRelease, SecretCache, SecretSource, TransportPreference,
+    VtaIntegrationError, VtaServiceConfig,
 };
 
 use super::vta_bootstrap::{bootstrap_vta, settle};
@@ -111,6 +112,7 @@ fn service_config(vta_did: String) -> VtaServiceConfig {
             vta_url: None,
         },
         "mediator",
+        KeyRelease::UnsealedForSelfServedDid,
     );
     config.auth.timeout = Some(Duration::from_secs(4));
     config
@@ -132,14 +134,14 @@ async fn cache_for(did: &str, ttl_secs: u64) -> (MediatorSecrets, MediatorSecret
     let cache = MediatorSecretCache::new(secrets.clone(), ttl_secs);
     let key = Secret::generate_ed25519(None, None);
     cache
-        .store(&DidSecretsBundle {
+        .store(&KeptSecrets::from(DidSecretsBundle {
             did: did.into(),
             secrets: vec![SecretEntry {
                 key_id: format!("{did}#key-1"),
                 key_type: vta_sdk::keys::KeyType::Ed25519,
                 private_key_multibase: key.get_private_keymultibase().unwrap(),
             }],
-        })
+        }))
         .await
         .unwrap();
     (secrets, cache)
@@ -316,4 +318,12 @@ async fn an_expired_cache_does_not_bypass_an_answer() {
     assert!(boots(OTHER, VtaError::DidcommTransport("lost".into())).await);
     // Only REST was left, which refuses to release keys whoever asks.
     assert!(boots(US, VtaError::Forbidden("no".into())).await);
+    // The context has another DID: a wrong setting is not hidden.
+    let other_did = Err(VtaIntegrationError::OtherDid {
+        context: "mediator".into(),
+        context_did: OTHER.into(),
+        expected_did: US.into(),
+    });
+    let settled = settle(other_did, routes(US), US, "did:example:vta", &cache).await;
+    assert!(matches!(settled, Err(VtaIntegrationError::OtherDid { .. })));
 }
