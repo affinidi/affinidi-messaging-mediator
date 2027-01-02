@@ -37,9 +37,7 @@ use affinidi_data_integrity::VerifyOptions;
 use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_mediator_common::errors::MediatorError;
-use affinidi_messaging_mediator_common::log_pseudonym::redact_did_in;
 use affinidi_messaging_mediator_common::store::TrustTaskClaim;
-use affinidi_messaging_mediator_common::tasks::forwarding::peer_text::sanitize;
 use http::StatusCode;
 use serde_json::Value;
 use trust_tasks_proof::affinidi::{CachedDidResolver, Verifier};
@@ -119,8 +117,10 @@ impl Rejection {
         }
     }
 
-    /// [`Self::detail`] for logs: DIDs shown as their hashes.
+    /// [`Self::detail`] for logs: DIDs shown as their hashes, and what an error
+    /// quotes from the document or a DID's host on one line (`error_text`).
     fn log_detail(&self) -> String {
+        use crate::log_events::error_text;
         use affinidi_messaging_mediator_common::did_identity::did_hash;
         match self {
             Rejection::IdentityMismatch { issuer, sender } => format!(
@@ -128,8 +128,8 @@ impl Rejection {
                 did_hash(issuer),
                 did_hash(sender)
             ),
-            Rejection::SignerUnresolved(why) => format!("{}: {why}", self.detail()),
-            other => other.detail(),
+            Rejection::SignerUnresolved(why) => error_text(&format!("{}: {why}", self.detail())),
+            other => error_text(&other.detail()),
         }
     }
 
@@ -292,8 +292,7 @@ pub(crate) async fn check(
         verifier.verify_raw(raw).await.map_err(|e| {
             let why = e.to_string();
             if signer_unresolved(&why) {
-                // The reason may hold the DID, also within a URL.
-                Rejection::SignerUnresolved(sanitize(&redact_did_in(&why, sender_did)))
+                Rejection::SignerUnresolved(why)
             } else {
                 Rejection::ProofInvalid(why)
             }
@@ -826,6 +825,35 @@ mod tests {
         assert_eq!(doc["proof"].as_array().map(Vec::len), Some(2));
         let result = run(doc, &did).await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// What the verifier quotes from a proof is logged on one line, its DIDs as
+    /// pseudonyms, in `warn` mode too; the client is told it as it is.
+    #[tokio::test]
+    async fn a_quoted_proof_is_one_log_line_without_dids() {
+        let (did, secret) = did_key();
+        let mut doc = signed(
+            doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &secret,
+        )
+        .await;
+        doc["proof"]["verificationMethod"] =
+            Value::String("did:web:other.example\nsecond line\u{202e}#key-1".into());
+        let refused = run(doc, &did).await.expect_err("not accepted");
+        assert!(matches!(refused, Rejection::ProofInvalid(_)), "{refused:?}");
+        let told = refused.detail();
+        assert!(
+            told.contains("did:web:other.example\nsecond line"),
+            "{told}"
+        );
+        let log = refused.log_detail();
+        assert!(log.contains("\\nsecond line\\u{202e}"), "{log}");
+        assert!(!log.contains(['\n', '\u{202e}']), "{log}");
+        for did in [did.as_str(), "did:web:other.example"] {
+            assert!(!log.contains(did), "{log}");
+            let shown = crate::log_events::did_log(did).to_string();
+            assert!(log.contains(&shown), "{log}");
+        }
     }
 
     /// All or nothing: one member that fails refuses the document, even when

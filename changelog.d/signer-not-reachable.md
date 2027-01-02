@@ -14,3 +14,5 @@
   deactivated: the mediator can't tell them apart.
 - `trust_task_acceptance_failures_total` counts these refusals with the reason
   `signer_unresolved` instead of `proof_invalid`.
+- The log line of a refused proof or mux statement is a single line and shows DIDs
+  as pseudonyms, also with `trust_task_verification = "warn"`.
