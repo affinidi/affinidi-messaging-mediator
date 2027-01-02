@@ -14,6 +14,7 @@
 //! - [`sender_text`] and [`cut`]: text a sender chose (a message id, a type)
 //!   is cut to [`SENDER_TEXT_MAX`] characters before it is logged or repeated
 //!   in a refusal.
+//! - [`error_text`]: an error of a library that may quote such text, or a DID.
 //! - [`summary_loop`]: one `event="summary"` INFO line a minute with the
 //!   connection, live-delivery and refusal counts, and the most-refused pairs.
 //!
@@ -21,7 +22,9 @@
 //! mediators (tests) shares them, which only merges their summaries.
 
 use affinidi_messaging_mediator_common::{
-    log_pseudonym, store::MediatorStore, tasks::forwarding::peer_text::escape_controls,
+    log_pseudonym,
+    store::MediatorStore,
+    tasks::forwarding::peer_text::{PEER_TEXT_LIMIT, escape_controls, sanitize},
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,6 +59,58 @@ pub(crate) fn sender_text(text: impl std::fmt::Display) -> String {
         out.push('…');
     }
     out
+}
+
+/// An error's `text` as a log line shows it: every DID in it, also within a URL,
+/// as its pseudonym ([`did_log`]), and the rest through [`sanitize`], so it
+/// is one line of a bounded length. For an error that may quote what a sender or
+/// a DID's host wrote.
+pub(crate) fn error_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(PEER_TEXT_LIMIT));
+    let mut rest = text;
+    // What is past the limit is cut anyway.
+    while out.len() <= PEER_TEXT_LIMIT
+        && let Some(at) = rest.find("did:")
+    {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let did = leading_did(rest);
+        if did.is_empty() {
+            out.push_str("did:");
+            rest = &rest["did:".len()..];
+        } else {
+            out.push_str(&did_log(did).to_string());
+            rest = &rest[did.len()..];
+        }
+    }
+    out.push_str(rest);
+    sanitize(&out)
+}
+
+/// The DID that `text` begins with, with a query (`?src=`) if it has one; empty
+/// when there is only a prefix, such as `did:key` in a sentence.
+///
+/// An empty answer has read no further `did:`, so [`error_text`] reads no part
+/// of a text again and again.
+fn leading_did(text: &str) -> &str {
+    let id = |c: char| c.is_ascii_alphanumeric() || "._:%-=".contains(c);
+    let query = |c: char| id(c) || "?/&+~@".contains(c);
+    let end = |from: usize, part: &dyn Fn(char) -> bool| {
+        let tail = &text[from..];
+        from + tail.find(|c| !part(c)).unwrap_or(tail.len())
+    };
+    let method = end("did:".len(), &|c| c.is_ascii_alphanumeric());
+    if method == "did:".len() || !text[method..].starts_with(':') {
+        return "";
+    }
+    // From here on only `.`, `:` and `?` lead to an empty answer.
+    let mut to = end(method, &id);
+    if text[to..].starts_with('?') {
+        to = end(to, &query);
+    }
+    // Punctuation of the sentence around it.
+    let did = text[..to].trim_end_matches(['.', ':', '?']);
+    if did.len() > method + 1 { did } else { "" }
 }
 
 /// At most one queue-refusal WARN per pair in this window.
@@ -382,6 +437,71 @@ mod tests {
             gate,
             sender: s.into(),
             recipient: r.into(),
+        }
+    }
+
+    #[test]
+    fn an_error_is_one_bounded_line_with_dids_as_pseudonyms() {
+        let did = "did:web:signer.example:a%3A1";
+        let name = did_log(did).to_string();
+        for (text, shown) in [
+            ("no DID\nin it", "no DID\\nin it".to_string()),
+            ("issuer's did:key: bad", "issuer's did:key: bad".into()),
+            ("did:", "did:".into()),
+            (
+                &format!("made by {did}, not {did}."),
+                format!("made by {name}, not {name}."),
+            ),
+            (
+                &format!("{did}#key-1\u{202e}"),
+                format!("{name}#key-1\\u{{202e}}"),
+            ),
+            (
+                &format!("<https://h/{did}/x>"),
+                format!("<https://h/{name}/x>"),
+            ),
+            (&format!("{did}\nforged"), format!("{name}\\nforged")),
+        ] {
+            assert_eq!(error_text(text), shown);
+        }
+        let scid = "did:scid:vh:1:Qm1?src=https://signer.example/a";
+        assert_eq!(
+            error_text(&format!("resolve {scid}: no")),
+            format!("resolve {}: no", did_log(scid))
+        );
+        let long = error_text(&"did:x:y ".repeat(100_000));
+        assert!(long.len() < 2 * PEER_TEXT_LIMIT, "{}", long.len());
+        assert!(!long.contains("did:x:y"), "{long}");
+    }
+
+    /// A megabyte is read once, whatever it looks like. Read again at each
+    /// `did:`, the first two take many seconds here.
+    #[test]
+    fn a_long_error_is_read_once() {
+        const MB: usize = 1 << 20;
+        for (name, text) in [
+            ("no method", "did::".repeat(200_000)),
+            ("then colons", "did::".repeat(500) + &":".repeat(MB)),
+            ("method only", "did:x".to_string() + &"x".repeat(MB)),
+            ("methods only", "did:x ".repeat(200_000)),
+            ("colons for an id", "did:x:".to_string() + &":".repeat(MB)),
+            ("dots for an id", "did:x:".to_string() + &".".repeat(MB)),
+            ("queries for an id", "did:x:".to_string() + &"?".repeat(MB)),
+            ("no id", "did:x:. ".repeat(150_000)),
+            ("trimmed", "did:x:y".to_string() + &".:?".repeat(MB / 3)),
+            ("all trimmed", "did:x:y.: ".repeat(100_000)),
+        ] {
+            let start = Instant::now();
+            let shown = error_text(&text);
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(2), "{name}: {took:?}");
+            assert!(shown.len() < 2 * PEER_TEXT_LIMIT, "{name}: {}", shown.len());
+        }
+        // What only looks like a start hides no DID after it.
+        let did = "did:web:signer.example";
+        for start in ["did::", "did:x ", "did:x:. "] {
+            let shown = error_text(&format!("{start}{did}"));
+            assert_eq!(shown, format!("{start}{}", did_log(did)));
         }
     }
 

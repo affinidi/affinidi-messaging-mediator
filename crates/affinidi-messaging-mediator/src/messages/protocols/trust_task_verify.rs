@@ -58,6 +58,10 @@ pub(crate) enum Rejection {
     Stale(String),
     /// The in-band `issuer` is not the authenticated sender.
     IdentityMismatch { issuer: String, sender: String },
+    /// The signer's DID document could not be looked up now, so the proof was
+    /// not checked. Nothing is known against it, and the same document may be
+    /// accepted later. The reason is for the log.
+    SignerUnresolved(String),
     /// The spec requires a proof and the document carries none.
     ProofRequired,
     /// A proof is present and does not verify.
@@ -80,6 +84,7 @@ impl Rejection {
             Rejection::IdentityMismatch { .. } => "identityMismatch",
             Rejection::ProofRequired => "proofRequired",
             Rejection::ProofInvalid(_) => "proofInvalid",
+            Rejection::SignerUnresolved(_) => "unavailable",
             Rejection::PolicyViolation(_) => "malformedRequest",
             Rejection::Duplicate => "idConflict",
             Rejection::IdConflict => "idConflict",
@@ -91,7 +96,9 @@ impl Rejection {
     /// be consulted is retryable (503); everything else is a refusal (403).
     fn status(&self) -> StatusCode {
         match self {
-            Rejection::RecordUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Rejection::SignerUnresolved(_) | Rejection::RecordUnavailable(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             _ => StatusCode::FORBIDDEN,
         }
     }
@@ -102,6 +109,7 @@ impl Rejection {
             Rejection::IdentityMismatch { .. } => "identity_mismatch",
             Rejection::ProofRequired => "proof_required",
             Rejection::ProofInvalid(_) => "proof_invalid",
+            Rejection::SignerUnresolved(_) => "signer_unresolved",
             Rejection::PolicyViolation(_) => "policy",
             Rejection::Duplicate => "duplicate",
             Rejection::IdConflict => "id_conflict",
@@ -109,8 +117,10 @@ impl Rejection {
         }
     }
 
-    /// [`Self::detail`] for logs: DIDs shown as their hashes.
+    /// [`Self::detail`] for logs: DIDs shown as their hashes, and what an error
+    /// quotes from the document or a DID's host on one line (`error_text`).
     fn log_detail(&self) -> String {
+        use crate::log_events::error_text;
         use affinidi_messaging_mediator_common::did_identity::did_hash;
         match self {
             Rejection::IdentityMismatch { issuer, sender } => format!(
@@ -118,7 +128,8 @@ impl Rejection {
                 did_hash(issuer),
                 did_hash(sender)
             ),
-            other => other.detail(),
+            Rejection::SignerUnresolved(why) => error_text(&format!("{}: {why}", self.detail())),
+            other => error_text(&other.detail()),
         }
     }
 
@@ -130,6 +141,10 @@ impl Rejection {
             }
             Rejection::ProofRequired => "this Trust Task type requires a proof".to_string(),
             Rejection::ProofInvalid(d) => format!("Trust Task proof did not verify: {d}"),
+            Rejection::SignerUnresolved(_) => {
+                "the DID of the Trust Task's signer couldn't be resolved now; try again later"
+                    .to_string()
+            }
             Rejection::PolicyViolation(d) => format!("Trust Task violates its spec policy: {d}"),
             Rejection::Duplicate => "this Trust Task was already executed".to_string(),
             Rejection::IdConflict => {
@@ -274,10 +289,14 @@ pub(crate) async fn check(
     // 3. Proof, when present. The verifier binds the proof's verification
     //    method to the in-band issuer; the resolver binds it to a signing role.
     if doc.proof.is_some() {
-        verifier
-            .verify_raw(raw)
-            .await
-            .map_err(|e| Rejection::ProofInvalid(e.to_string()))?;
+        verifier.verify_raw(raw).await.map_err(|e| {
+            let why = e.to_string();
+            if signer_unresolved(&why) {
+                Rejection::SignerUnresolved(why)
+            } else {
+                Rejection::ProofInvalid(why)
+            }
+        })?;
     }
 
     // 4. Spec policy: presence rules. Runs after verification so a present but
@@ -438,9 +457,175 @@ pub(crate) fn proof_verifier(resolver: CachedDidResolver) -> Verifier {
         .with_options(VerifyOptions::new().with_allowed_suites(allowed_suites()))
 }
 
+/// What the errors of [`Verifier`] and [`CachedDidResolver`] put before the
+/// reason a key was not obtained, outermost first.
+const RESOLVER_ERROR: [&str; 3] = [
+    "verification method could not be obtained: ",
+    "resolver error: ",
+    "verification method unavailable: ",
+];
+/// The reasons [`CachedDidResolver`] gives: its own deadline, and an error of
+/// the DID cache client.
+const TOOK_TOO_LONG: &str = "resolving the verificationMethod's DID did not finish in time";
+const NOT_RESOLVED: &str = "resolve the verificationMethod's DID: ";
+/// How `DIDCacheError` begins when it is an answer about the DID: not found,
+/// deactivated, malformed, or a log that does not verify.
+const ABOUT_THE_DID: [&str; 4] = [
+    "DID error: ",
+    "Unsupported DID method: ",
+    "Parsing error: ",
+    "Agent name error: ",
+];
+/// The one of these that is not: a did:webvh log names witnesses, and the file
+/// with their proofs was not downloaded, so it isn't known whether the log
+/// holds.
+const WITNESS_PROOFS_NOT_FETCHED: &str = "DID error: Resolution failed: WitnessProofError: \
+     Witnesses are configured but witness proofs could not be downloaded: NetworkError: ";
+
+/// Whether `error`, from checking a proof or looking up its key, says only
+/// that the signer's DID document could not be had now, so asking again later
+/// may help.
+///
+/// The libraries hand the cache client's typed error on as text, so this reads
+/// its `Display` form, always from the start: a DID or its host may have chosen
+/// what comes later. An error of the cache client that is not known to be about
+/// the DID counts as passing. No proof is accepted on either answer.
+///
+/// For a did:scid, an older log and witness proofs that could not be downloaded
+/// arrive as errors about the DID and stay final. In network mode every error
+/// of the resolver service arrives as a transport error and counts as passing.
+pub(crate) fn signer_unresolved(error: &str) -> bool {
+    let error = RESOLVER_ERROR.iter().fold(error, |error, prefix| {
+        error.strip_prefix(prefix).unwrap_or(error)
+    });
+    if error == TOOK_TOO_LONG {
+        return true;
+    }
+    // Anything else, such as a key the document does not list or a host this
+    // mediator does not contact, was decided without asking or from the answer.
+    let Some(error) = error.strip_prefix(NOT_RESOLVED) else {
+        return false;
+    };
+    if error.starts_with(WITNESS_PROOFS_NOT_FETCHED) {
+        return true;
+    }
+    if ABOUT_THE_DID.iter().any(|form| error.starts_with(form)) {
+        return false;
+    }
+    // "DID host [<url> ]answered HTTP <status>": the last one is the status,
+    // whatever the URL holds. A 404 or 403 is an answer about the DID.
+    let answered = error
+        .strip_prefix("DID host ")
+        .and_then(|e| e.rsplit_once("answered HTTP "))
+        .and_then(|(_, status)| status.parse::<u16>().ok());
+    answered.is_none_or(|status| status >= 500 || status == 408 || status == 429)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each form of the cache client's error, as the verifier hands it on.
+    #[test]
+    fn only_a_document_that_could_not_be_had_is_unresolved() {
+        use affinidi_did_resolver_cache_sdk::errors::{DIDCacheError, NetworkFetchError};
+        let host = |status| {
+            let mut error = NetworkFetchError::new("no answer");
+            error.status = status;
+            error.url = Some("https://answered HTTP 503/did.json".into());
+            DIDCacheError::NetworkFetch(error)
+        };
+        let about = |why: &str| DIDCacheError::DIDError(format!("Resolution failed: {why}"));
+        let witness = "WitnessProofError: Witnesses are configured but witness proofs could not \
+                       be downloaded: ";
+        for (error, unresolved) in [
+            (DIDCacheError::NetworkTimeout, true),
+            (DIDCacheError::TransportError("closed".into()), true),
+            (DIDCacheError::ConfigError("none".into()), true),
+            (host(None), true),
+            (host(Some(503)), true),
+            (host(Some(408)), true),
+            (host(Some(429)), true),
+            (host(Some(404)), false),
+            (host(Some(403)), false),
+            (about("not found"), false),
+            (DIDCacheError::UnsupportedMethod("did:x".into()), false),
+            (DIDCacheError::ParsingError("bad json".into()), false),
+            (
+                about(&format!(
+                    "{witness}NetworkError: HTTP 404 (url: https://h/w.json)"
+                )),
+                true,
+            ),
+            (about(&format!("{witness}BlockedHost: 10.0.0.1")), false),
+            (about("WitnessProofError: threshold of 2 not met"), false),
+            // Text a DID or its host may choose, not at the start.
+            (about(&format!("x {WITNESS_PROOFS_NOT_FETCHED}")), false),
+            (about(TOOK_TOO_LONG), false),
+            (
+                DIDCacheError::OlderVersion {
+                    did: "did:webvh:Qm:h.example".into(),
+                    found: 3,
+                    held: 4,
+                },
+                true,
+            ),
+            (DIDCacheError::Deactivated("deactivated".into()), false),
+        ] {
+            let prefixes = RESOLVER_ERROR.concat();
+            let text = format!("{prefixes}{NOT_RESOLVED}{error}");
+            assert_eq!(signer_unresolved(&text), unresolved, "{text}");
+        }
+        for (text, unresolved) in [
+            (format!("{}{TOOK_TOO_LONG}", RESOLVER_ERROR.concat()), true),
+            ("signature verification failed".into(), false),
+            (
+                format!("malformed proof: {NOT_RESOLVED}Network timeout"),
+                false,
+            ),
+        ] {
+            assert_eq!(signer_unresolved(&text), unresolved, "{text}");
+        }
+    }
+
+    /// The whole way, with a resolver service nobody runs: the refusal is
+    /// `unavailable`, which a client may retry, and the proof is not accepted.
+    #[tokio::test]
+    async fn a_signer_that_cannot_be_looked_up_now_is_answered_unavailable() {
+        let (_, mut secret) = did_key();
+        let did = "did:web:signer.example";
+        secret.id = format!("{did}#key-1");
+        let doc = signed(
+            doc_json(ACCOUNT_UPDATE, did, Some(affinidi_time::now())),
+            &secret,
+        )
+        .await;
+        let client = DIDCacheClient::new(
+            DIDCacheConfigBuilder::default()
+                .with_network_mode("ws://127.0.0.1:9/did/v1/ws")
+                .with_network_timeout(200)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let parsed: TrustTask<Value> = serde_json::from_value(doc.clone()).unwrap();
+        let refused = check(
+            &parsed,
+            &doc,
+            policy_of(&doc),
+            did,
+            affinidi_time::now(),
+            &proof_verifier(signing_key_resolver(client)),
+        )
+        .await
+        .expect_err("not accepted");
+        assert!(
+            matches!(refused, Rejection::SignerUnresolved(_)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.code(), "unavailable");
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     /// A refused Trust Task tells the client both DIDs, but logs only their
     /// hashes.
@@ -640,6 +825,35 @@ mod tests {
         assert_eq!(doc["proof"].as_array().map(Vec::len), Some(2));
         let result = run(doc, &did).await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// What the verifier quotes from a proof is logged on one line, its DIDs as
+    /// pseudonyms, in `warn` mode too; the client is told it as it is.
+    #[tokio::test]
+    async fn a_quoted_proof_is_one_log_line_without_dids() {
+        let (did, secret) = did_key();
+        let mut doc = signed(
+            doc_json(ACCOUNT_UPDATE, &did, Some(affinidi_time::now())),
+            &secret,
+        )
+        .await;
+        doc["proof"]["verificationMethod"] =
+            Value::String("did:web:other.example\nsecond line\u{202e}#key-1".into());
+        let refused = run(doc, &did).await.expect_err("not accepted");
+        assert!(matches!(refused, Rejection::ProofInvalid(_)), "{refused:?}");
+        let told = refused.detail();
+        assert!(
+            told.contains("did:web:other.example\nsecond line"),
+            "{told}"
+        );
+        let log = refused.log_detail();
+        assert!(log.contains("\\nsecond line\\u{202e}"), "{log}");
+        assert!(!log.contains(['\n', '\u{202e}']), "{log}");
+        for did in [did.as_str(), "did:web:other.example"] {
+            assert!(!log.contains(did), "{log}");
+            let shown = crate::log_events::did_log(did).to_string();
+            assert!(log.contains(&shown), "{log}");
+        }
     }
 
     /// All or nothing: one member that fails refuses the document, even when

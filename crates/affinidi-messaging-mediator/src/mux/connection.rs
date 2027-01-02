@@ -1093,6 +1093,7 @@ pub async fn sweep(state: &SharedData, conn: &MuxConn, revalidate: bool) {
             // Unknown is neither stale nor fine: keep the member and look
             // again next sweep.
             Err(e) => {
+                let e = crate::log_events::error_text(&e);
                 debug!(did = %crate::log_events::did_log(&m.did), "mux key re-check deferred: {e}")
             }
         }

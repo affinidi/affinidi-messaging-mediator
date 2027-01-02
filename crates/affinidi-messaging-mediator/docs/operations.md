@@ -145,7 +145,7 @@ fixed buckets, so it aggregates across instances.
 | `auth_failures_total` | counter | `reason` | Refresh-token reuse or a session with no recorded refresh token; the session is ended. |
 | `acl_denials_total` | counter | `action` | Requests denied by an ACL check. |
 | `mux_login_check_failures_total` | counter | | Direct logins refused because the DID multiplexing unknown-key rule could not be applied. |
-| `trust_task_acceptance_failures_total` | counter | `reason`, `mode` (`warn`, `enforce`) | Trust Tasks failing the acceptance checks (stale, identity mismatch, proof, policy, duplicate). |
+| `trust_task_acceptance_failures_total` | counter | `reason`, `mode` (`warn`, `enforce`) | Trust Tasks failing the acceptance checks (stale, identity mismatch, proof, signer not resolved, policy, duplicate). |
 
 ### Messages and queues
 
