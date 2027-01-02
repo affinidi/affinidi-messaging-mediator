@@ -64,12 +64,15 @@ pub(super) async fn consume_mux_connections(
 /// `epochMismatch` carries the epoch in force as its first argument, which a
 /// `trust-task-error` turns into `details.currentEpoch`
 /// ([`trust_task_error`](crate::messages::protocols::trust_task_error)); the comment says it too, for older clients.
+///
+/// Its log line shows the DIDs in the message as pseudonyms.
 pub(super) fn task_refusal(session: &Session, e: crate::mux::tasks::TaskError) -> MediatorError {
+    let log = crate::log_events::error_text(&e.message);
     let args = e
         .current_epoch
         .map(|c| vec![c.to_string()])
         .unwrap_or_default();
-    tt_problem_with_args(
+    let refusal = tt_problem_with_args(
         session,
         &e.code,
         e.message,
@@ -79,7 +82,13 @@ pub(super) fn task_refusal(session: &Session, e: crate::mux::tasks::TaskError) -
         } else {
             StatusCode::BAD_REQUEST
         },
-    )
+    );
+    match refusal {
+        MediatorError::MediatorError(code, session, msg_id, report, http, _) => {
+            MediatorError::MediatorError(code, session, msg_id, report, http, log)
+        }
+        other => other,
+    }
 }
 
 /// Serve a connection-independent `messaging/mux/*` task (design §4).
@@ -550,5 +559,37 @@ pub(super) async fn admin_list_cursor_key(state: &SharedData) -> Vec<u8> {
         .as_ref()
         .to_vec(),
         None => PROCESS_KEY.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The client is told the DID a refused statement names; the log shows its
+    /// pseudonym.
+    #[test]
+    fn a_refused_statement_is_logged_without_its_did() {
+        let did = "did:web:member.example";
+        let refusal = task_refusal(
+            &Session {
+                session_id: "s".into(),
+                ..Default::default()
+            },
+            crate::mux::tasks::TaskError {
+                code: "messaging/mux:statementProofInvalid".into(),
+                message: format!("proof does not verify: made by {did}"),
+                retryable: false,
+                current_epoch: None,
+            },
+        );
+        let MediatorError::MediatorError(_, _, _, report, _, _) = &refusal else {
+            panic!("a refusal is a problem report: {refusal:?}");
+        };
+        assert!(report.comment.contains(did), "{}", report.comment);
+        let log = refusal.log_text();
+        let name = crate::log_events::did_log(did).to_string();
+        assert!(log.contains(&format!("made by {name}")), "{log}");
+        assert!(!log.contains(did), "{log}");
     }
 }
