@@ -22,10 +22,9 @@ use crate::common::config::vta_cache::MediatorSecretCache;
 use crate::common::vta_routes::VtaRoutes;
 use affinidi_messaging_mediator_common::VtaCacheRead;
 use tracing::{debug, error, info, warn};
-use vta_sdk::did_secrets::DidSecretsBundle;
 use vta_sdk::error::VtaError;
 use vta_sdk::integration::{
-    self, SecretCache, SecretSource, StartupResult, VtaIntegrationError, VtaServiceConfig,
+    self, KeptSecrets, SecretCache, StartupResult, VtaIntegrationError, VtaServiceConfig,
 };
 
 /// Outcome of a circular-dependency probe.
@@ -129,23 +128,18 @@ pub(crate) async fn bootstrap_vta(
                     "VTA self-mediated on one transport. Fetching without it: the VTA \
                      is reached through another mediator as well."
                 ),
-                Ok(Some(bundle)) => {
+                Ok(Some(kept)) => {
                     info!(
                         mediator_did = %mediator_did,
                         vta_did = %vta_did,
-                        secrets = bundle.secrets.len(),
+                        secrets = kept.bundle.secrets.len(),
                         "VTA self-mediated: routing via this mediator. \
                          Skipping initial VTA contact and booting from cache. \
                          The periodic refresh task will reach the VTA once the \
                          listener is up (through this mediator's own store when the \
                          VTA is a local account here, over TSP or DIDComm)."
                     );
-                    return Ok(StartupResult {
-                        did: bundle.did.clone(),
-                        bundle,
-                        source: SecretSource::Cache,
-                        client: None,
-                    });
+                    return Ok(StartupResult::from_cache(kept));
                 }
                 Ok(None) => {
                     warn!(
@@ -208,6 +202,11 @@ pub(crate) async fn settle(
     let Err(error) = &fetched else {
         return fetched;
     };
+    // The VTA answered that the context has another DID: a wrong setting, which
+    // an expired entry must not hide.
+    if matches!(error, VtaIntegrationError::OtherDid { .. }) {
+        return fetched;
+    }
     // An answer that came through another mediator is the VTA's own: a
     // refusal there may mean that this mediator lost its access, and an
     // expired entry must not get around it.
@@ -220,25 +219,20 @@ pub(crate) async fn settle(
     // can work in this topology, so an expired entry whose HMAC
     // verifies is better than not starting at all (#438).
     match expired_bundle(cache).await {
-        Some((bundle, age_secs, ttl_secs)) => {
+        Some((kept, age_secs, ttl_secs)) => {
             error!(
                 mediator_did = %mediator_did,
                 vta_did = %vta_did,
                 age_secs,
                 ttl_secs,
-                secrets = bundle.secrets.len(),
+                secrets = kept.bundle.secrets.len(),
                 "VTA self-mediated and unreachable for a fresh bundle: BOOTING FROM AN \
                  EXPIRED CACHE. The operating keys are the ones last fetched from the \
                  VTA; any rotation since then is not applied. Set `[secrets] cache_ttl \
                  = \"0\"` to stop the entry expiring, and re-run the sealed handoff \
                  (mediator-setup --force-reprovision) to refresh it."
             );
-            Ok(StartupResult {
-                did: bundle.did.clone(),
-                bundle,
-                source: SecretSource::Cache,
-                client: None,
-            })
+            Ok(StartupResult::from_cache(kept))
         }
         None => fetched,
     }
@@ -266,7 +260,7 @@ fn went_unanswered(error: &VtaIntegrationError) -> bool {
 
 /// The cache's expired entry, with its age and the TTL it was written with,
 /// when it verifies and still reads as a bundle.
-async fn expired_bundle(cache: &MediatorSecretCache) -> Option<(DidSecretsBundle, u64, u64)> {
+async fn expired_bundle(cache: &MediatorSecretCache) -> Option<(KeptSecrets, u64, u64)> {
     let VtaCacheRead::Expired(cached) = cache.read().await else {
         return None;
     };
@@ -276,8 +270,8 @@ async fn expired_bundle(cache: &MediatorSecretCache) -> Option<(DidSecretsBundle
         .unwrap_or(0);
     let age = cached.age_secs(now);
     let ttl = cached.ttl_secs;
-    match serde_json::from_value::<DidSecretsBundle>(cached.bundle) {
-        Ok(bundle) => Some((bundle, age, ttl)),
+    match serde_json::from_value::<KeptSecrets>(cached.bundle) {
+        Ok(kept) => Some((kept, age, ttl)),
         Err(e) => {
             warn!("Could not deserialise the expired VTA bundle: {e}");
             None

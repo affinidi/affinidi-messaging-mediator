@@ -620,11 +620,25 @@ impl<M: Mailbox> Loopback<'_, M> {
             if !fresh {
                 return Pick::NotOurs;
             }
+            // A message whose envelope names another sender is not opened, so
+            // that sender's DID is not looked up.
+            let Ok(envelope) =
+                crate::didcomm_compat::MetaEnvelope::new(&body, self.did_resolver).await
+            else {
+                return Pick::NotOurs;
+            };
+            if envelope
+                .from_did
+                .as_deref()
+                .is_some_and(|did| did != vta_did)
+            {
+                return Pick::NotOurs;
+            }
             // The VTA is trusted: a key of its own that the cached document
             // lacks is re-resolved. No other sender's DID is.
             let Ok((msg, meta)) = crate::did_refresh::with_refresh(
                 vta_did,
-                crate::didcomm_compat::unpack(&body, self.did_resolver, secrets),
+                envelope.unpack(self.did_resolver, secrets),
             )
             .await
             else {
@@ -852,6 +866,12 @@ impl<M: Mailbox> Loopback<'_, M> {
         Fut: std::future::Future<Output = Pick>,
     {
         let deadline = tokio::time::Instant::now() + self.timeout;
+        let too_late = || {
+            failed(format!(
+                "no reply from the VTA within {}s",
+                self.timeout.as_secs()
+            ))
+        };
         let ReplyWindow {
             since_ms,
             already_queued,
@@ -868,7 +888,10 @@ impl<M: Mailbox> Loopback<'_, M> {
                     continue;
                 }
                 let fresh = !already_queued.contains(&id);
-                match answers(body, fresh).await {
+                let pick = tokio::time::timeout_at(deadline, answers(body, fresh))
+                    .await
+                    .map_err(|_| too_late())?;
+                match pick {
                     Pick::Reply(reply) => {
                         self.mailbox
                             .remove(client_did, &id)
@@ -892,10 +915,7 @@ impl<M: Mailbox> Loopback<'_, M> {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(failed(format!(
-                    "no reply from the VTA within {}s",
-                    self.timeout.as_secs()
-                )));
+                return Err(too_late());
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
@@ -1589,6 +1609,140 @@ mod tests {
         .await;
         assert!(matches!(run.result, Err(LoopbackError::Failed(_))));
         assert_eq!(run.left.len(), 2, "neither message was taken");
+    }
+
+    /// A message from somebody else that arrives before the VTA's reply is not
+    /// opened: its sender's DID is not looked up, and the reply is still taken.
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn another_senders_did_is_not_looked_up() {
+        use affinidi_did_resolver_cache_sdk::network_resolvers::HostPolicy;
+        use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // The host of the sender's did:web: takes connections, never answers.
+        let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let skid = format!(
+            "did:web:127.0.0.1%3A{}#key-1",
+            host.local_addr().unwrap().port()
+        );
+        let look_ups = Arc::new(AtomicUsize::new(0));
+        let counted = look_ups.clone();
+        let host = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = host.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+
+        let resolver = DIDCacheClient::new(
+            DIDCacheConfigBuilder::default()
+                .with_host_policy(HostPolicy::AllowPrivate)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let (client, vta) = (party(), party());
+        let client_kid = resolver
+            .resolve(&client.did)
+            .await
+            .unwrap()
+            .doc
+            .key_agreement[0]
+            .get_id()
+            .to_string();
+        let header = json!({
+            "typ": "application/didcomm-encrypted+json",
+            "alg": "ECDH-1PU+A256KW",
+            "enc": "A256CBC-HS512",
+            "skid": skid,
+            "apu": BASE64_URL_SAFE_NO_PAD.encode(&skid),
+            "apv": "",
+            "epk": {"kty": "OKP", "crv": "X25519", "x": BASE64_URL_SAFE_NO_PAD.encode([9u8; 32])},
+        });
+        let frame = json!({
+            "protected": BASE64_URL_SAFE_NO_PAD.encode(header.to_string()),
+            "recipients": [{"header": {"kid": client_kid}, "encrypted_key": "AA"}],
+            "iv": "AA",
+            "ciphertext": "AA",
+            "tag": "AA",
+        })
+        .to_string();
+
+        let mailbox = Arc::new(MemMailbox {
+            store: Arc::new(crate::store::MemoryStore::new()),
+            accounts: [client.did.clone(), vta.did.clone()].into(),
+        });
+        // Once the request is out: the other sender's message, then the VTA.
+        let mock = tokio::spawn({
+            let (mailbox, client_did) = (mailbox.clone(), client.did.clone());
+            let vta = Party {
+                did: vta.did.clone(),
+                seed: vta.seed.clone(),
+            };
+            async move {
+                while mailbox.arrivals(&vta.did, 0).await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                mailbox
+                    .deliver(&client_did, "did:example:other", &frame)
+                    .await
+                    .unwrap();
+                mock_vta(mailbox, vta, party(), client_did, Answer::Faithfully).await;
+            }
+        });
+        let result = Loopback {
+            mailbox: mailbox.as_ref(),
+            did_resolver: &resolver,
+            mediator_did: MEDIATOR_DID,
+            timeout: Duration::from_secs(20),
+        }
+        .fetch_over(
+            &credential(&client, &vta),
+            "mediator",
+            &[LoopbackTransport::DidComm],
+        )
+        .await;
+        mock.abort();
+        host.abort();
+
+        assert!(result.is_ok(), "the VTA's reply is taken");
+        assert_eq!(look_ups.load(Ordering::SeqCst), 0, "no look-up was made");
+        let left = mailbox.arrivals(&client.did, 0).await.unwrap();
+        assert_eq!(left.len(), 1, "the other sender's message is left alone");
+    }
+
+    /// Reading one message counts against the time the loopback has.
+    #[tokio::test]
+    async fn a_message_that_takes_too_long_does_not_outlast_the_timeout() {
+        let client = party();
+        let mailbox = MemMailbox {
+            store: Arc::new(crate::store::MemoryStore::new()),
+            accounts: HashSet::new(),
+        };
+        mailbox
+            .deliver(&client.did, "did:example:other", "a message")
+            .await
+            .unwrap();
+        let resolver = resolver().await;
+        let loopback = Loopback {
+            mailbox: &mailbox,
+            did_resolver: &resolver,
+            mediator_did: MEDIATOR_DID,
+            timeout: Duration::from_millis(200),
+        };
+        let window = ReplyWindow {
+            since_ms: 0,
+            already_queued: HashSet::new(),
+        };
+        let waited = tokio::time::timeout(
+            Duration::from_secs(10),
+            loopback.await_reply(&client.did, window, |_, _| std::future::pending()),
+        )
+        .await
+        .expect("the loopback gives up by itself");
+        assert!(matches!(waited, Err(LoopbackError::Failed(_))));
     }
 
     /// A `contexts/secrets` reply changed after the VTA signed it,

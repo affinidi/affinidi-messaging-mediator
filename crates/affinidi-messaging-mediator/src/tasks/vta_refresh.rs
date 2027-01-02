@@ -307,64 +307,82 @@ impl VtaRefresher {
             metrics::histogram!(names::VTA_REFRESH_DURATION_SECONDS)
                 .record(started.elapsed().as_secs_f64());
 
-            match outcome {
-                Ok((result, fallback)) => match result.source {
-                    SecretSource::Vta => {
-                        metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "vta").increment(1);
-                        if let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
-                            metrics::gauge!(names::VTA_LAST_SUCCESS_TIMESTAMP_SECONDS)
-                                .set(since_epoch.as_secs_f64());
-                        }
-                        let via = result
-                            .client
-                            .as_ref()
-                            .map_or("http", |c| via_label(c.trust_task_transport()));
-                        fresh |= self.install(&result.bundle, via, state.as_ref()).await;
+            fresh |= self.finish_ordinary(outcome, state.as_ref()).await;
+        }
+    }
+
+    /// Record an ordinary refresh's outcome: install fresh keys, or say why
+    /// there are none and keep running on those already installed. That covers
+    /// every error, a context with another DID ([`VtaIntegrationError::OtherDid`])
+    /// included. Returns whether fresh keys were installed.
+    ///
+    /// [`VtaIntegrationError::OtherDid`]: integration::VtaIntegrationError::OtherDid
+    async fn finish_ordinary(
+        &self,
+        outcome: Result<
+            (integration::StartupResult, Option<FallbackReason>),
+            integration::VtaIntegrationError,
+        >,
+        state: Option<&crate::SharedData>,
+    ) -> bool {
+        match outcome {
+            Ok((result, fallback)) => match result.source {
+                SecretSource::Vta => {
+                    metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "vta").increment(1);
+                    if let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                        metrics::gauge!(names::VTA_LAST_SUCCESS_TIMESTAMP_SECONDS)
+                            .set(since_epoch.as_secs_f64());
                     }
-                    SecretSource::Cache => {
-                        // Refresh fell back to cache. The cache write didn't
-                        // re-fetch fresh material; runtime secrets are
-                        // unchanged either way. But *why* it fell back
-                        // decides the severity: an authorization denial is
-                        // an operator problem that won't self-heal, whereas
-                        // transient unreachability clears on the next tick.
-                        match fallback {
-                            Some(FallbackReason::AuthDenied) => {
-                                metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "forbidden")
-                                    .increment(1);
-                                // Not "unreachable" — the VTA answered and
-                                // *rejected* us. A fresh re-auth happens every
-                                // cycle, so this is a standing authorization
-                                // problem (e.g. an expired ACL entry for the
-                                // mediator's operating DID), not a stale token.
-                                warn!(
-                                    event = "vta.refresh",
-                                    outcome = "failed",
-                                    context = %self.service_config.context.id,
-                                    "VTA refused the mediator's credential (401/403); \
-                                     running on cached secrets. Runtime keys are unchanged, \
-                                     but this will keep failing until the mediator's \
-                                     authorization is restored on the VTA (check the ACL / \
-                                     access policy for its operating DID)."
-                                );
-                            }
-                            _ => {
-                                metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "cache")
-                                    .increment(1);
-                                // Unreachable / timeout — log at debug; operators
-                                // only care if it persists, in which case the
-                                // boot-time degraded-mode warning suffices.
-                                debug!("VTA refresh: VTA unreachable, runtime secrets unchanged");
-                            }
-                        }
-                    }
-                },
-                Err(err) => {
-                    metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
-                    log_refresh_failed(&self.service_config.context.id, &err);
+                    let via = result
+                        .client
+                        .as_ref()
+                        .map_or("http", |c| via_label(c.trust_task_transport()));
+                    return self.install(&result.bundle, via, state).await;
                 }
+                SecretSource::Cache => {
+                    // Refresh fell back to cache. The cache write didn't
+                    // re-fetch fresh material; runtime secrets are
+                    // unchanged either way. But *why* it fell back
+                    // decides the severity: an authorization denial is
+                    // an operator problem that won't self-heal, whereas
+                    // transient unreachability clears on the next tick.
+                    match fallback {
+                        Some(FallbackReason::AuthDenied) => {
+                            metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "forbidden")
+                                .increment(1);
+                            // Not "unreachable" — the VTA answered and
+                            // *rejected* us. A fresh re-auth happens every
+                            // cycle, so this is a standing authorization
+                            // problem (e.g. an expired ACL entry for the
+                            // mediator's operating DID), not a stale token.
+                            warn!(
+                                event = "vta.refresh",
+                                outcome = "failed",
+                                context = %self.service_config.context.id,
+                                "VTA refused the mediator's credential (401/403); \
+                                 running on cached secrets. Runtime keys are unchanged, \
+                                 but this will keep failing until the mediator's \
+                                 authorization is restored on the VTA (check the ACL / \
+                                 access policy for its operating DID)."
+                            );
+                        }
+                        _ => {
+                            metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "cache")
+                                .increment(1);
+                            // Unreachable / timeout — log at debug; operators
+                            // only care if it persists, in which case the
+                            // boot-time degraded-mode warning suffices.
+                            debug!("VTA refresh: VTA unreachable, runtime secrets unchanged");
+                        }
+                    }
+                }
+            },
+            Err(err) => {
+                metrics::counter!(names::VTA_REFRESH_TOTAL, "result" => "error").increment(1);
+                log_refresh_failed(&self.service_config.context.id, &err);
             }
         }
+        false
     }
 
     /// Install a freshly fetched bundle's secrets into the runtime resolver,
@@ -459,7 +477,7 @@ impl VtaRefresher {
                 }
                 // Cache only a bundle that passed the check and was installed.
                 let installed = self.install(&bundle, via, Some(state)).await;
-                if installed && let Err(err) = cache.store(&bundle).await {
+                if installed && let Err(err) = cache.store(&bundle.into()).await {
                     warn!("VTA refresh (loopback): could not write the cache: {err}");
                 }
                 installed
@@ -700,6 +718,76 @@ mod tests {
         for field in [r#"event="vta.refresh""#, r#"outcome="failed""#, "timeout"] {
             assert!(failed.contains(field), "{field} in {failed}");
         }
+    }
+
+    /// A VTA context that has another DID by now: the refresh warns, and the
+    /// mediator keeps its keys and its cache.
+    #[test]
+    fn a_context_with_another_did_leaves_the_keys_in_use() {
+        use affinidi_messaging_mediator_common::{AdminCredential, secrets::backends::MemoryStore};
+        use vta_sdk::integration::{KeyRelease, VtaIntegrationError};
+
+        const KEY: &str = "did:example:mediator#key-0";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (refresher, cached) = runtime.block_on(async {
+            let secrets = MediatorSecrets::new(Arc::new(MemoryStore::new("memory")));
+            secrets
+                .store_admin_credential(&AdminCredential {
+                    did: "did:key:z6MkAdmin".into(),
+                    private_key_multibase: "z3u2Admin".into(),
+                    vta_did: Some("did:example:vta".into()),
+                    vta_url: None,
+                    context: "mediator".into(),
+                })
+                .await
+                .unwrap();
+            let cached = serde_json::json!({"did": "did:example:mediator", "secrets": []});
+            secrets
+                .store_vta_cached_bundle(cached.clone(), 3_600)
+                .await
+                .unwrap();
+            let (resolver, _task) = ThreadedSecretsResolver::new(None).await;
+            resolver
+                .insert(Secret::generate_ed25519(Some(KEY), None))
+                .await;
+            let (did, private_key_multibase, _) = vta_sdk::did_key::generate_did_key().unwrap();
+            let config = VtaServiceConfig::new(
+                vta_sdk::credentials::CredentialBundle {
+                    did,
+                    private_key_multibase,
+                    vta_did: "did:example:vta".into(),
+                    vta_url: None,
+                },
+                "mediator",
+                KeyRelease::UnsealedForSelfServedDid,
+            );
+            let refresher = VtaRefresher::new(config, secrets, 3_600, Arc::new(resolver))
+                .with_mediator_did("did:example:mediator".into());
+            (refresher, cached)
+        });
+
+        let logs = captured(|| {
+            let fresh = runtime.block_on(refresher.finish_ordinary(
+                Err(VtaIntegrationError::OtherDid {
+                    context: "mediator".into(),
+                    context_did: "did:example:other".into(),
+                    expected_did: "did:example:mediator".into(),
+                }),
+                None,
+            ));
+            assert!(!fresh, "no fresh keys were installed");
+        });
+        assert!(logs.contains(" WARN "), "{logs}");
+        assert!(logs.contains("did:example:other"), "{logs}");
+
+        runtime.block_on(async {
+            assert!(refresher.secrets_resolver.get_secret(KEY).await.is_some());
+            let entry = refresher.secrets.load_vta_cached_bundle().await.unwrap();
+            assert_eq!(entry.unwrap().bundle, cached);
+        });
     }
 
     #[test]

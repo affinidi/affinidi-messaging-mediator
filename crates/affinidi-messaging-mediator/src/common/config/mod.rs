@@ -970,6 +970,11 @@ impl ValidatedConfig {
             // `VtaServiceConfig::new` because we want to express
             // each transport default in a comment, not hide them
             // behind the convenience constructor.
+            let configured_did = if raw.mediator_did.trim().is_empty() {
+                None
+            } else {
+                Some(read_did_config(&raw.mediator_did, &aws_config, "mediator_did").await?)
+            };
             let service_config = VtaServiceConfig {
                 auth: integration::VtaAuthConfig {
                     credential,
@@ -993,6 +998,13 @@ impl ValidatedConfig {
                     // build, which is a bigger change than this
                     // wire-up warrants.
                     did_resolver: None,
+                    // The mediator can serve its own DID document, which then
+                    // does not resolve before it runs; the keys are checked
+                    // against it in `key_binding`.
+                    key_release: integration::KeyRelease::UnsealedForSelfServedDid,
+                    // `mediator_did`, when it is set: a context with another
+                    // DID is refused before its keys reach the cache.
+                    expected_did: configured_did.clone(),
                 },
             };
 
@@ -1010,11 +1022,6 @@ impl ValidatedConfig {
                 vta_url = %service_config.auth.url_override.as_deref().unwrap_or("(from DID doc)"),
                 "Starting VTA integration — attempting live fetch with cache fallback"
             );
-            let configured_did = if raw.mediator_did.trim().is_empty() {
-                None
-            } else {
-                Some(read_did_config(&raw.mediator_did, &aws_config, "mediator_did").await?)
-            };
             let result =
                 vta_bootstrap::bootstrap_vta(&service_config, &cache, configured_did.as_deref())
                     .await
