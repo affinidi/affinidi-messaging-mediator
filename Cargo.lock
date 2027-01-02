@@ -678,9 +678,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.63.0"
+version = "0.63.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8518c33b6a1527dfd2f63e7c0881981928d6f0858ac2c19f8060aaddfbff7885"
+checksum = "4c26a22a6c7b7a5a39f8a669c0199042aec66ac166eb4c8f2cbfe5dcd4023b5d"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -981,9 +981,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83d99801630cba7f8207c9bff1580a3b52a968f7b7d346862929886af486bf48"
+checksum = "505f451101b8a4f7b9202ea7dacb2eb6dd833ec28ccda3c8fe12a8e8ae1a18bb"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
