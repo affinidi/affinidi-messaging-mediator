@@ -86,6 +86,7 @@ mod tsp_mux_sdk;
 mod tsp_mux_two_instances;
 mod tsp_pickup_socket;
 mod tsp_relay_peer_trust;
+mod tsp_second_key;
 mod tsp_send_to;
 mod tsp_session_binding;
 mod tsp_transport_adapter;

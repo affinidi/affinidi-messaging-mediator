@@ -48,8 +48,9 @@ use affinidi_messaging_sdk::messages::{
     AuthorizationResponse,
     problem_report::{ProblemReportScope, ProblemReportSorter},
 };
-use affinidi_tsp::DidVidResolver;
 use affinidi_tsp::crypto::signing;
+use affinidi_tsp::vid::ResolvedVid;
+use affinidi_tsp::{DidVidResolver, VidResolver};
 use axum::{Json, extract::State};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use http::StatusCode;
@@ -236,6 +237,27 @@ impl FormRefusal {
     }
 }
 
+/// The key that made `signature`, of those the document of `resolved` lists: a
+/// VID that is replacing its key lists two. The first listed key is tried
+/// first, and each of the others once; a document lists at most 64
+/// (`affinidi_did_common::key_limits`).
+fn signed_by(
+    resolver: &DidVidResolver,
+    resolved: &ResolvedVid,
+    signed: &[u8],
+    signature: &[u8; 64],
+) -> Option<[u8; 32]> {
+    let verifies = |key: &[u8; 32]| signing::verify(signed, signature, key).is_ok();
+    if verifies(&resolved.signing_key) {
+        return Some(resolved.signing_key);
+    }
+    resolver
+        .ed25519_keys(&resolved.id)
+        .into_iter()
+        .filter(|key| *key != resolved.signing_key)
+        .find(verifies)
+}
+
 /// Authentication step 2/2 for a TSP client: verify the signed challenge and
 /// mint the access + refresh JWT pair.
 pub async fn tsp_authentication_response(
@@ -342,7 +364,7 @@ pub async fn tsp_authentication_response(
             )
         })?;
 
-        // Resolve the VID → its Ed25519 signing key from the DID document.
+        // Resolve the VID → its Ed25519 signing keys from the DID document.
         let resolver = DidVidResolver::new(state.did_resolver.clone());
         let resolved = resolver.resolve_did(&body.vid).await.map_err(|e| {
             MediatorError::problem(
@@ -361,7 +383,7 @@ pub async fn tsp_authentication_response(
         // Verify the signature over what this form signs: the statement
         // rebuilt from the issued challenge, this session and the request's
         // fields, or (older form, operator opt-in) the challenge alone. This
-        // proves the client controls the VID's signing key.
+        // proves the client controls a signing key of the VID.
         let signed = match form {
             Form::Statement {
                 to,
@@ -377,19 +399,20 @@ pub async fn tsp_authentication_response(
             ),
             Form::Unbound => session.challenge.as_bytes().to_vec(),
         };
-        signing::verify(&signed, &signature, &resolved.signing_key).map_err(|_| {
-            MediatorError::problem(
-                error_codes::MESSAGE_UNPACK_FAILED,
-                &body.session_id,
-                None,
-                ProblemReportSorter::Error,
-                ProblemReportScope::Protocol,
-                "authentication.tsp.signature.invalid",
-                "TSP challenge signature verification failed",
-                vec![],
-                StatusCode::UNAUTHORIZED,
-            )
-        })?;
+        let signing_key =
+            signed_by(&resolver, &resolved, &signed, &signature).ok_or_else(|| {
+                MediatorError::problem(
+                    error_codes::MESSAGE_UNPACK_FAILED,
+                    &body.session_id,
+                    None,
+                    ProblemReportSorter::Error,
+                    ProblemReportScope::Protocol,
+                    "authentication.tsp.signature.invalid",
+                    "TSP challenge signature verification failed",
+                    vec![],
+                    StatusCode::UNAUTHORIZED,
+                )
+            })?;
 
         if form == Form::Unbound {
             warn!(
@@ -400,7 +423,7 @@ pub async fn tsp_authentication_response(
             );
         }
 
-        // The mux unknown-key rule on the VID's signing key, compared with
+        // The mux unknown-key rule on the key that signed, compared with
         // the keys that signed the member's grants, before any token is
         // issued: a login that cannot be checked fails (fail closed).
         let mux_suspended = if state.config.limits.mux.enabled && state.database.supports_mux() {
@@ -408,7 +431,7 @@ pub async fn tsp_authentication_response(
                 crate::mux::notice::unknown_key_check(
                     &state,
                     &session.did_hash,
-                    crate::mux::notice::DirectKey::Signing(resolved.signing_key.to_vec()),
+                    crate::mux::notice::DirectKey::Signing(signing_key.to_vec()),
                 )
                 .await
                 .map_err(super::helpers::mux_check_failed)?,
