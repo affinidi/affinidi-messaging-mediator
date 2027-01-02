@@ -178,10 +178,11 @@ mod tsp_paths {
     use affinidi_messaging_mediator_common::store::MediatorStore;
     use affinidi_tsp::message::direct::{
         self, DecryptionKey, EncryptionKey, OpenedWith, PackedMessage, SigningKey, UnpackedMessage,
+        VerifyingKey,
     };
     use affinidi_tsp::message::routed;
     use affinidi_tsp::vid::VidKeys;
-    use affinidi_tsp::{DidVidResolver, MessageType, TspError};
+    use affinidi_tsp::{DidVidResolver, MessageType, TspError, VidResolver};
 
     /// Why the mediator could not open or seal a TSP message.
     #[derive(Debug)]
@@ -351,9 +352,24 @@ mod tsp_paths {
                     .resolve_did(sender_did)
                     .await
                     .map_err(TspPathError::Resolve)?;
-                return direct::unpack(raw, &self.decryption_key, &sender.signing_key)
-                    .map(|m| (m, OpenedWith::X25519 { index: 0 }))
-                    .map_err(TspPathError::Crypto);
+                // While the sender replaces its key, its document lists more
+                // than `signing_key`, the first.
+                let listed = resolver.ed25519_keys(sender_did);
+                let mut keys = vec![VerifyingKey::Ed25519(&sender.signing_key)];
+                keys.extend(
+                    listed
+                        .iter()
+                        .filter(|key| **key != sender.signing_key)
+                        .map(VerifyingKey::Ed25519),
+                );
+                return direct::unpack_signed_by_any(
+                    raw,
+                    &[DecryptionKey::X25519(&self.decryption_key)],
+                    &keys,
+                    false,
+                )
+                .map(|(m, _)| (m, OpenedWith::X25519 { index: 0 }))
+                .map_err(TspPathError::Crypto);
             }
             let sender = resolver
                 .vid_keys(sender_did)
@@ -369,19 +385,17 @@ mod tsp_paths {
             sender: &VidKeys,
         ) -> Result<(UnpackedMessage, OpenedWith), TspPathError> {
             let scheme = direct::signature_scheme(raw).map_err(TspPathError::Crypto)?;
-            let verifying_key = sender.verifying_key(scheme).ok_or_else(|| {
-                TspPathError::NoKeyForScheme(TspError::DidResolution(format!(
-                    "{} publishes no {scheme:?} key under authentication",
-                    sender.id
-                )))
-            })?;
-            direct::unpack_trying(
-                raw,
-                &self.decryption_keys(),
-                verifying_key,
-                self.require_pq(),
-            )
-            .map_err(TspPathError::Crypto)
+            let keys = sender.verifying_keys(scheme);
+            if keys.is_empty() {
+                return Err(TspPathError::NoKeyForScheme(TspError::DidResolution(
+                    format!(
+                        "{} publishes no {scheme:?} key under authentication",
+                        sender.id
+                    ),
+                )));
+            }
+            direct::unpack_signed_by_any(raw, &self.decryption_keys(), &keys, self.require_pq())
+                .map_err(TspPathError::Crypto)
         }
 
         /// Seal `payload` from the mediator to `recipient_did`.
@@ -870,6 +884,65 @@ mod pq_tests {
             .expect("an account's rotated key opens first time");
         assert_eq!(msg.payload, b"hi");
         assert_eq!(web.calls(), calls + 1, "one forced re-resolution");
+    }
+
+    /// While a sender replaces its signing key, its document lists the old key
+    /// first and the new one after it. What either signs is opened, without
+    /// another look-up, and the old one's no longer once it is not listed.
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn a_message_signed_with_the_second_listed_key_opens() {
+        use crate::did_refresh::tests::SwappableWeb;
+
+        for (pq, posture, peer) in [
+            (false, None, "did:web:client.second-key.example"),
+            (true, Some("hybrid"), "did:web:client.second-pq-key.example"),
+        ] {
+            let m = Party::new("did:web:mediator.second-key.example", 10, pq);
+            let (old, new) = (Party::new(peer, 40, pq), Party::new(peer, 60, pq));
+            let mut both = serde_json::to_value(old.doc(posture)).unwrap();
+            for (frag, key) in [("ed2", Some(&new.ed)), ("mldsa2", new.ml_dsa.as_ref())] {
+                let Some(key) = key else { continue };
+                let id = format!("{peer}#{frag}");
+                both["verificationMethod"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "id": id, "type": "Multikey", "controller": peer,
+                        "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
+                    }));
+                both["authentication"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(id.into());
+            }
+            let from = |party: &Party| {
+                party
+                    .identity(posture)
+                    .seal_to(&m.keys(posture), b"hi", MessageType::Direct, false)
+                    .unwrap()
+                    .bytes
+            };
+            let mediator = m.identity(posture);
+            let web = SwappableWeb::default();
+            web.set(both);
+            let client = web.client().await;
+            for party in [&old, &new] {
+                let (msg, _) = mediator
+                    .open(&client, &from(party), peer)
+                    .await
+                    .expect("a listed key");
+                assert_eq!(msg.payload, b"hi");
+            }
+            assert_eq!(web.calls(), 1, "no further look-up");
+
+            web.set(serde_json::to_value(new.doc(posture)).unwrap());
+            let client = web.client().await;
+            let opened = mediator.open(&client, &from(&new), peer).await;
+            assert!(opened.is_ok());
+            let refused = mediator.open(&client, &from(&old), peer).await;
+            assert!(refused.is_err(), "retired");
+        }
     }
 
     /// A sender that has just gone hybrid signs with the ML-DSA-65 key its
