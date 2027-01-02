@@ -50,9 +50,9 @@ use affinidi_messaging_sdk::messages::{
     AuthorizationResponse,
     problem_report::{ProblemReportScope, ProblemReportSorter},
 };
-use affinidi_tsp::DidVidResolver;
 use affinidi_tsp::crypto::signing;
 use affinidi_tsp::vid::ResolvedVid;
+use affinidi_tsp::{DidVidResolver, VidResolver};
 use axum::{Json, extract::State};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use http::StatusCode;
@@ -239,11 +239,13 @@ impl FormRefusal {
     }
 }
 
-/// Resolve `vid`'s Ed25519 signing key from its DID document and verify
-/// `signature` over `signed` with it. `None` refuses the login; why is logged
-/// here (DID pseudonymised), never returned to the unauthenticated caller.
+/// Resolve `vid`'s Ed25519 signing keys from its DID document and verify
+/// `signature` over `signed` with them. The `signing_key` of the answer is the
+/// one that signed: a VID that is replacing its key lists two. `None` refuses
+/// the login; why is logged here (DID pseudonymised), never returned to the
+/// unauthenticated caller.
 ///
-/// A signature that does not verify under the cached key may be a key
+/// A signature that does not verify under a cached key may be a key
 /// rotation the cache has not seen: the VID is re-resolved once (bounded, see
 /// `crate::did_refresh`) and, if its document changed, the signature checked
 /// again. Only when the VID itself has an account here, and names the same
@@ -259,7 +261,8 @@ async fn resolve_and_verify(
     signed: &[u8],
     signature: &[u8; 64],
 ) -> Option<ResolvedVid> {
-    let resolved = DidVidResolver::new(did_resolver.clone())
+    let resolver = DidVidResolver::new(did_resolver.clone());
+    let resolved = resolver
         .resolve_did(vid)
         .await
         .map_err(|e| {
@@ -270,7 +273,7 @@ async fn resolve_and_verify(
             );
         })
         .ok()?;
-    if signing::verify(signed, signature, &resolved.signing_key).is_ok() {
+    if let Some(resolved) = signed_by(&resolver, resolved, signed, signature) {
         return Some(resolved);
     }
     if affinidi_messaging_mediator_common::did_identity::same_account(vid, account_did)
@@ -282,10 +285,9 @@ async fn resolve_and_verify(
         .await
     {
         // A new `DidVidResolver`: the one above keeps the VID it read.
-        if let Ok(fresh) = DidVidResolver::new(did_resolver.clone())
-            .resolve_did(vid)
-            .await
-            && signing::verify(signed, signature, &fresh.signing_key).is_ok()
+        let resolver = DidVidResolver::new(did_resolver.clone());
+        if let Ok(fresh) = resolver.resolve_did(vid).await
+            && let Some(fresh) = signed_by(&resolver, fresh, signed, signature)
         {
             return Some(fresh);
         }
@@ -295,6 +297,30 @@ async fn resolve_and_verify(
         "TSP login refused: the challenge signature did not verify"
     );
     None
+}
+
+/// `resolved` with the key its document lists that made `signature`, or `None`.
+/// The first listed key is tried first, and each of the others once; a document
+/// lists at most 64 (`affinidi_did_common::key_limits`).
+fn signed_by(
+    resolver: &DidVidResolver,
+    resolved: ResolvedVid,
+    signed: &[u8],
+    signature: &[u8; 64],
+) -> Option<ResolvedVid> {
+    let verifies = |key: &[u8; 32]| signing::verify(signed, signature, key).is_ok();
+    if verifies(&resolved.signing_key) {
+        return Some(resolved);
+    }
+    let signing_key = resolver
+        .ed25519_keys(&resolved.id)
+        .into_iter()
+        .filter(|key| *key != resolved.signing_key)
+        .find(verifies)?;
+    Some(ResolvedVid {
+        signing_key,
+        ..resolved
+    })
 }
 
 /// Authentication step 2/2 for a TSP client: verify the signed challenge and
@@ -798,6 +824,60 @@ mod tests {
             .expect("the first login after a rotation succeeds");
             assert_eq!(resolved.signing_key, new.verifying_key);
             assert_eq!(web.calls(), 2, "one forced re-resolution");
+        }
+
+        /// While a client replaces its signing key, its document lists the old
+        /// key first and the new one after it. It logs in with either, and the
+        /// key that signed is the one reported.
+        #[tokio::test]
+        async fn a_login_signed_with_the_second_listed_key_is_accepted() {
+            let did = "did:web:tsp-login-second-key.example";
+            let (old, new) = (PrivateVid::generate(did), PrivateVid::generate(did));
+            let mut both = doc(did, &old);
+            let id = format!("{did}#sig2");
+            both["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": id, "type": "Multikey", "controller": did,
+                    "publicKeyMultibase": encode_multikey(ED25519_PUB, &new.verifying_key),
+                }));
+            both["authentication"]
+                .as_array_mut()
+                .unwrap()
+                .push(id.into());
+            let web = SwappableWeb::default();
+            web.set(both);
+            let store = store(&[did]).await;
+            let login = |client, vid: PrivateVid| {
+                let store = &store;
+                async move {
+                    let (signed, signature) = sign(did, &vid);
+                    resolve_and_verify(
+                        store as &dyn MediatorStore,
+                        &client,
+                        did,
+                        did,
+                        &signed,
+                        &signature,
+                    )
+                    .await
+                    .map(|resolved| resolved.signing_key)
+                }
+            };
+            let client = web.client().await;
+            for vid in [&old, &new] {
+                let signed_by = login(client.clone(), vid.clone()).await;
+                assert_eq!(signed_by, Some(vid.verifying_key));
+            }
+            assert_eq!(web.calls(), 1, "no further look-up");
+
+            // The old key is retired.
+            web.set(doc(did, &new));
+            let client = web.client().await;
+            let signed_by = login(client.clone(), new.clone()).await;
+            assert_eq!(signed_by, Some(new.verifying_key));
+            assert_eq!(login(client, old).await, None);
         }
 
         #[tokio::test]
